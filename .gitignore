@@ -1,0 +1,26 @@
+# Bí mật — KHÔNG commit API key
+.env
+.env.local
+
+# Môi trường ảo Python
+.venv/
+venv/
+env/
+
+# Checkpoint / cache của các lệnh AI (clean/fix/translate/process)
+.*.jsonl
+.*.clean.md
+.*.fix.md
+
+# Bytecode / cache
+__pycache__/
+*.py[cod]
+*.egg-info/
+
+# Kết quả convert (tùy chọn — bỏ comment nếu không muốn theo dõi)
+# *_mineru/
+# *_splits/
+
+# OS
+.DS_Store
+Thumbs.db
