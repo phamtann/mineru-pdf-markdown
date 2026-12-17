@@ -226,6 +226,14 @@ def _count_doc_metrics(text: str) -> dict[str, int]:
     # Exercises under Bài tập / Exercises / Problems section
     in_ex = False
     exercise_nums: set[str] = set()
+    ex_prefixed_re = re.compile(
+        r"^(?:\*\*)?(?:Bài\s+tập|Câu\s+hỏi|Exercise|Problem)\s+"
+        r"((?:[A-Z]|\d+)\.\d+)[.:]?(?:\*\*)?[.:]?(?:\s+\S|$)",
+        flags=re.IGNORECASE,
+    )
+    ex_numeric_re = re.compile(
+        r"^(?P<bold>\*\*)?((?:[A-Z]|\d+)\.\d+)[.:]?(?(bold)\*\*)[.:]?\s+(\S.*)$"
+    )
     for _, line in non_code:
         s = line.strip()
         if re.match(r"^#{1,3}\s+(?:Bài tập|BÀI TẬP|Exercises|Problems)\b", s, flags=re.IGNORECASE):
@@ -235,9 +243,14 @@ def _count_doc_metrics(text: str) -> dict[str, int]:
             in_ex = False
             continue
         if in_ex:
-            ex_m = re.match(r"^(?:\*\*)?((?:[A-Z]|\d+)\.\d+)\.?(?:\*\*)?\s+\S", s)
+            ex_pm = ex_prefixed_re.match(s)
+            if ex_pm:
+                exercise_nums.add(ex_pm.group(1))
+                continue
+            ex_m = ex_numeric_re.match(s)
             if ex_m:
-                exercise_nums.add(ex_m.group(1))
+                if ex_m.group("bold") or not _UNIT_AFTER_NUM_RE.match(ex_m.group(3)):
+                    exercise_nums.add(ex_m.group(2))
 
     # Images (Markdown, HTML <img>, and Obsidian wikilink embeds)
     image_count = 0
@@ -401,11 +414,12 @@ def _check_section_continuity(non_code: list[tuple[int, str]]) -> CheckItem:
     anomalies: list[str] = []
 
     for lineno, line in non_code:
-        m = re.match(r"^(#{2,4})\s+(\d+(?:\.\d+)+)\b(.*)$", line.strip())
+        m = re.match(r"^(#{2,6})\s+(\d+(?:[ \t]*\.[ \t]*\d+)+)\b(.*)$", line.strip())
         if not m:
             continue
         level = len(m.group(1))
-        sec_str = m.group(2)
+        raw_sec_str = m.group(2)
+        sec_str = re.sub(r"[ \t]*\.[ \t]*", ".", raw_sec_str)
         rest = m.group(3)
         # Skip technical value headings such as `### 3.3 V Power Supply` or `### 1.8 V Domain`
         if _UNIT_AFTER_NUM_RE.match(rest):
@@ -414,7 +428,7 @@ def _check_section_continuity(non_code: list[tuple[int, str]]) -> CheckItem:
         if len(parts) != level:
             expected_hashes = "#" * min(len(parts), 6)
             anomalies.append(
-                f"L{lineno}: mis-leveled heading `{m.group(1)} {sec_str}` "
+                f"L{lineno}: mis-leveled heading `{m.group(1)} {raw_sec_str}` "
                 f"(expected `{expected_hashes} {sec_str}`)"
             )
         parent = parts[:-1]

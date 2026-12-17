@@ -1330,3 +1330,242 @@ Inline $x = 1$.
     ):
         assert expected_fail in failed_parity, f"Missing negative parity detection: {expected_fail}"
 
+
+# ---------------------------------------------------------------------------
+# 5. Live-discovered Verification & HTML Builder Regression Tests (Ch 1-3)
+# ---------------------------------------------------------------------------
+
+
+def test_verify_markdown_spaced_dot_headings_no_false_gap(tmp_path: Path) -> None:
+    # Spaced-dot heading at right level must NOT trigger false missing-section gap
+    ok_spaced = tmp_path / "ok_spaced.md"
+    ok_spaced.write_text(
+        """---
+title: "Spaced Dot Heading"
+cssclasses: [textbook]
+---
+
+# Chương 3: Logic tuần tự
+
+## 3.1 Mở đầu
+
+## 3.2 Chốt và Flip-Flop
+
+### 3 . 2 . 1 Chốt SR
+
+### 3.2.2 Chốt D
+""",
+        encoding="utf-8",
+    )
+    rep_ok = verify_markdown(ok_spaced)
+    assert rep_ok.passed, f"Unexpected false-positive on spaced-dot heading: {rep_ok.errors}"
+
+    # Mis-leveled spaced-dot heading flags mis-leveling ONLY, NOT a missing-section gap
+    mis_spaced = tmp_path / "mis_spaced.md"
+    mis_spaced.write_text(
+        """---
+title: "Mis-leveled Spaced Dot"
+cssclasses: [textbook]
+---
+
+# Chương 3: Logic tuần tự
+
+## 3.1 Mở đầu
+
+## 3.2 Chốt và Flip-Flop
+
+## 3 . 2 . 1 Chốt SR
+
+### 3.2.2 Chốt D
+""",
+        encoding="utf-8",
+    )
+    rep_mis = verify_markdown(mis_spaced)
+    assert not rep_mis.passed
+    sec_check = next(c for c in rep_mis.checks if c.name == "section_continuity")
+    assert any("mis-leveled" in d and "### 3.2.1" in d for d in sec_check.details)
+    assert not any("missing section" in d for d in sec_check.details)
+
+
+def test_vietnamese_exercise_prompts_md_html_and_verify_parity(tmp_path: Path) -> None:
+    src_md = tmp_path / "ch01_raw.md"
+    src_md.write_text(
+        """# Chapter 1
+
+## 1.1 Intro
+
+Text body """ + ("word " * 80) + """
+
+## Exercises
+
+Exercise 1.1 First.
+Exercise 1.2 Second.
+Exercise 1.3 Third.
+Exercise 1.4 Fourth.
+Problem 1.5 Fifth.
+Exercise 1.6 Sixth.
+Problem 1.7 Seventh.
+1.8 Eighth.
+Exercise 1.9 Ninth.
+""",
+        encoding="utf-8",
+    )
+
+    pol_md = tmp_path / "ch01_polished.md"
+    pol_md.write_text(
+        """---
+title: "Chương 1: Từ số 0 đến số 1"
+cssclasses: [textbook]
+---
+
+# Chương 1: Từ số 0 đến số 1
+
+## 1.1 Giới thiệu
+
+Text body """ + ("word " * 80) + """
+
+## Bài tập
+
+**Bài tập 1.1** Đổi các số thập phân sau sang nhị phân:
+
+- **a)** 42
+- **b)** 63
+
+**Bài tập 1.2.** Tính giá trị thập phân của số bù 2.
+
+**Bài tập 1.3:** Giải thích ý nghĩa bit dấu.
+
+**Bài tập 1.4**: Tìm giá trị lớn nhất của số 8 bit.
+
+**Câu hỏi 1.5** Tại sao hệ thập lục phân hữu ích?
+
+**Exercise 1.6** Compute the propagation delay.
+
+**Problem 1.7.** Prove De Morgan's theorem.
+
+**1.8.** Classic numeric exercise prompt.
+
+**Bài tập 1.9**
+
+Mô tả chi tiết nằm ở đoạn riêng.
+""",
+        encoding="utf-8",
+    )
+
+    # Gate 1: verify-md counts all 9 exercises and passes source parity
+    md_rep = verify_markdown(pol_md, source_path=src_md)
+    assert md_rep.passed, f"verify_markdown failed: {md_rep.errors}"
+    assert md_rep.stats["exercises"] == 9
+
+    # Stage 4: build-html styles all 9 as .exercise-prompt and marks following sublist
+    out_html = tmp_path / "ch01_polished.html"
+    build_res = build_html(
+        pol_md,
+        out_html,
+        opts=HtmlBuildOptions(renderer=_FakeKaTeXRenderer(), offline_strict=True),
+    )
+    assert build_res.exercises_count == 9
+    soup = BeautifulSoup(out_html.read_text(encoding="utf-8"), "html.parser")
+    prompts = soup.select("p.exercise-prompt")
+    assert len(prompts) == 9
+    assert soup.select_one("ul.exercise-sublist") is not None
+
+    # Gate 2: verify-html parity_exercises matches 9 == 9
+    html_rep = verify_html(out_html, md_path=pol_md, offline_strict=True)
+    assert html_rep.passed, f"verify_html failed: {html_rep.errors}"
+    assert html_rep.stats["exercises"] == 9
+    assert html_rep.stats["md_counts"]["exercises"] == 9
+
+
+def test_verify_html_orphan_hinh_captions_parity(tmp_path: Path) -> None:
+    img_dir = tmp_path / "images"
+    img_dir.mkdir(parents=True, exist_ok=True)
+    for name in ("f1.png", "f2.png", "g1.png", "g2.png", "ex1.png"):
+        (img_dir / name).write_bytes(b"\xff\xd8\xff\xd9")
+
+    md_path = tmp_path / "orphan_captions.md"
+    md_path.write_text(
+        """---
+title: "Chương 2: Orphan Captions"
+cssclasses: [textbook]
+---
+
+# Chương 2: Orphan Captions
+
+## 2.1 Các hình hợp lệ và chú thích mồ côi
+
+*Figure 2.0: Orphan caption right after heading (no figure)*
+
+![Hình 2.1|300](images/f1.png)
+
+*Hình 2.1: Chú thích gắn với ảnh đơn*
+
+*Hình 2.99: Chú thích mồ côi đứng ngay sau chú thích trước*
+
+![Hình 2.2|300](images/f2.png)
+
+(a)
+
+*Hình 2.2: Chú thích gắn với ảnh có nhãn con*
+
+| ![A\\|200](images/g1.png) | ![B\\|200](images/g2.png) |
+| :---: | :---: |
+| (a) | (b) |
+
+*Hình 2.3: Chú thích gắn với lưới hình*
+
+| Đầu vào | Đầu ra |
+| :---: | :---: |
+| 0 | 1 |
+
+*Hình 2.4: Chú thích gắn với bảng dữ liệu*
+
+```verilog
+module inv(input logic a, output logic y);
+  assign y = ~a;
+endmodule
+```
+
+*Hình 2.5: Chú thích gắn với khối mã*
+
+> [!example] Ví dụ 2.1
+> ![Hình 2.6|300](images/ex1.png)
+>
+> *Hình 2.6: Chú thích gắn với ảnh trong callout*
+
+$$
+Y = \\overline{A}
+$$
+
+*Hình 2.7: Chú thích mồ côi sau công thức display math*
+
+Đoạn văn bản thông thường khi ảnh gốc bị thiếu trong Stage 1.
+
+*Hình 2.8: Chú thích mồ côi sau đoạn văn bản*
+
+> | X | Y |
+> | - | - |
+> | 0 | 1 |
+
+*Hình 2.9: Chú thích mồ côi nằm ngoài blockquote sau bảng trong blockquote*
+""",
+        encoding="utf-8",
+    )
+
+    out_html = tmp_path / "orphan_captions.html"
+    build_html(
+        md_path,
+        out_html,
+        opts=HtmlBuildOptions(renderer=_FakeKaTeXRenderer(), offline_strict=True),
+    )
+
+    soup = BeautifulSoup(out_html.read_text(encoding="utf-8"), "html.parser")
+    # Exactly 6 real attached <figcaption> elements (2.1, 2.2, 2.3, 2.4, 2.5, 2.6)
+    assert len(soup.find_all("figcaption")) == 6
+
+    report = verify_html(out_html, md_path=md_path, offline_strict=True)
+    assert report.passed, f"verify_html failed on orphan captions: {report.errors}"
+    assert report.stats["captions"] == 6
+    assert report.stats["md_counts"]["captions"] == 6
+
+

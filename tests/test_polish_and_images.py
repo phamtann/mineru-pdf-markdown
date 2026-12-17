@@ -1212,3 +1212,208 @@ def test_llm_polish_mermaid_guard_strengthened_checks_and_checkpoint_cleanup(
     assert lp.chunks_accepted == 1
     assert lp.chunks_rejected == 0
     assert not ckpt.exists()
+
+
+# --------------------------------------------------------------------------- #
+# 9. Live-discovered Stage 3 regression tests (Harris & Harris Ch 1-3)
+# --------------------------------------------------------------------------- #
+def test_ocr_spaced_dot_headings_normalization_and_idempotency() -> None:
+    raw = (
+        "# Chương 2: Thiết kế Logic Tổ hợp\n\n"
+        "## 2 . 1 Giới thiệu\n\n"
+        "Nội dung.\n\n"
+        "## 2 . 2 Mạch cơ bản\n\n"
+        "## 2 . 2 . 1 Cổng logic\n\n"
+        "## 2 . 2 . 1 . 1 Cổng NAND\n\n"
+        "## 2 . 2 . 1 . 2 . Cổng NOR\n\n"
+        "### 2 . 2 . 2 Bảng chân trị\n\n"
+        "### 3.3 V Power Supply\n"
+    )
+    run1 = polish_markdown(raw, PolishOptions(inject_frontmatter=False))
+    run2 = polish_markdown(run1.text, PolishOptions(inject_frontmatter=False))
+
+    assert run1.text == run2.text
+    assert "## 2.1 Giới thiệu" in run1.text
+    assert "## 2.2 Mạch cơ bản" in run1.text
+    assert "### 2.2.1 Cổng logic" in run1.text
+    assert "#### 2.2.1.1 Cổng NAND" in run1.text
+    assert "#### 2.2.1.2 Cổng NOR" in run1.text
+    assert "### 2.2.2 Bảng chân trị" in run1.text
+    # Voltage unit heading must NOT be mis-promoted to H2
+    assert "### 3.3 V Power Supply" in run1.text
+    assert not any("gap" in w.lower() for w in run1.warnings)
+
+
+def test_docvortex_algorithm_div_and_inline_style_stripped(tmp_path: Path) -> None:
+    from mineru_md.verify import verify_markdown
+
+    raw = (
+        "# Chương 1: Thuật toán\n\n"
+        "## 1.1 Cộng nhị phân\n\n"
+        '<div class="docvortex-algorithm" style="background-color: #f8f9fa; border: 1px solid #ddd; padding: 8px;">\n'
+        "**Thuật toán 1.1:** Cộng hai số nhị phân\n\n"
+        "1. Cộng từ bit LSB đến MSB.\n"
+        "</div>\n\n"
+        '<div class="docvortex-algorithm" style="color: blue"><div style="margin: 4px">Bước lồng nhau</div></div>\n\n'
+        '<div class="docvortex-algorithm" style="color: red">Thẻ mở chưa đóng\n\n'
+        '<table><tr><td colspan="2" style="text-align: center">Merged</td></tr></table>\n'
+    )
+    res = polish_markdown(raw, PolishOptions(frontmatter=FrontmatterOptions(title="Chương 1: Thuật toán")))
+    t = res.text
+
+    assert '<div class="docvortex-algorithm">Thẻ mở chưa đóng' in t
+    assert "docvortex-algorithm" not in t.split('<div class="docvortex-algorithm">Thẻ mở chưa đóng')[0]
+    assert "background-color" not in t
+    assert "margin: 4px" not in t
+    assert "color: red" not in t
+    assert "text-align" not in t
+    assert "**Thuật toán 1.1:** Cộng hai số nhị phân" in t
+    assert "Bước lồng nhau" in t
+    assert '<td colspan="2">Merged</td>' in t
+
+    md_file = tmp_path / "algo.md"
+    md_file.write_text(t, encoding="utf-8")
+    gate = verify_markdown(md_file)
+    assert gate.passed, f"verify_markdown failed on polished docvortex-algorithm: {gate.errors}"
+
+
+def test_figure_grid_always_emits_trailing_blank_line(tmp_path: Path) -> None:
+    imgs = tmp_path / "images"
+    for idx in range(1, 6):
+        _make_diagram_png(imgs / f"g{idx}.png", (480, 300), seed=100 + idx)
+
+    raw = (
+        "![](images/g1.png)\n\n"
+        "(a)\n\n"
+        "![](images/g2.png)\n\n"
+        "(b)\n\n"
+        "| Cột 1 | Cột 2 |\n"
+        "| :---: | :---: |\n"
+        "| 0 | 1 |\n\n"
+        "![](images/g3.png)\n\n"
+        "(a)\n\n"
+        "![](images/g4.png)\n\n"
+        "(b)\n\n"
+        "![](images/g5.png)\n\n"
+        "> [!example] Ví dụ 2.1\n"
+        "> ![](images/g1.png)\n"
+        ">\n"
+        "> (a)\n"
+        ">\n"
+        "> ![](images/g2.png)\n"
+        ">\n"
+        "> (b)\n"
+        "> | A | B |\n"
+        "> | - | - |\n"
+        "> | 1 | 0 |\n"
+    )
+    out1, grids = build_multipart_figure_grids(raw, base_dir=tmp_path)
+    out2, grids2 = build_multipart_figure_grids(out1, base_dir=tmp_path)
+
+    assert grids == 3
+    assert grids2 == 0
+    assert out1 == out2
+    # Blank line separates uncaptioned grid from following GFM table
+    assert "| (a) | (b) |\n\n| Cột 1 | Cột 2 |" in out1
+    # Blank line separates uncaptioned grid from following standalone image
+    assert "| (a) | (b) |\n\n![](images/g5.png)" in out1
+    # Callout blank `>` line separates callout grid from following callout table
+    assert "> | (a) | (b) |\n>\n> | A | B |" in out1
+
+
+def test_audit_images_excludes_same_dir_pipeline_siblings_but_protects_real_chapters(
+    tmp_path: Path,
+) -> None:
+    # Layout A: per-chapter directory with pipeline siblings + renamed final chapter
+    book = tmp_path / "book"
+    ch01_dir = book / "ch01_from_zero_to_one"
+    ch02_dir = book / "ch02_combinational"
+    imgs = ch01_dir / "images"
+    blank_only_ch01 = _make_blank_png(imgs / "only_ch01_blank.png", (300, 200))
+    shared_with_ch02 = _make_blank_png(imgs / "shared_blank.png", (300, 200))
+    good_fig = _make_diagram_png(imgs / "good.png", (500, 320), seed=55)
+
+    md_body = (
+        "![](images/good.png)\n\n"
+        "![](images/only_ch01_blank.png)\n\n"
+        "![](images/shared_blank.png)\n"
+    )
+    (ch01_dir / "ch01_from_zero_to_one.md").write_text(md_body, encoding="utf-8")
+    (ch01_dir / "ch01_from_zero_to_one.vi.md").write_text(md_body, encoding="utf-8")
+    polished = ch01_dir / "ch01_from_zero_to_one.polished.md"
+    polished.write_text(md_body, encoding="utf-8")
+    renamed = ch01_dir / "Chương 01 - Từ số 0 đến số 1.md"
+    renamed.write_text(
+        "---\n"
+        "title: \"Chương 1: Từ số 0 đến số 1\"\n"
+        "aliases:\n"
+        "  - ch01_from_zero_to_one.vi\n"
+        "cssclasses: [textbook]\n"
+        "---\n\n" + md_body,
+        encoding="utf-8",
+    )
+
+    ch02_dir.mkdir(parents=True)
+    (ch02_dir / "ch02_combinational.md").write_text(
+        "Other chapter references ![](images/shared_blank.png)\n",
+        encoding="utf-8",
+    )
+
+    # Auditing polished sibling: NOT falsely blocked by `.md` / `.vi.md`, but ch02 still protects shared_blank.png
+    rep_pol = audit_images(polished, ImageAuditOptions(vault_root=book, apply=False))
+    by_pol = {Path(it.rel_path).name: it for it in rep_pol.items}
+    assert by_pol["only_ch01_blank.png"].referenced_by_other_chapters == []
+    assert by_pol["only_ch01_blank.png"].safe_to_delete is True
+    assert len(by_pol["shared_blank.png"].referenced_by_other_chapters) == 1
+    assert "ch02_combinational.md" in by_pol["shared_blank.png"].referenced_by_other_chapters[0]
+    assert by_pol["shared_blank.png"].safe_to_delete is False
+
+    # Auditing renamed final chapter inside ch01_from_zero_to_one/: same-dir pipeline siblings excluded
+    rep_ren = audit_images(renamed, ImageAuditOptions(vault_root=ch01_dir, apply=False))
+    by_ren = {Path(it.rel_path).name: it for it in rep_ren.items}
+    assert by_ren["only_ch01_blank.png"].referenced_by_other_chapters == []
+    assert by_ren["only_ch01_blank.png"].safe_to_delete is True
+    assert good_fig.exists() and blank_only_ch01.exists() and shared_with_ch02.exists()
+
+    # Layout B: flat vault folder with pipeline siblings of ch01 AND distinct ch02.md
+    flat = tmp_path / "flat_vault"
+    flat_imgs = flat / "images"
+    _make_blank_png(flat_imgs / "ch01_junk.png", (300, 200))
+    _make_blank_png(flat_imgs / "flat_shared.png", (300, 200))
+    flat_body = "![](images/ch01_junk.png)\n\n![](images/flat_shared.png)\n"
+    (flat / "ch01.md").write_text(flat_body, encoding="utf-8")
+    (flat / "ch01.vi.md").write_text(flat_body, encoding="utf-8")
+    flat_pol = flat / "ch01.polished.md"
+    flat_pol.write_text(flat_body, encoding="utf-8")
+    (flat / "ch02.md").write_text("![](images/flat_shared.png)\n", encoding="utf-8")
+
+    rep_flat = audit_images(flat_pol, ImageAuditOptions(vault_root=flat, apply=False))
+    by_flat = {Path(it.rel_path).name: it for it in rep_flat.items}
+    assert by_flat["ch01_junk.png"].referenced_by_other_chapters == []
+    assert by_flat["ch01_junk.png"].safe_to_delete is True
+    assert len(by_flat["flat_shared.png"].referenced_by_other_chapters) == 1
+    assert by_flat["flat_shared.png"].safe_to_delete is False
+
+
+def test_vietnamese_prefixed_exercises_polish_formatting() -> None:
+    raw = (
+        "# Chương 1: Mở đầu\n\n"
+        "## Bài tập\n\n"
+        "**Bài tập 1.1** Chuyển đổi số sau sang nhị phân.  \n"
+        "**Bài tập 1.2.** Tính giá trị bù 2.\n"
+        "**Bài tập 1.3**: Giải thích nguyên lý.\n\n"
+        "Bài tập 1.4 Vẽ bảng chân trị.\n\n"
+        "**Câu hỏi 1.5** Tại sao dùng hệ cơ số 16?\n\n"
+        "a) Ý thứ nhất\n"
+        "b) Ý thứ hai\n"
+    )
+    run1 = polish_markdown(raw, PolishOptions(inject_frontmatter=False))
+    run2 = polish_markdown(run1.text, PolishOptions(inject_frontmatter=False))
+
+    assert run1.text == run2.text
+    assert "**Bài tập 1.1** Chuyển đổi số sau sang nhị phân.\n\n**Bài tập 1.2.** Tính giá trị bù 2." in run1.text
+    assert "**Bài tập 1.3:** Giải thích nguyên lý." in run1.text
+    assert "**Bài tập 1.4** Vẽ bảng chân trị." in run1.text
+    assert "**Câu hỏi 1.5** Tại sao dùng hệ cơ số 16?" in run1.text
+    assert "- **a)** Ý thứ nhất\n- **b)** Ý thứ hai" in run1.text
+

@@ -230,12 +230,57 @@ _SPAN_STYLE_RE = re.compile(
     re.IGNORECASE | re.DOTALL,
 )
 _MARK_TAG_RE = re.compile(r"<mark\b[^>]*>(.*?)</mark>", re.IGNORECASE | re.DOTALL)
+_DOCVORTEX_DIV_OPEN_RE = re.compile(
+    r'<div\b[^>]*\bclass\s*=\s*["\'][^"\']*\bdocvortex-algorithm\b[^"\']*["\'][^>]*>',
+    re.IGNORECASE,
+)
+_DIV_TOKEN_RE = re.compile(r"<(/?)div\b[^>]*>", re.IGNORECASE)
+_STYLED_HTML_TAG_RE = re.compile(
+    r"(<(?:div|span|p|b|strong|i|em|td|th)\b)([^>]*?)(/?>)",
+    re.IGNORECASE,
+)
+_STYLE_ATTR_RE = re.compile(
+    r"""\s+\bstyle\s*=\s*(?:"[^"]*"|'[^']*')""",
+    re.IGNORECASE,
+)
 # Obsidian `==highlight==` (not `===` and not crossing blank lines)
 _OBSIDIAN_HIGHLIGHT_RE = re.compile(r"(?<!=)==(?!=)([^\n=](?:[^\n]*?[^\n=])?)(?<!=)==(?!=)")
 
 
+def _unwrap_docvortex_algorithm_divs(text: str) -> Tuple[str, int]:
+    """Unwrap MinerU `<div class="docvortex-algorithm" ...>...</div>` wrappers cleanly."""
+    count = 0
+    work = text
+    while True:
+        m_open = _DOCVORTEX_DIV_OPEN_RE.search(work)
+        if not m_open:
+            break
+        depth = 1
+        close_match: Optional[re.Match[str]] = None
+        for tok in _DIV_TOKEN_RE.finditer(work, m_open.end()):
+            if tok.group(1) == "/":
+                depth -= 1
+                if depth == 0:
+                    close_match = tok
+                    break
+            else:
+                depth += 1
+        if close_match is None:
+            # Unclosed wrapper: fall back to stripping inline style attribute below
+            break
+        inner = work[m_open.end() : close_match.start()]
+        if inner.startswith("\n"):
+            inner = inner[1:]
+        if inner.endswith("\n"):
+            inner = inner[:-1]
+        work = work[: m_open.start()] + inner + work[close_match.end() :]
+        count += 1
+    return work, count
+
+
 def strip_html_colors_and_highlights(text: str) -> Tuple[str, int]:
-    """Strip `<font>`, styled `<span>`, `<mark>`, and `==...==` tags while preserving inner text."""
+    """Strip `<font>`, styled `<span>`, `<mark>`, MinerU `docvortex-algorithm` wrappers,
+    inline `style="..."` attributes, and `==...==` tags while preserving inner text."""
     count = 0
 
     def _sub_loop(pattern: re.Pattern[str], s: str) -> str:
@@ -251,6 +296,19 @@ def strip_html_colors_and_highlights(text: str) -> Tuple[str, int]:
     work = _sub_loop(_FONT_TAG_RE, work)
     work = _sub_loop(_SPAN_STYLE_RE, work)
     work = _sub_loop(_MARK_TAG_RE, work)
+
+    work, n_algo = _unwrap_docvortex_algorithm_divs(work)
+    count += n_algo
+
+    # Strip any remaining inline `style="..."` from HTML tags disallowed by verify-md
+    def _strip_style_attr(m: re.Match[str]) -> str:
+        nonlocal count
+        attrs, n_st = _STYLE_ATTR_RE.subn("", m.group(2))
+        if n_st:
+            count += n_st
+        return f"{m.group(1)}{attrs}{m.group(3)}"
+
+    work = _STYLED_HTML_TAG_RE.sub(_strip_style_attr, work)
 
     # Mask math before stripping `==...==` so equations are never touched
     math_masker = SpanMasker(
@@ -333,7 +391,24 @@ def strip_page_artifacts(text: str) -> Tuple[str, int]:
 # 4. Heading hierarchy normalization
 # --------------------------------------------------------------------------- #
 _HEADING_LINE_RE = re.compile(r"^(#{1,6})[ \t]+(.+?)[ \t]*#*[ \t]*$")
+_SPACED_SECTION_PREFIX_RE = re.compile(
+    r"^(\d+(?:[ \t]*\.[ \t]*\d+)+)(?:[ \t]*\.)?([ \t]+.+)$"
+)
 _NUM_SECTION_RE = re.compile(r"^(\d+(?:\.\d+)+)\.?\s+(.+)$")
+_HEADING_UNIT_FALSE_POS_RE = re.compile(
+    r"^(?:V|mV|kV|A|mA|uA|µA|nA|pA|W|mW|uW|µW|Hz|kHz|MHz|GHz|THz|"
+    r"nm|um|µm|mm|cm|m|ps|ns|us|µs|ms|s|fF|pF|nF|uF|µF|Ohm|kOhm|MOhm|Ω|kΩ|MΩ|%)\b"
+)
+
+
+def _normalize_spaced_section_prefix(title: str) -> str:
+    """Collapse OCR spaces around dots in leading numbered heading prefixes (`2 . 3 . 1 Title` -> `2.3.1 Title`)."""
+    m = _SPACED_SECTION_PREFIX_RE.match(title)
+    if not m:
+        return title
+    sec_num = re.sub(r"[ \t]*\.[ \t]*", ".", m.group(1))
+    rest = m.group(2)
+    return f"{sec_num}{rest}"
 _PITFALLS_TITLE_RE = re.compile(
     r"(?:cạm bẫy\s+và\s+sai lầm|pitfalls\s+and\s+fallacies)", re.IGNORECASE
 )
@@ -410,10 +485,11 @@ def normalize_headings(text: str) -> Tuple[str, int]:
             out_lines.append(line)
             continue
 
-        hashes, title = m.group(1), m.group(2).strip()
+        hashes, raw_title = m.group(1), m.group(2).strip()
+        title = _normalize_spaced_section_prefix(raw_title)
         num_m = _NUM_SECTION_RE.match(title)
 
-        if num_m:
+        if num_m and not _HEADING_UNIT_FALSE_POS_RE.match(num_m.group(2).strip()):
             sec_num = num_m.group(1)
             sec_title = num_m.group(2).strip()
             parts = sec_num.split(".")
@@ -654,9 +730,20 @@ def normalize_footnotes(text: str) -> Tuple[str, int]:
 # --------------------------------------------------------------------------- #
 # 7. Summary & Exercises formatting
 # --------------------------------------------------------------------------- #
-_EXERCISE_SECTION_RE = re.compile(r"^##[ \t]+(?:Bài tập|Exercises?)[ \t]*$", re.IGNORECASE)
-_EXERCISE_ITEM_RE = re.compile(r"^(\d+\.\d+)\.?[ \t]+(.+)$")
-_EXERCISE_BOLD_ITEM_RE = re.compile(r"^\*\*(\d+\.\d+)\.?\*\*[ \t]+(.+)$")
+_EXERCISE_SECTION_RE = re.compile(
+    r"^##[ \t]+(?:Bài tập|Exercises?|Problems?)\b", re.IGNORECASE
+)
+_EXERCISE_PREFIX_WORDS = r"(?:Bài\s+tập|Câu\s+hỏi|Exercise|Problem)"
+_EXERCISE_PREFIXED_ITEM_RE = re.compile(
+    rf"^({_EXERCISE_PREFIX_WORDS})[ \t]+((?:[A-Z]|\d+)\.\d+)([.:])?(?:[ \t]+(.+))?$",
+    re.IGNORECASE,
+)
+_EXERCISE_PREFIXED_BOLD_RE = re.compile(
+    rf"^\*\*({_EXERCISE_PREFIX_WORDS})[ \t]+((?:[A-Z]|\d+)\.\d+)([.:])?\*\*([.:])?(?:[ \t]+(.+))?$",
+    re.IGNORECASE,
+)
+_EXERCISE_ITEM_RE = re.compile(r"^((?:[A-Z]|\d+)\.\d+)\.?[ \t]+(.+)$")
+_EXERCISE_BOLD_ITEM_RE = re.compile(r"^\*\*((?:[A-Z]|\d+)\.\d+)\.?\*\*[ \t]+(.+)$")
 _SUBITEM_RE = re.compile(r"^([a-zA-Z])\)[ \t]+(.+)$")
 # Guard against continuation lines starting with a physical measurement like `3.3 V là ...`
 _EXERCISE_UNIT_FALSE_POS_RE = re.compile(
@@ -706,6 +793,37 @@ def format_exercises_section(text: str) -> Tuple[str, int]:
 
             if not stripped:
                 formatted.append("")
+                continue
+
+            # Prefixed already-bolded exercise item: `**Bài tập 1.1** ...`, `**Bài tập 2.3.** ...`,
+            # `**Bài tập 1.1:** ...`, `**Câu hỏi 1.2** ...`, `**Exercise 1.1** ...`, `**Problem 1.1** ...`
+            m_pbex = _EXERCISE_PREFIXED_BOLD_RE.match(stripped)
+            if m_pbex:
+                label = re.sub(r"\s+", " ", m_pbex.group(1).strip())
+                num = m_pbex.group(2)
+                punct = m_pbex.group(3) or m_pbex.group(4) or ""
+                body = (m_pbex.group(5) or "").strip()
+                new_l = f"**{label} {num}{punct}** {body}" if body else f"**{label} {num}{punct}**"
+                if formatted and formatted[-1] != "":
+                    formatted.append("")
+                    changes += 1
+                if new_l != stripped:
+                    changes += 1
+                formatted.append(new_l)
+                continue
+
+            # Prefixed unbolded exercise item: `Bài tập 1.1 ...`, `Câu hỏi 1.2 ...`, `Exercise 1.1 ...`
+            m_pex = _EXERCISE_PREFIXED_ITEM_RE.match(stripped)
+            if m_pex:
+                label = re.sub(r"\s+", " ", m_pex.group(1).strip())
+                num = m_pex.group(2)
+                punct = m_pex.group(3) or ""
+                body = (m_pex.group(4) or "").strip()
+                new_l = f"**{label} {num}{punct}** {body}" if body else f"**{label} {num}{punct}**"
+                if formatted and formatted[-1] != "":
+                    formatted.append("")
+                formatted.append(new_l)
+                changes += 1
                 continue
 
             # Exercise item: `10.1 ...` -> `**10.1.** ...` (skip unit measurements like `3.3 V ...`)
@@ -875,9 +993,9 @@ def detect_section_number_gaps(text: str) -> List[str]:
         m = _HEADING_LINE_RE.match(line)
         if not m:
             continue
-        title = m.group(2).strip()
+        title = _normalize_spaced_section_prefix(m.group(2).strip())
         nm = _NUM_SECTION_RE.match(title)
-        if not nm:
+        if not nm or _HEADING_UNIT_FALSE_POS_RE.match(nm.group(2).strip()):
             continue
         nums = [int(p) for p in nm.group(1).split(".")]
         if len(nums) == 2:

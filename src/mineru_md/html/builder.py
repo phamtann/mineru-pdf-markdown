@@ -1750,17 +1750,50 @@ class _DocumentCompiler:
         return rendered
 
     def _render_paragraph(self, text: str) -> str:
-        # Exercise prompt inside Bài tập / Exercises section: **8.1.** ...
+        # Exercise prompt inside Bài tập / Exercises / Problems section:
+        # supports `**8.1.** ...`, `**A.1.** ...`, `**Bài tập 1.1** ...`, `**Bài tập 2.3.** ...`,
+        # `**Bài tập 1.1:** ...`, `**Câu hỏi 1.2** ...`, `**Exercise 1.1** ...`, `**Problem 1.1** ...`
         if self.in_exercises:
-            ex_m = re.match(r"^\*\*(\d+\.\d+)\.?\*\*\s+(.+)$", text, flags=re.DOTALL)
+            pref_m = re.match(
+                r"^\*\*(?P<prefix>Bài\s+tập|Câu\s+hỏi|Exercise|Problem)\s+"
+                r"(?P<num>(?:[A-Z]|\d+)\.\d+)(?P<punct>[.:])?\*\*(?P<after>[.:])?"
+                r"(?:\s+(?P<body>.+))?$",
+                text,
+                flags=re.IGNORECASE | re.DOTALL,
+            )
+            if pref_m:
+                prefix = re.sub(r"\s+", " ", pref_m.group("prefix").strip())
+                ex_num = pref_m.group("num")
+                punct = pref_m.group("punct") or pref_m.group("after") or ""
+                ex_body = (pref_m.group("body") or "").strip()
+                ex_id = self.alloc_id(f"{prefix}-{ex_num}")
+                self.exercises_count += 1
+                label_html = f"{html_lib.escape(prefix)} {html_lib.escape(ex_num)}{html_lib.escape(punct)}"
+                if ex_body:
+                    return (
+                        f'<p class="exercise-prompt" id="{ex_id}">'
+                        f'<span class="exercise-num">{label_html}</span> '
+                        f"{self.render_inline(ex_body)}</p>"
+                    )
+                return (
+                    f'<p class="exercise-prompt" id="{ex_id}">'
+                    f'<span class="exercise-num">{label_html}</span></p>'
+                )
+
+            ex_m = re.match(
+                r"^\*\*((?:[A-Z]|\d+)\.\d+)([.:])?\*\*([.:])?\s+(.+)$",
+                text,
+                flags=re.DOTALL,
+            )
             if ex_m:
                 ex_num = ex_m.group(1)
-                ex_body = ex_m.group(2).strip()
+                punct = ex_m.group(2) or ex_m.group(3) or "."
+                ex_body = ex_m.group(4).strip()
                 ex_id = self.alloc_id(f"bai-tap-{ex_num}")
                 self.exercises_count += 1
                 return (
                     f'<p class="exercise-prompt" id="{ex_id}">'
-                    f'<span class="exercise-num">{html_lib.escape(ex_num)}.</span> '
+                    f'<span class="exercise-num">{html_lib.escape(ex_num)}{html_lib.escape(punct)}</span> '
                     f"{self.render_inline(ex_body)}</p>"
                 )
         return f"<p>{self.render_inline(text)}</p>"

@@ -350,11 +350,111 @@ def _extract_image_refs_from_text(text: str) -> List[Tuple[str, bool, str]]:
     return refs
 
 
+_PIPELINE_STAGE_SUFFIXES = frozenset(
+    {"vi", "en", "polished", "raw", "fixed", "bak", "orig", "tmp", "translated", "clean", "draft"}
+)
+_CHAPTER_NUM_IN_NAME_RE = re.compile(
+    r"(?:^|[\s_\-/])(?:ch(?:apter)?|chuong|chương)[\s_\-]*0*(\d+)(?![0-9])",
+    re.IGNORECASE,
+)
+
+
+def _pipeline_base_stem(path: Path) -> str:
+    """Strip `.md` and stacked pipeline stage suffixes (`.vi`, `.polished`, `.raw`, ...)."""
+    name = path.name
+    if name.lower().endswith(".md"):
+        name = name[:-3]
+    while "." in name:
+        base, ext = name.rsplit(".", 1)
+        if ext.lower() in _PIPELINE_STAGE_SUFFIXES and base:
+            name = base
+        else:
+            break
+    return name
+
+
+def _extract_chapter_num_from_name(name: str) -> Optional[int]:
+    m = _CHAPTER_NUM_IN_NAME_RE.search(unicodedata.normalize("NFC", name))
+    return int(m.group(1)) if m else None
+
+
+def _extract_frontmatter_alias_stems(md_file: Path) -> set[str]:
+    """Read YAML frontmatter `aliases` from `md_file` (if any) as lowercase stems/base stems."""
+    aliases: set[str] = set()
+    if not md_file.is_file():
+        return aliases
+    try:
+        from .frontmatter import _parse_frontmatter_raw
+
+        raw_text = md_file.read_text(encoding="utf-8")
+        meta, _, _, _ = _parse_frontmatter_raw(raw_text)
+        raw_aliases = meta.get("aliases")
+        if isinstance(raw_aliases, str):
+            raw_aliases = [raw_aliases]
+        if isinstance(raw_aliases, list):
+            for entry in raw_aliases:
+                s = str(entry).strip()
+                if not s:
+                    continue
+                if s.lower().endswith(".md"):
+                    s = s[:-3]
+                aliases.add(s.lower())
+                aliases.add(_pipeline_base_stem(Path(f"{s}.md")).lower())
+    except (OSError, UnicodeDecodeError):
+        pass
+    return aliases
+
+
+def _is_same_chapter_pipeline_sibling(
+    candidate: Path,
+    target: Path,
+    *,
+    target_base: str,
+    target_ch_num: Optional[int],
+    target_aliases: set[str],
+) -> bool:
+    """Return True iff `candidate` is a pipeline sibling of `target` in the exact same directory.
+
+    Excludes same-directory pipeline artifacts (`<stem>.md`, `<stem>.vi.md`, `<stem>.polished.md`,
+    frontmatter alias lineage, or chapter-folder stem siblings like `ch01_foo/ch01_foo.vi.md`
+    next to `ch01_foo/Chương 01 - Foo.md`), while ALWAYS protecting sibling chapters in other
+    directories and distinct chapter files in the same vault folder (`ch09.md` vs `ch10.md`).
+    """
+    if candidate.parent != target.parent:
+        return False
+
+    cand_stem_l = candidate.stem.lower()
+    cand_base = _pipeline_base_stem(candidate).lower()
+
+    # 1. Identical pipeline base stem (e.g. ch01.md / ch01.vi.md / ch01.polished.md)
+    if cand_base == target_base:
+        return True
+
+    # 2. Explicit pipeline lineage recorded in target's YAML frontmatter `aliases`
+    if cand_stem_l in target_aliases or cand_base in target_aliases:
+        return True
+
+    # 3. Single-chapter folder lineage where one file's base stem matches the directory name
+    #    (e.g. `ch01_from_zero_to_one/ch01_from_zero_to_one.vi.md` vs `Chương 01 - ... .md`)
+    dir_name_l = target.parent.name.lower()
+    cand_ch_num = _extract_chapter_num_from_name(cand_base)
+    if cand_base == dir_name_l:
+        if target_ch_num is None or cand_ch_num is None or target_ch_num == cand_ch_num:
+            return True
+    if target_base == dir_name_l:
+        eff_target_ch = target_ch_num if target_ch_num is not None else _extract_chapter_num_from_name(dir_name_l)
+        if eff_target_ch is not None and cand_ch_num == eff_target_ch:
+            return True
+
+    return False
+
+
 def scan_vault_image_references(
     vault_root: Path,
     exclude_md: Optional[Path] = None,
 ) -> Dict[str, List[Path]]:
-    """Scan all `*.md` files under `vault_root` (excluding `exclude_md`) for image references.
+    """Scan all `*.md` files under `vault_root` (excluding `exclude_md` and its
+    same-directory pipeline sibling files) for image references.
 
     Returns a mapping from both NFC-normalized basename AND normalized relative path to
     the list of Markdown files referencing that image.
@@ -366,10 +466,23 @@ def scan_vault_image_references(
     if not root.exists():
         return ref_map
 
+    excl_base = _pipeline_base_stem(excl).lower() if excl is not None else ""
+    excl_ch_num = _extract_chapter_num_from_name(excl.stem) if excl is not None else None
+    excl_aliases = _extract_frontmatter_alias_stems(excl) if excl is not None else set()
+
     for md_file in sorted(root.rglob("*.md")):
         resolved = md_file.resolve()
-        if excl is not None and resolved == excl:
-            continue
+        if excl is not None:
+            if resolved == excl:
+                continue
+            if _is_same_chapter_pipeline_sibling(
+                resolved,
+                excl,
+                target_base=excl_base,
+                target_ch_num=excl_ch_num,
+                target_aliases=excl_aliases,
+            ):
+                continue
         try:
             text = resolved.read_text(encoding="utf-8")
         except (OSError, UnicodeDecodeError):
@@ -997,6 +1110,16 @@ def build_multipart_figure_grids(
                 grid_4_layout=grid_4_layout,
             )
             out.append(grid_md)
+            # ALWAYS ensure a blank line after a figure grid block so adjacent tables/images
+            # never merge into the grid (since `cursor = _skip_blanks(...)` may have advanced
+            # past the original separator blank line).
+            if end_idx < n:
+                nxt_s = lines[end_idx].strip()
+                if in_callout:
+                    if nxt_s and nxt_s != ">":
+                        out.append(bq.rstrip() if lines[end_idx].lstrip().startswith(">") else "")
+                elif nxt_s != "":
+                    out.append("")
             grids_built += 1
             i = end_idx
             continue
