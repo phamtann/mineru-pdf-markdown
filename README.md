@@ -250,8 +250,10 @@ mineru-md colab ingest mineru_output.zip -o .\ch01_mineru
 
 ## 7. Antigravity Skill tái sử dụng cho Gemini 4 Neon (Stage 3–4)
 
-Thay vì dán prompt khổng lồ lặp lại mỗi chương, repo cung cấp sẵn **Antigravity Skill**:
-- File: [`.agents/skills/textbook-polish-html/SKILL.md`](.agents/skills/textbook-polish-html/SKILL.md)
+Thay vì dán prompt khổng lồ lặp lại mỗi chương, repo cung cấp sẵn **2 Antigravity Skill** và **cheatsheet thực chiến**:
+- **Full-lifecycle Autopilot (Stage 0–4, nhập 1 đường dẫn duy nhất):** [`.agents/skills/book-autopilot/SKILL.md`](.agents/skills/book-autopilot/SKILL.md)
+- **Stage 3–4 Polish & Offline MathML HTML:** [`.agents/skills/textbook-polish-html/SKILL.md`](.agents/skills/textbook-polish-html/SKILL.md)
+- **Hướng dẫn nhanh thực chiến + Bộ Prompt mẫu "nhập 1 lần":** [`HUONG_DAN_NHANH.md`](HUONG_DAN_NHANH.md)
 
 Quy trình phối hợp 3 tầng chuẩn mực:
 1. Chạy `book run ... --to polish` để Colab GPU + DeepSeek làm toàn bộ công việc nặng với chi phí tối thiểu.
