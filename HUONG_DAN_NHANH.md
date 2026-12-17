@@ -43,18 +43,19 @@ Yêu cầu sẵn trên máy: `git`, `uv`, và `node` (qua `fnm`/PATH) hoặc `bu
 Xác nhận `js-runtime: OK`, `katex-cache: OK`, `Authenticated: YES`, và `Active VMs: 0`.
 
 ### Bước 1 — Lập kế hoạch chương & tách PDF (`book plan` → `book split`)
+*(Dùng thư mục chuẩn `.\work\<slug>` đã được `.gitignore` bỏ qua để không làm bẩn `git status`.)*
 ```powershell
 # 1. Quét mục lục (outline / TOC text / --llm-toc) -> book_manifest.json
-& $CLI book plan "<books-dir>\<ten-sach>.pdf" -o ".\out_book\book_manifest.json"
+& $CLI book plan "<books-dir>\<ten-sach>.pdf" -o ".\work\<slug>\book_manifest.json"
 # (Nếu PDF không có bookmark và TOC phức tạp, thêm: --llm-toc --provider deepseek)
 
-# 2. Mở .\out_book\book_manifest.json rà số trang, rồi preview tách thử (--dry-run):
-& $CLI book split --manifest ".\out_book\book_manifest.json" `
-  -o ".\out_book\pdfs" --chapters 1-9 --no-appendix --dry-run
+# 2. Mở .\work\<slug>\book_manifest.json rà số trang, rồi preview tách thử (--dry-run):
+& $CLI book split --manifest ".\work\<slug>\book_manifest.json" `
+  -o ".\work\<slug>\pdfs" --chapters 1-9 --no-appendix --dry-run
 
 # 3. Tách thật từng chương sạch sẽ:
-& $CLI book split --manifest ".\out_book\book_manifest.json" `
-  -o ".\out_book\pdfs" --chapters 1-9 --no-appendix
+& $CLI book split --manifest ".\work\<slug>\book_manifest.json" `
+  -o ".\work\<slug>\pdfs" --chapters 1-9 --no-appendix
 ```
 
 ### Bước 2 — Trích xuất Colab GPU + Dịch song song DeepSeek (Tầng 1–2)
@@ -62,13 +63,13 @@ Luôn chạy `--dry-run` trước và thử 1–2 chương đầu (`--chapters 1
 
 ```powershell
 # Preview kế hoạch (không mở VM, không tốn tiền):
-& $CLI book run --manifest ".\out_book\book_manifest.json" -o ".\out_book" `
+& $CLI book run --manifest ".\work\<slug>\book_manifest.json" -o ".\work\<slug>" `
   --chapters 1-2 --no-appendix `
   --backend colab --colab-remote --gpu L4 --tier standard `
   --provider deepseek --workers 8 --domain vlsi --to translate --dry-run
 
 # Chạy thật (1 VM L4 dùng chung -> tự động stop trong finally -> DeepSeek 8 luồng):
-& $CLI book run --manifest ".\out_book\book_manifest.json" -o ".\out_book" `
+& $CLI book run --manifest ".\work\<slug>\book_manifest.json" -o ".\work\<slug>" `
   --chapters 1-2 --no-appendix `
   --backend colab --colab-remote --gpu L4 --tier standard `
   --provider deepseek --workers 8 --domain vlsi --to translate
@@ -80,12 +81,13 @@ Luôn chạy `--dry-run` trước và thử 1–2 chương đầu (`--chapters 1
 
 ### Bước 3 — Làm sạch trực quan & đổi tên với Antigravity Neon (Tầng 3)
 Mở chat Antigravity (model **Gemini 4 Neon** tự nhận skill `textbook-polish-html`) và dùng **Prompt 3** (cho 1 chương) hoặc **Prompt 4** (cho nhiều chương) ở **Mục 5** bên dưới.
+*(Bảo vệ ngữ cảnh 512k: với **≥3 chương**, dùng `/swarm` để mỗi chương chạy trên 1 worker mới 0%-context theo batch 3–4 chương; nếu chạy đơn agent thì gõ `/compact` sau mỗi 2–3 chương.)*
 
 ### Bước 4 — Build HTML MathML Offline, `index.html` & Gate 2 cho toàn sách
 Sau khi Neon chỉnh sửa/đổi tên từng chương, chạy lệnh sau để dựng/cập nhật HTML (tự nhận file đã đổi tên `Chương N - ...md` và tự vô hiệu cache nếu bạn vừa sửa tay) + cập nhật `index.html` **mà không xóa các chương đã dựng trước đó**:
 
 ```powershell
-& $CLI book run --manifest ".\out_book\book_manifest.json" -o ".\out_book" `
+& $CLI book run --manifest ".\work\<slug>\book_manifest.json" -o ".\work\<slug>" `
   --chapters 1-9 --no-appendix `
   --from build-html --to verify-html --offline-strict --build-index
 ```
@@ -107,7 +109,7 @@ Sau khi Neon chỉnh sửa/đổi tên từng chương, chạy lệnh sau để 
 | **Gate 1: Kiểm định Markdown** | `& $CLI verify-md "Chương 01 - Tên.md" --source "ch01.md" --vault-root "<vault>"` |
 | **Stage 4: Xuất HTML MathML offline tuyệt đối** | `& $CLI build-html "Chương 01 - Tên.md" -o "Chương 01 - Tên.html" --theme dark --offline-strict` |
 | **Gate 2: Kiểm định HTML & 100% parity** | `& $CLI verify-html "Chương 01 - Tên.html" --md "Chương 01 - Tên.md" --offline-strict` |
-| **Pipeline 1 chương (từ `polish` → `verify-html`)** | `& $CLI pipeline "ch01.vi.md" -o ".\out" --from polish --to verify-html --offline-strict --fail-fast` |
+| **Pipeline 1 chương (từ `polish` → `verify-html`)** | `& $CLI pipeline "ch01.vi.md" -o ".\work\<slug>" --from polish --to verify-html --offline-strict --fail-fast` |
 | **Kiểm tra / Tắt khẩn cấp mọi VM Colab** | `& $CLI colab status` · `.\.venv\Scripts\colab.exe sessions` · `.\.venv\Scripts\colab.exe stop --all` |
 
 ---
@@ -120,7 +122,10 @@ Sau khi Neon chỉnh sửa/đổi tên từng chương, chạy lệnh sau để 
 - **Giữ sạch 100% Obsidian Vault:**
   - KaTeX luôn nằm ở `%LOCALAPPDATA%\mineru-pdf-markdown\katex` — **không bao giờ tạo `node_modules` trong vault**.
   - Mọi `--json-report` luôn ghi ra `$env:TEMP\...` (ngoài vault). Khi chạy `pipeline` trên file nằm trong vault (có `.obsidian`), `.pipeline_state.json` tự động chuyển ra cache ngoài vault (hoặc chỉ định `--state-dir "$env:TEMP\state"`).
-  - Không commit `.env` (`.gitignore` đã chặn `.env`, `.env.*`, `.venv/`, `.pipeline_state.json`, `.done`, `.*.jsonl`).
+  - Không commit `.env` hoặc thư mục dựng sách tạm (`.gitignore` đã chặn `.env`, `.env.*`, `.venv/`, `work/`, `.pipeline_state.json`, `.done`, `.*.jsonl`).
+- **Bảo vệ giới hạn ngữ cảnh 512k (Context-Budget):**
+  - Với sách **≥3 chương**, luôn dùng `/swarm` (1 worker mới 0%-context cho từng chương, chạy song song từng batch 3–4 chương và kết thúc ngay sau khi xong) thay vì xử lý tuần tự trong một phiên duy nhất; nếu chạy đơn agent thì gõ `/compact` sau mỗi 2–3 chương.
+  - Chỉ đọc JSON report và cửa sổ dòng (±25 dòng) quanh vị trí lỗi/hình nổi, và chỉ soi vision các ảnh bị `audit-images` gắn cờ (gom contact-sheet nếu >8 ảnh).
 - **Xử lý sự cố thường gặp:**
   - *Rớt mạng / cắt cụt giữa chừng khi dịch:* chạy lại đúng lệnh `translate` hoặc `book run` (không dùng `--no-resume`) — hệ thống giữ checkpoint các chunk đã đạt chuẩn và chỉ dịch lại phần thiếu/lỗi.
   - *Sửa tay `.md` xong build HTML lại:* chỉ cần chạy lại `build-html` hoặc `book run --from build-html --to verify-html` — SHA-256 thay đổi sẽ tự động bỏ cache cũ và dựng HTML mới.
@@ -140,25 +145,25 @@ Tự suy luận thư mục làm việc & domain, kiểm tra bẫy bookmark/phụ
 
 ### 2. Trích xuất Colab GPU + Dịch DeepSeek an toàn CU (Tầng 1–2)
 ```text
-Dùng skill book-autopilot chạy Stage 1 (Colab L4) + Stage 2 (DeepSeek) cho thư mục ".\out_book", chương 1-2 (bỏ phụ lục).
+Dùng skill book-autopilot chạy Stage 1 (Colab L4) + Stage 2 (DeepSeek) cho thư mục ".\work\<slug>", chương 1-2 (bỏ phụ lục).
 Kiểm tra colab status trước/sau (đảm bảo Active VMs: 0) và chạy --dry-run cho tôi xác nhận trước khi mở VM.
 ```
 *(Chạy tiếp chỉ cần đổi `chương 1-2` → `chương 3-9` — tự resume; bỏ cụm `(bỏ phụ lục)` nếu muốn xử lý cả phụ lục.)*
 
 ### 3. Hoàn thiện trực quan & xuất HTML cho 1 chương (Tầng 3)
 ```text
-Dùng skill book-autopilot + textbook-polish-html hoàn thiện chương: ".\out_book\chapters\<slug>\<slug>.vi.md"
+Dùng skill book-autopilot + textbook-polish-html hoàn thiện chương: ".\work\<slug>\chapters\<ch-slug>\<ch-slug>.vi.md"
 Tự lấy metadata & --source từ manifest, soi ảnh rác bằng vision, nối câu bị hình nổi, đổi tên tiếng Việt, không để rác vào vault và vượt đủ 2 gate verify-md & verify-html --offline-strict.
 ```
 *(Nếu lưu trong Obsidian Vault khác thư mục hiện tại, chỉ cần thêm 1 dòng: `Vault: "<vault-dir>"`.)*
 
-### 4. Hoàn thiện nhiều chương & dựng `index.html` toàn sách
-*(Với 4+ chương, gõ thêm `/goal` để chạy bền bỉ đến xong hoặc `/swarm` để làm song song từng chương.)*
+### 4. Hoàn thiện nhiều chương, dựng `index.html` & xuất sạch sang Obsidian Vault
+*(Bảo vệ ngữ cảnh 512k: với **≥3 chương**, dùng `/swarm` để mỗi chương chạy trên 1 worker mới 0%-context theo batch 3–4 chương; nếu chạy đơn agent thì gõ `/compact` sau mỗi 2–3 chương hoặc thêm `/goal` để chạy bền bỉ.)*
 ```text
-Dùng skill book-autopilot + textbook-polish-html hoàn thiện từng chương 1-9 trong ".\out_book": tự lấy metadata & --source từ manifest, soi ảnh rác bằng vision, nối câu bị hình nổi, đổi tên tiếng Việt, không để rác vào vault và vượt đủ 2 gate verify-md & verify-html --offline-strict.
-Sau đó dựng HTML offline & cập nhật index.html toàn sách mà không làm mất các chương đã làm trước đó.
+Dùng skill book-autopilot + textbook-polish-html hoàn thiện từng chương 1-9 trong ".\work\<slug>": tự lấy metadata & --source từ manifest, soi ảnh rác bằng vision, nối câu bị hình nổi, đổi tên tiếng Việt, không để rác vào vault và vượt đủ 2 gate verify-md & verify-html --offline-strict.
+Sau đó dựng HTML offline, cập nhật index.html toàn sách (không làm mất chương cũ) và xuất sạch thành phẩm (.md, .html, images/, index.html phẳng — tuyệt đối không copy file tạm/JSON/PDF) vào "<vault-dir>\Sách\<Category>\<Book Title>", rồi chạy lại verify-md & verify-html --offline-strict kiểm chứng.
 ```
-*(Nếu lưu trong Obsidian Vault khác thư mục hiện tại, chỉ cần thêm 1 dòng: `Vault: "<vault-dir>"`.)*
+*(Thay `<vault-dir>\Sách\<Category>\<Book Title>` bằng thư mục sách đích trong Obsidian Vault của bạn; bỏ đoạn xuất sang vault nếu chỉ muốn giữ trong `.\work\<slug>`.)*
 
 ### 5. Tự sửa lỗi khi chương bị FAIL `verify-md` hoặc `verify-html`
 ```text

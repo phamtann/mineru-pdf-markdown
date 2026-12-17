@@ -29,6 +29,9 @@ dist/
 # Node / JS tooling
 node_modules/
 
+# Official local book build workspace (keeps git status clean)
+work/
+
 # Optional conversion outputs (uncomment to ignore locally)
 # *_mineru/
 # *_splits/

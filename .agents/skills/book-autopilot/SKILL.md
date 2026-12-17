@@ -6,8 +6,9 @@ description: >-
   failing HTML/MD file and asks to plan/split chapters, run Colab GPU extraction
   and DeepSeek translation, polish chapters into Obsidian + offline MathML HTML
   (delegating Stage 3-4 chapter polish to sibling skill textbook-polish-html),
-  rebuild book index.html, repair failed verification gates, process a single
-  paper PDF, or recover the environment after a Windows reinstall.
+  rebuild book index.html, publish clean deliverables to an Obsidian vault,
+  repair failed verification gates, process a single paper PDF, or recover the
+  environment after a Windows reinstall.
 ---
 
 # Book Autopilot Orchestrator (`mineru-pdf-markdown`)
@@ -36,14 +37,19 @@ $CLI = if (Test-Path ".\.venv\Scripts\mineru-md.exe") { ".\.venv\Scripts\mineru-
    - NEVER write `node_modules/`, `*.json` reports, `.ipynb`, or `.pipeline_state.json` inside an Obsidian vault. Always write `--json-report` to `$env:TEMP` (or scratch outside the vault), keep KaTeX in `%LOCALAPPDATA%\mineru-pdf-markdown\katex`, and pass `--state-dir "$env:TEMP\mineru_state"` if needed.
 5. **No Redundant LLM Polish**: NEVER pass `--llm` to `polish` during interactive Stage 3 edits — edit directly with `edit_file`.
 6. **Mandatory Quality Gates**: Never declare Stage 3 or Stage 4 complete until `verify-md` exits `0` AND `verify-html --md --offline-strict` exits `0`.
+7. **512k Context-Budget Protection**:
+   - **Stage 1–2 (`book split` + `book run --to translate`)**: Run in a single CLI worker that NEVER reads chapter `.md` files or images into context.
+   - **Stage 3–4 with ≥3 chapters**: NEVER process all chapters sequentially inside one agent/worker. Spawn **1 fresh 0%-context worker/subagent per chapter** (in parallel batches of 3–4) and terminate/kill each worker immediately after it posts a concise 5-line completion summary. In single-agent mode (without `/swarm`), recommend `/compact` every 2–3 chapters.
+   - **Targeted Line-Window Reads**: Inside every Stage 3–4 chapter worker, NEVER read an entire multi-thousand-line `.md` file; read `polish` / `verify-md` JSON reports first and use `read_file` with targeted `StartLine`/`EndLine` windows (±25 lines around `floating_figures` or failing lines).
+   - **Selective Vision Audit**: ONLY inspect images flagged by `audit-images` (`junk_candidates`, `duplicates`, `near_duplicate`, `badge_icon`, `tiny`) plus images adjacent to `floating_figures`. If >8 images need visual inspection, generate a Pillow contact-sheet JPEG/PNG in `$env:TEMP` (grid of labeled thumbnails, e.g. 4×4) to inspect 12–16 images per `read_file`.
 
 ## Single-Input Auto-Discovery Rules
 
 Never ask the user to repeat paths or metadata that already exist on disk:
 
 - **Given ONLY `<pdf_path>` (+ optional chapters/domain)**:
-  1. Derive a clean ASCII slug from `<pdf_path>` stem and set work directory to `.\out_<slug>` (outside any `.obsidian` vault) unless the user specified `-o`.
-  2. Run `book plan "<pdf_path>" -o ".\out_<slug>\book_manifest.json"`.
+  1. Derive a clean ASCII slug from `<pdf_path>` stem and set work directory to `.\work\<slug>` (gitignored, inside repo workspace, strictly outside any `.obsidian` vault) unless the user specified `-o`.
+  2. Run `book plan "<pdf_path>" -o ".\work\<slug>\book_manifest.json"`.
   3. Read `book_manifest.json` to extract `book_title`, `authors`, chapter/appendix page ranges, and infer `--domain` (`vlsi` for CMOS/VLSI/RISC-V/digital design, `cs` for algorithms/OS/networking/compilers, else `general`).
 - **Given ONLY `<chapter_md_path>` or `<book_dir>` (+ optional chapters)**:
   1. Locate `book_manifest.json` in `<book_dir>` or ancestor directories (`..`, `../..`) to auto-fill `--book`, `--authors`, `--chapter`, and `--source-pages`.
@@ -79,13 +85,15 @@ Never ask the user to repeat paths or metadata that already exist on disk:
 2. Load `.agents/skills/textbook-polish-html/SKILL.md` and run Steps 0–7 (deterministic `polish`, Pillow + vision `audit-images`, targeted `edit_file` semantic fixes, dry-run → `--apply` `rename`, Gate 1 `verify-md`, `build-html --theme dark --offline-strict`, Gate 2 `verify-html --md --offline-strict`).
 
 ### D. Multi-Chapter Finish & Incremental `index.html`
-1. Run **full Playbook C on every requested chapter** in `<work_dir>\chapters\` — including Pillow + multimodal vision image audit (`audit-images`), floating-figure sentence repair, backlink-safe Vietnamese `rename --apply`, zero vault pollution, and both Gate 1 (`verify-md`) & Gate 2 (`verify-html --md --offline-strict`). **NEVER skip visual image audit or floating-figure checks on later chapters in a batch** (recommend `/goal` or `/swarm` when processing 4+ chapters).
-2. Rebuild any updated/renamed chapters and refresh the book `index.html` (automatically preserves previously built chapters):
+1. Follow **Guardrail #7 (512k Context-Budget Protection)**: for **≥3 chapters**, spawn **1 fresh 0%-context worker/subagent per chapter** in parallel batches of 3–4 (killing each worker right after its 5-line completion summary), or recommend `/compact` every 2–3 chapters in single-agent mode (use `/goal` or `/swarm` for 4+ chapters).
+2. Run **full Playbook C on every requested chapter** in `<work_dir>\chapters\` — including targeted JSON-first reads, selective Pillow + multimodal vision image audit (`audit-images`), floating-figure sentence repair, backlink-safe Vietnamese `rename --apply`, zero vault pollution, and both Gate 1 (`verify-md`) & Gate 2 (`verify-html --md --offline-strict`). **NEVER skip visual image audit or floating-figure checks on later chapters in a batch.**
+3. Rebuild any updated/renamed chapters and refresh the book `index.html` (automatically preserves previously built chapters):
    ```powershell
    & $CLI book run --manifest "<work_dir>\book_manifest.json" -o "<work_dir>" `
      --chapters <spec> --no-appendix `
      --from build-html --to verify-html --offline-strict --build-index
    ```
+4. When ready to deliver into the user's Obsidian vault, run **Playbook H**.
 
 ### E. Repair a Failing `verify-md` or `verify-html` Gate
 1. Run the failing gate with `--json-report "$env:TEMP\gate_err.json"`:
@@ -99,7 +107,7 @@ Never ask the user to repeat paths or metadata that already exist on disk:
 1. Pre-flight (`& $CLI colab status` if using Colab).
 2. Run Stages 1–2:
    ```powershell
-   & $CLI pipeline "<paper.pdf>" -o ".\out_<slug>" `
+   & $CLI pipeline "<paper.pdf>" -o ".\work\<slug>" `
      --backend colab --colab-remote --gpu L4 --tier standard `
      --provider deepseek --workers 8 --domain <domain> --to translate --fail-fast
    ```
@@ -115,3 +123,13 @@ Never ask the user to repeat paths or metadata that already exist on disk:
    .\.venv\Scripts\pytest.exe -v
    ```
 2. Report results concisely plus the 3 manual steps for the user: (1) restore `.env`, (2) run `.\.venv\Scripts\colab.exe usage` for OAuth2 login, and (3) copy `assets\obsidian\textbook-layout.css` to `<vault>\.obsidian\snippets\textbook-layout.css`.
+
+### H. Clean Publish to Obsidian Vault (`<vault-dir>\Sách\<Category>\<Book Title>\`)
+1. **Precondition**: ONLY run after ALL selected chapters in `.\work\<slug>` have passed **both** `verify-md` (exit `0`) AND `verify-html --md --offline-strict` (exit `0`).
+2. **Copy ONLY clean deliverables** into the flat target book folder (`<vault-dir>\Sách\<Category>\<Book Title>\` or the user-specified vault directory):
+   - Final renamed `Chương NN - ....md` / `Phụ lục X - ....md` files
+   - Corresponding `.html` files
+   - Merged `images/` directory — verify no filename collision with differing SHA-256 hashes, and copy ONLY images referenced by the final `.md` files (never copy unreferenced junk)
+   - A flat-linked `index.html` whose chapter links point to `./Chương NN - ....html` (rather than `chapters/<slug>/...`)
+3. **Strict Exclusion**: NEVER copy `.done`, `.pipeline_state.json`, `.*.jsonl`, `book_manifest.json`, `pdfs/`, or raw pre-polish `.md` files into the vault.
+4. **Post-Publish Verification**: Re-run `verify-md` and `verify-html --md --offline-strict` on every published file inside the target vault folder (writing any `--json-report` to `$env:TEMP`) and confirm 100% PASS with zero broken image links.

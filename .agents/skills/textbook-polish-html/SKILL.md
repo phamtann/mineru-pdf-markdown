@@ -13,6 +13,9 @@ Use this skill when the user has a translated Vietnamese textbook Markdown chapt
 2. **CLI-First Execution**: Always invoke the project's local `uv` environment (`.venv\Scripts\mineru-md.exe` or `uv run mineru-md` inside the repository root) for deterministic formatting, image auditing, backlink-safe renaming, KaTeX MathML rendering, and verification. Never hand-write throwaway HTML builders or regex scripts.
 3. **Never Trust Unverified Output**: Stage 3 is NOT done until `mineru-md verify-md` exits `0`. Stage 4 is NOT done until `mineru-md verify-html --md` exits `0`.
 4. **Zero Content Loss**: Never summarize, abbreviate, or drop paragraphs, equations, examples, or exercises during semantic repairs. Keep all image links intact unless confirmed junk by visual inspection AND not referenced by any other chapter in the vault.
+5. **512k Context-Budget Rules (Steps 1–3)**:
+   - **JSON-First, Line-Window Reads**: NEVER read an entire multi-thousand-line `.md` file into context. Always inspect `polish_report.json` / `audit_report.json` / `verify-md` JSON reports first, then call `read_file` with targeted `StartLine`/`EndLine` windows (±25 lines around `floating_figures`, warnings, or failing lines).
+   - **Selective Vision & Contact Sheets**: Restrict multimodal vision `read_file` ONLY to images flagged by `audit-images` (`junk_candidates`, `duplicates`, `near_duplicate`, `badge_icon`, `tiny`) plus images adjacent to `floating_figures`. If >8 images need visual review, generate a Pillow contact-sheet JPEG/PNG in `$env:TEMP` (grid of labeled thumbnails, e.g. 4×4) to inspect 12–16 images per `read_file`.
 
 ## Standard Workflow (Stage 3 → Gate 1 → Stage 4 → Gate 2)
 
@@ -42,9 +45,10 @@ Run deterministic `polish` first to inject YAML frontmatter (`cssclasses: [textb
   --json-report "<scratch>\polish_report.json"
 ```
 
-Inspect `<scratch>\polish_report.json`:
+Inspect `<scratch>\polish_report.json` **before** reading any Markdown lines:
 - Check `floating_figures`: line numbers where a figure/table splits a sentence in half.
 - Check `warnings`: any `section_gap` (missing subsection numbering from LLM truncation) or malformed LaTeX warnings.
+- Use `read_file` with `StartLine`/`EndLine` (±25 lines around reported line numbers) instead of loading the full chapter.
 
 ### Step 2 — Pillow + Visual Image Audit (Multimodal Neon Inspection)
 First run the read-only Pillow auditor (NEVER pass `--apply --delete-junk` blindly):
@@ -55,7 +59,7 @@ First run the read-only Pillow auditor (NEVER pass `--apply --delete-junk` blind
   --json-report "<scratch>\audit_report.json"
 ```
 
-Then use your **multimodal vision** (`read_file` on image paths) ONLY on flagged items in `audit_report.json` (`junk_candidates`, `duplicates`, `items[]`):
+Then use your **multimodal vision** (`read_file` on image paths) ONLY on images flagged in `audit_report.json` (`junk_candidates`, `duplicates`, `near_duplicate`, `badge_icon`, `tiny`) plus images adjacent to `floating_figures` (when >8 images need review, pack labeled thumbnails into a 4×4 Pillow contact sheet in `$env:TEMP` to inspect 12–16 images per `read_file`):
 - **`junk_candidates`** (tiny margin icons, publisher badges, blank crops, running-header artifacts): visually confirm whether each image is truly decorative junk vs. a real symbol/diagram.
   - Only delete confirmed junk that is NOT listed in `protected_files` (cross-chapter references). Once visually confirmed safe, run `& $CLI audit-images ... --vault-root "<vault>" --apply --delete-junk` (which deletes unshared confirmed junk AND atomically removes their Markdown image references so Gate 1 `verify-md` stays green) — or edit out specific links manually if only a subset should be dropped.
 - **`duplicates`**: inspect near-duplicate image pairs (`dHash`) and collapse true duplicates to one canonical `images/<hash>.jpg` reference.
@@ -63,7 +67,7 @@ Then use your **multimodal vision** (`read_file` on image paths) ONLY on flagged
 - **`missing_count > 0`**: stop and locate the missing image from Stage 1 raw output before continuing (or if OCR misparsed a figure as broken LaTeX with no original image, replace with a clean GFM summary table + missing-image note).
 
 ### Step 3 — Targeted Semantic Polish (Neon-Only High-Value Edits)
-Using `edit_file` directly on `<output.polished.md>` (do **NOT** pass `--llm` to `polish` during interactive Step 3 repairs — direct targeted edits avoid extra API cost and prevent overwriting manual fixes), fix ONLY the structural/semantic issues deterministic code cannot solve:
+Using `edit_file` directly on `<output.polished.md>` (inspecting only targeted ±25-line windows via `read_file` with `StartLine`/`EndLine`, and **NOT** passing `--llm` to `polish` during interactive Step 3 repairs — direct targeted edits avoid extra API cost and prevent overwriting manual fixes), fix ONLY the structural/semantic issues deterministic code cannot solve:
 1. **Floating-figure sentence splits** (from `floating_figures` in `polish_report.json`): rejoin the broken sentence cleanly in prose and move the figure block (`![]()` + `*Hình X.Y: ...*`) cleanly between paragraphs.
 2. **Untranslated headings / captions / table headers**: translate leftover English headings or caption prefixes while preserving technical acronyms (RISC-V, CMOS, ALU, Pipeline, FSM, RTL, SRAM, DRAM).
 3. **Broken equation / OCR artifacts**: repair garbled symbols, split display equations, or mis-leveled sub-headings (`##` vs `###`) without altering mathematical meaning.
@@ -104,13 +108,13 @@ When starting from a full textbook PDF, recommend the 3-layer workflow:
 1. **Plan & Split**: `mineru-md book plan "<book.pdf>" -o book_manifest.json`
 2. **Heavy Compute (Colab GPU + DeepSeek parallel)**:
    ```powershell
-   mineru-md book run "<book.pdf>" -o "<out_dir>" --chapters 1-9 `
+   mineru-md book run "<book.pdf>" -o ".\work\<slug>" --chapters 1-9 `
      --backend colab --colab-remote --gpu L4 --tier standard `
      --provider deepseek --workers 8 --domain vlsi `
      --to polish
    ```
    *(If Colab L4 returns transient HTTP 503 capacity error, switch `--gpu T4`.)*
-3. **Interactive Neon Finish**: Apply Steps 2–7 above per chapter, then run `mineru-md book run "<book.pdf>" -o "<out_dir>" --from build-html --to verify-html --offline-strict --build-index` to rebuild updated/renamed chapters and refresh the book `index.html` (preserving all previously built chapters).
+3. **Interactive Neon Finish**: Apply Steps 2–7 above per chapter (for ≥3 chapters, spawn 1 fresh 0%-context worker per chapter in batches of 3–4 via `/swarm`, or run `/compact` every 2–3 chapters in single-agent mode), then run `mineru-md book run "<book.pdf>" -o ".\work\<slug>" --from build-html --to verify-html --offline-strict --build-index` to rebuild updated/renamed chapters and refresh the book `index.html` (preserving all previously built chapters).
 
 ## Concise Completion Report Format
 When finished, report in a compact table:
