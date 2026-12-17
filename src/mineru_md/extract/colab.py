@@ -1008,9 +1008,15 @@ from pypdf import PdfReader, PdfWriter
 
 os.environ["MINERU_UPDATE_CHECK_ENABLED"] = "false"
 
-_SINGLE_PAGE_TIMEOUT = float(os.environ.get("MINERU_COLAB_SINGLE_PAGE_TIMEOUT", "180"))
-_MIN_PART_TIMEOUT = float(os.environ.get("MINERU_COLAB_MIN_PART_TIMEOUT", "240"))
-_SEC_PER_PAGE = float(os.environ.get("MINERU_COLAB_SEC_PER_PAGE", "18"))
+_TIMEOUT_BASE = float(os.environ.get("MINERU_COLAB_TIMEOUT_BASE", "60"))
+_TIMEOUT_PER_PAGE = float(os.environ.get("MINERU_COLAB_TIMEOUT_PER_PAGE", "8"))
+_TIMEOUT_MAX = float(os.environ.get("MINERU_COLAB_TIMEOUT_MAX", "300"))
+_BASIC_TIMEOUT_BASE = float(os.environ.get("MINERU_COLAB_BASIC_TIMEOUT_BASE", "45"))
+_BASIC_TIMEOUT_PER_PAGE = float(os.environ.get("MINERU_COLAB_BASIC_TIMEOUT_PER_PAGE", "6"))
+_BASIC_TIMEOUT_MAX = float(os.environ.get("MINERU_COLAB_BASIC_TIMEOUT_MAX", "240"))
+_FALLBACK_BASIC_TIMEOUT = float(os.environ.get("MINERU_COLAB_FALLBACK_BASIC_TIMEOUT", "90"))
+_FALLBACK_FLASH_TIMEOUT = float(os.environ.get("MINERU_COLAB_FALLBACK_FLASH_TIMEOUT", "60"))
+_VLM_HANG_THRESHOLD = int(os.environ.get("MINERU_COLAB_VLM_HANG_THRESHOLD", "2"))
 _HEARTBEAT_INTERVAL = float(os.environ.get("MINERU_COLAB_HEARTBEAT_INTERVAL", "30"))
 _PART_DIR_RE = re.compile(r"^p(\\d{{4}})_(\\d{{4}})$")
 
@@ -1243,6 +1249,8 @@ def _find_cli():
     raise RuntimeError("mineru-kit / mineru CLI not found on Colab VM")
 
 cli_kind, cli_bin = _find_cli()
+active_tier = TIER
+vlm_hang_count = 0
 
 reader = PdfReader(str(REMOTE_PDF))
 total_pages = len(reader.pages)
@@ -1250,6 +1258,11 @@ print(
     f"[colab-runner] Parsing {{REMOTE_PDF.name}} ({{total_pages}} pages) via {{cli_kind}} tier={{TIER}} split={{PAGES_PER_SPLIT}}",
     flush=True,
 )
+
+def _calc_part_timeout(n, tier_name):
+    if cli_kind == "mineru-kit" and tier_name == "basic":
+        return min(_BASIC_TIMEOUT_MAX, _BASIC_TIMEOUT_BASE + n * _BASIC_TIMEOUT_PER_PAGE)
+    return min(_TIMEOUT_MAX, _TIMEOUT_BASE + n * _TIMEOUT_PER_PAGE)
 
 def _is_part_done(part_dir):
     return (part_dir / ".part_done").is_file() and any(part_dir.rglob("*.md"))
@@ -1296,37 +1309,38 @@ def _run_parse_attempt(part_pdf, part_dir, tier_to_use, label, part_timeout):
             proc = _run_with_heartbeat(cmd, label, timeout=part_timeout, check=False)
             if proc.returncode != 0:
                 part_zip.unlink(missing_ok=True)
-                return False, f"exit code {{proc.returncode}}"
+                return False, f"exit code {{proc.returncode}}", False
             if not part_zip.is_file() or part_zip.stat().st_size == 0:
                 part_zip.unlink(missing_ok=True)
-                return False, "missing output zip"
+                return False, "missing output zip", False
             try:
                 with zipfile.ZipFile(part_zip, "r") as zf:
                     zf.extractall(part_dir)
             except zipfile.BadZipFile as exc:
-                return False, f"corrupt output zip: {{exc}}"
+                return False, f"corrupt output zip: {{exc}}", False
             finally:
                 part_zip.unlink(missing_ok=True)
             if not any(part_dir.rglob("*.md")):
-                return False, "no markdown produced"
-            return True, "ok"
+                return False, "no markdown produced", False
+            return True, "ok", False
         except subprocess.TimeoutExpired:
             part_zip.unlink(missing_ok=True)
-            return False, f"timed out after {{part_timeout:g}}s"
+            return False, f"timed out after {{part_timeout:g}}s", True
     else:
         cmd = [cli_bin, "-p", str(part_pdf), "-o", str(part_dir), "-l", LANGUAGE]
         print("[colab-runner] Exec:", " ".join(cmd), flush=True)
         try:
             proc = _run_with_heartbeat(cmd, label, timeout=part_timeout, check=False)
             if proc.returncode != 0:
-                return False, f"exit code {{proc.returncode}}"
+                return False, f"exit code {{proc.returncode}}", False
             if not any(part_dir.rglob("*.md")):
-                return False, "no markdown produced"
-            return True, "ok"
+                return False, "no markdown produced", False
+            return True, "ok", False
         except subprocess.TimeoutExpired:
-            return False, f"timed out after {{part_timeout:g}}s"
+            return False, f"timed out after {{part_timeout:g}}s", True
 
 def _parse_range(start, end):
+    global active_tier, vlm_hang_count
     n = end - start
     if n <= 0:
         return
@@ -1359,24 +1373,25 @@ def _parse_range(start, end):
             _parse_range(gs, ge)
         return
 
-    part_timeout = _SINGLE_PAGE_TIMEOUT if n == 1 else max(_MIN_PART_TIMEOUT, n * _SEC_PER_PAGE)
+    tier_used = active_tier
+    part_timeout = _calc_part_timeout(n, tier_used)
     part_pdf = _materialize_range_pdf(start, end)
     t_start = time.monotonic()
     print(
-        f"[colab-runner] Parsing pages {{start + 1}}-{{end}} ({{n}}p, timeout={{part_timeout:g}}s)...",
+        f"[colab-runner] Parsing pages {{start + 1}}-{{end}} ({{n}}p, tier={{tier_used}}, timeout={{part_timeout:g}}s)...",
         flush=True,
     )
-    ok, reason = _run_parse_attempt(
+    ok, reason, timed_out = _run_parse_attempt(
         part_pdf,
         part_dir,
-        TIER,
+        tier_used,
         f"{{cli_kind}} pages {{start + 1}}-{{end}}",
         part_timeout,
     )
     if ok:
         (part_dir / ".part_done").write_text("ok\\n", encoding="utf-8")
         elapsed = int(time.monotonic() - t_start)
-        print(f"[colab-runner] Finished pages {{start + 1}}-{{end}} in {{elapsed}}s", flush=True)
+        print(f"[colab-runner] Finished pages {{start + 1}}-{{end}} in {{elapsed}}s (tier={{tier_used}})", flush=True)
         if part_pdf != REMOTE_PDF:
             part_pdf.unlink(missing_ok=True)
         return
@@ -1395,30 +1410,69 @@ def _parse_range(start, end):
         _parse_range(mid, end)
         return
 
-    # Single pathological page: retry once with --tier fast if mineru-kit and TIER != "fast"
-    if cli_kind == "mineru-kit" and TIER != "fast":
+    # Track isolated VLM timeouts and demote remaining chapter ranges to --tier basic once threshold hit
+    if timed_out and cli_kind == "mineru-kit" and tier_used in ("standard", "advanced"):
+        vlm_hang_count += 1
+        if (
+            vlm_hang_count >= _VLM_HANG_THRESHOLD
+            and TIER in ("standard", "advanced")
+            and active_tier != "basic"
+        ):
+            active_tier = "basic"
+            print(
+                f"[WARN] [colab-runner] Repeated VLM timeouts ({{_VLM_HANG_THRESHOLD}}+) in {{REMOTE_PDF.name}} -> "
+                f"switching remaining ranges to --tier basic",
+                flush=True,
+            )
+
+    # Single pathological page fallback chain: --tier basic (90s) -> --tier flash (60s) -> pypdf
+    if cli_kind == "mineru-kit" and tier_used not in ("basic", "flash"):
         print(
             f"[WARN] [colab-runner] Page {{start + 1}} timed out/failed ({{reason}}) -> "
-            f"retrying once with --tier fast (timeout={{_SINGLE_PAGE_TIMEOUT:g}}s)",
+            f"retrying with --tier basic (timeout={{_FALLBACK_BASIC_TIMEOUT:g}}s)",
             flush=True,
         )
-        t_fast = time.monotonic()
-        ok_fast, reason_fast = _run_parse_attempt(
+        t_basic = time.monotonic()
+        ok_basic, reason_basic, _ = _run_parse_attempt(
             part_pdf,
             part_dir,
-            "fast",
-            f"{{cli_kind}} page {{start + 1}} (--tier fast)",
-            _SINGLE_PAGE_TIMEOUT,
+            "basic",
+            f"{{cli_kind}} page {{start + 1}} (--tier basic)",
+            _FALLBACK_BASIC_TIMEOUT,
         )
-        if ok_fast:
-            (part_dir / ".part_done").write_text("ok-fast\\n", encoding="utf-8")
-            elapsed = int(time.monotonic() - t_fast)
-            print(f"[colab-runner] Finished pages {{start + 1}}-{{end}} in {{elapsed}}s (tier=fast)", flush=True)
+        if ok_basic:
+            (part_dir / ".part_done").write_text("ok-basic\\n", encoding="utf-8")
+            elapsed = int(time.monotonic() - t_basic)
+            print(f"[colab-runner] Finished pages {{start + 1}}-{{end}} in {{elapsed}}s (tier=basic)", flush=True)
             if part_pdf != REMOTE_PDF:
                 part_pdf.unlink(missing_ok=True)
             return
         shutil.rmtree(part_dir, ignore_errors=True)
-        reason = f"{{reason}}; --tier fast: {{reason_fast}}"
+        reason = f"{{reason}}; --tier basic: {{reason_basic}}"
+
+    if cli_kind == "mineru-kit" and tier_used != "flash":
+        print(
+            f"[WARN] [colab-runner] Page {{start + 1}} timed out/failed ({{reason}}) -> "
+            f"retrying with --tier flash (timeout={{_FALLBACK_FLASH_TIMEOUT:g}}s)",
+            flush=True,
+        )
+        t_flash = time.monotonic()
+        ok_flash, reason_flash, _ = _run_parse_attempt(
+            part_pdf,
+            part_dir,
+            "flash",
+            f"{{cli_kind}} page {{start + 1}} (--tier flash)",
+            _FALLBACK_FLASH_TIMEOUT,
+        )
+        if ok_flash:
+            (part_dir / ".part_done").write_text("ok-flash\\n", encoding="utf-8")
+            elapsed = int(time.monotonic() - t_flash)
+            print(f"[colab-runner] Finished pages {{start + 1}}-{{end}} in {{elapsed}}s (tier=flash)", flush=True)
+            if part_pdf != REMOTE_PDF:
+                part_pdf.unlink(missing_ok=True)
+            return
+        shutil.rmtree(part_dir, ignore_errors=True)
+        reason = f"{{reason}}; --tier flash: {{reason_flash}}"
 
     # Final fallback: extract page text cleanly via pypdf
     if part_pdf != REMOTE_PDF:

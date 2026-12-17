@@ -6,14 +6,15 @@ import io
 import os
 import subprocess
 from pathlib import Path
-from typing import Callable, List, Optional
+from typing import Callable, List, Optional, Sequence
 
 import pytest
 
 from mineru_md.config import AppConfig
 from mineru_md.doctor import run_doctor
-from mineru_md.extract.base import ExtractOptions
+from mineru_md.extract.base import ExtractOptions, VALID_MINERU_TIERS
 from mineru_md.extract.colab import (
+    VALID_COLAB_TIERS,
     ColabAuthStatus,
     ColabExtractionBackend,
     ColabRemoteResult,
@@ -756,10 +757,11 @@ def _create_fake_mineru_kit_shim(
     *,
     calls_log: Path,
     hung_pids_log: Path,
-    hang_marker: str = "PAGE_3_CONTENT",
-    hang_on_fast: bool = False,
+    hang_markers: Sequence[str] = ("PAGE_3_CONTENT",),
+    hang_tiers: Sequence[str] = ("standard", "advanced"),
+    fail_markers_by_tier: Optional[dict[str, List[str]]] = None,
 ) -> Path:
-    """Create a cross-platform fake ``mineru-kit`` CLI shim that hangs on a specific page."""
+    """Create a cross-platform fake MinerU 4.4 ``mineru-kit`` CLI shim for bisect/tier tests."""
     import sys
 
     shim_dir.mkdir(parents=True, exist_ok=True)
@@ -774,6 +776,7 @@ import zipfile
 from pathlib import Path
 from pypdf import PdfReader
 
+VALID_TIERS = ("flash", "basic", "standard", "advanced")
 args = sys.argv[1:]
 assert args[0] == "parse", f"unexpected args: {{args}}"
 pdf_path = Path(args[1])
@@ -788,9 +791,19 @@ with open(calls_log, "a", encoding="utf-8") as fh:
     fh.write(json.dumps({{"tier": tier, "pages": page_texts}}) + "\\n")
     fh.flush()
 
-hang_marker = {hang_marker!r}
-hang_on_fast = {hang_on_fast!r}
-should_hang = any(hang_marker in t for t in page_texts) and (hang_on_fast or tier != "fast")
+if tier not in VALID_TIERS:
+    print(f"Error: invalid --tier {{tier!r}} (expected one of {{VALID_TIERS}})", file=sys.stderr)
+    sys.exit(1)
+
+fail_markers_by_tier = {dict(fail_markers_by_tier or {})!r}
+for marker in fail_markers_by_tier.get(tier, []):
+    if any(marker in t for t in page_texts):
+        print(f"Error: simulated {{tier}} failure on {{marker}}", file=sys.stderr)
+        sys.exit(1)
+
+hang_markers = {list(hang_markers)!r}
+hang_tiers = {list(hang_tiers)!r}
+should_hang = tier in hang_tiers and any(m in t for t in page_texts for m in hang_markers)
 if should_hang:
     child = subprocess.Popen(
         [sys.executable, "-c", "import time; time.sleep(60)"],
@@ -853,7 +866,100 @@ def test_colab_defaults_and_cli_alignment() -> None:
     assert ns_alias.timeout == 420
 
 
-def test_build_parse_script_bisect_fast_tier_and_process_group_kill(tmp_path: Path) -> None:
+def test_colab_tiers_and_timeout_formula(tmp_path: Path) -> None:
+    import sys
+
+    for expected in ("flash", "basic", "standard", "advanced"):
+        assert expected in VALID_MINERU_TIERS
+        assert expected in VALID_COLAB_TIERS
+    assert "fast" not in VALID_MINERU_TIERS
+    assert "fast" not in VALID_COLAB_TIERS
+
+    # Run generated script with DEFAULT env vars on a 3p PDF -> verifies exact 60 + 3*8 = 84s timeout
+    # and on a 1p PDF with --tier basic -> verifies exact 45 + 1*6 = 51s timeout
+    shim_dir = tmp_path / "bin"
+    calls_log = tmp_path / "calls.jsonl"
+    hung_pids_log = tmp_path / "hung_pids.jsonl"
+    _create_fake_mineru_kit_shim(
+        shim_dir,
+        calls_log=calls_log,
+        hung_pids_log=hung_pids_log,
+        hang_markers=(),
+    )
+
+    pdf_3p = _make_text_pdf(tmp_path / "three.pdf", ["P1", "P2", "P3"])
+    script_std = tmp_path / "parse_std.py"
+    script_src = _build_parse_script(
+        remote_pdf=str(pdf_3p),
+        safe_stem="three",
+        tier="standard",
+        language="en",
+        pages_per_split=25,
+        remote_out_dir=str(tmp_path / "out_std"),
+        remote_zip=str(tmp_path / "three_std.zip"),
+        remote_split_dir=str(tmp_path / "splits_std"),
+    )
+    assert "--tier fast" not in script_src
+    script_std.write_text(script_src, encoding="utf-8")
+
+    env = {
+        k: v
+        for k, v in os.environ.items()
+        if not k.startswith("MINERU_COLAB_")
+    }
+    env["PATH"] = str(shim_dir) + os.pathsep + env.get("PATH", "")
+
+    proc_std = subprocess.run(
+        [sys.executable, str(script_std)],
+        env=env,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=30,
+        check=False,
+    )
+    assert proc_std.returncode == 0, f"STDOUT:\n{proc_std.stdout}\nSTDERR:\n{proc_std.stderr}"
+    assert "Parsing pages 1-3 (3p, tier=standard, timeout=84s)" in proc_std.stdout
+
+    # Also verify exact timeout curve for 1p, 6p, 12p, 25p, 40p on standard and basic
+    ns = {"cli_kind": "mineru-kit"}
+    exec(
+        "\n".join(
+            line
+            for line in script_src.splitlines()
+            if line.startswith(
+                (
+                    "import os",
+                    "_TIMEOUT_",
+                    "_BASIC_TIMEOUT_",
+                    "_FALLBACK_",
+                    "def _calc_part_timeout",
+                    "    if cli_kind == \"mineru-kit\" and tier_name == \"basic\":",
+                    "        return min(_BASIC_TIMEOUT_MAX",
+                    "    return min(_TIMEOUT_MAX",
+                )
+            )
+        ),
+        ns,
+    )
+    calc = ns["_calc_part_timeout"]
+    assert calc(1, "standard") == 68
+    assert calc(3, "standard") == 84
+    assert calc(6, "standard") == 108
+    assert calc(12, "standard") == 156
+    assert calc(25, "standard") == 260
+    assert calc(40, "standard") == 300
+    assert calc(1, "basic") == 51
+    assert calc(6, "basic") == 81
+    assert calc(12, "basic") == 117
+    assert calc(25, "basic") == 195
+    assert calc(40, "basic") == 240
+    assert ns["_FALLBACK_BASIC_TIMEOUT"] == 90
+    assert ns["_FALLBACK_FLASH_TIMEOUT"] == 60
+
+
+def test_build_parse_script_bisect_basic_tier_and_process_group_kill(tmp_path: Path) -> None:
     import json
     import sys
     import zipfile
@@ -867,8 +973,8 @@ def test_build_parse_script_bisect_fast_tier_and_process_group_kill(tmp_path: Pa
         shim_dir,
         calls_log=calls_log,
         hung_pids_log=hung_pids_log,
-        hang_marker="PAGE_3_CONTENT",
-        hang_on_fast=False,
+        hang_markers=("PAGE_3_CONTENT",),
+        hang_tiers=("standard", "advanced"),
     )
 
     out_dir = tmp_path / "remote_out"
@@ -891,9 +997,11 @@ def test_build_parse_script_bisect_fast_tier_and_process_group_kill(tmp_path: Pa
 
     env = os.environ.copy()
     env["PATH"] = str(shim_dir) + os.pathsep + env.get("PATH", "")
-    env["MINERU_COLAB_SINGLE_PAGE_TIMEOUT"] = "1.5"
-    env["MINERU_COLAB_MIN_PART_TIMEOUT"] = "1.5"
-    env["MINERU_COLAB_SEC_PER_PAGE"] = "0.3"
+    env["MINERU_COLAB_TIMEOUT_BASE"] = "1.0"
+    env["MINERU_COLAB_TIMEOUT_PER_PAGE"] = "0.2"
+    env["MINERU_COLAB_TIMEOUT_MAX"] = "2.5"
+    env["MINERU_COLAB_FALLBACK_BASIC_TIMEOUT"] = "2.0"
+    env["MINERU_COLAB_FALLBACK_FLASH_TIMEOUT"] = "2.0"
     env["MINERU_COLAB_HEARTBEAT_INTERVAL"] = "0.5"
 
     proc = subprocess.run(
@@ -909,7 +1017,8 @@ def test_build_parse_script_bisect_fast_tier_and_process_group_kill(tmp_path: Pa
     assert proc.returncode == 0, f"Script failed:\nSTDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
     assert "bisecting into 1-2 and 3-5" in proc.stdout
     assert "bisecting into 3-3 and 4-5" in proc.stdout
-    assert "retrying once with --tier fast" in proc.stdout
+    assert "retrying with --tier basic" in proc.stdout
+    assert "--tier fast" not in proc.stdout
     assert "Fallback pypdf used" not in proc.stdout
 
     # Process-group kill: every hanging shim + spawned child process MUST be dead!
@@ -923,13 +1032,14 @@ def test_build_parse_script_bisect_fast_tier_and_process_group_kill(tmp_path: Pa
         assert not _pid_is_alive(rec["shim_pid"]), f"Leaked shim PID {rec['shim_pid']}"
         assert not _pid_is_alive(rec["child_pid"]), f"Leaked child PID {rec['child_pid']}"
 
-    # Verify --tier fast ran on isolated page 3
+    # Verify --tier basic ran on isolated page 3 (and --tier fast was never invoked)
     calls = [
         json.loads(line)
         for line in calls_log.read_text(encoding="utf-8").splitlines()
         if line.strip()
     ]
-    assert any(c["tier"] == "fast" and c["pages"] == ["PAGE_3_CONTENT"] for c in calls)
+    assert any(c["tier"] == "basic" and c["pages"] == ["PAGE_3_CONTENT"] for c in calls)
+    assert all(c["tier"] != "fast" for c in calls)
 
     # ZIP written atomically; OUT_DIR & SPLIT_DIR cleaned up AFTER ZIP succeeded
     assert zip_path.is_file() and zip_path.stat().st_size > 0
@@ -945,7 +1055,7 @@ def test_build_parse_script_bisect_fast_tier_and_process_group_kill(tmp_path: Pa
     merged = con.merged_markdown.read_text(encoding="utf-8")
     positions = [merged.index(m) for m in page_markers]
     assert positions == sorted(positions)
-    assert "(fast)" in merged
+    assert "(basic)" in merged
 
 
 def test_build_parse_script_pypdf_fallback_and_per_part_resume(tmp_path: Path) -> None:
@@ -961,8 +1071,8 @@ def test_build_parse_script_pypdf_fallback_and_per_part_resume(tmp_path: Path) -
         shim_dir,
         calls_log=calls_log,
         hung_pids_log=hung_pids_log,
-        hang_marker="PAGE_3_CONTENT",
-        hang_on_fast=True,  # Even --tier fast hangs on page 3 -> triggers pypdf fallback!
+        hang_markers=("PAGE_3_CONTENT",),
+        hang_tiers=("standard", "basic", "flash"),  # Even basic & flash hang -> triggers pypdf fallback!
     )
 
     # Pre-seed completed part p0001_0002 to verify per-part resume does NOT wipe OUT_DIR
@@ -994,9 +1104,11 @@ def test_build_parse_script_pypdf_fallback_and_per_part_resume(tmp_path: Path) -
 
     env = os.environ.copy()
     env["PATH"] = str(shim_dir) + os.pathsep + env.get("PATH", "")
-    env["MINERU_COLAB_SINGLE_PAGE_TIMEOUT"] = "1.5"
-    env["MINERU_COLAB_MIN_PART_TIMEOUT"] = "1.5"
-    env["MINERU_COLAB_SEC_PER_PAGE"] = "0.3"
+    env["MINERU_COLAB_TIMEOUT_BASE"] = "1.2"
+    env["MINERU_COLAB_TIMEOUT_PER_PAGE"] = "0.2"
+    env["MINERU_COLAB_TIMEOUT_MAX"] = "2.5"
+    env["MINERU_COLAB_FALLBACK_BASIC_TIMEOUT"] = "1.5"
+    env["MINERU_COLAB_FALLBACK_FLASH_TIMEOUT"] = "1.5"
     env["MINERU_COLAB_HEARTBEAT_INTERVAL"] = "0.5"
 
     proc = subprocess.run(
@@ -1011,6 +1123,8 @@ def test_build_parse_script_pypdf_fallback_and_per_part_resume(tmp_path: Path) -
     )
     assert proc.returncode == 0, f"Script failed:\nSTDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
     assert "Resuming pages 1-5" in proc.stdout
+    assert "retrying with --tier basic" in proc.stdout
+    assert "retrying with --tier flash" in proc.stdout
     assert "[WARN] [colab-runner] Fallback pypdf used for page 3" in proc.stdout
 
     # Pages 1-2 must NOT have been re-parsed by mineru-kit (resumed from .part_done!)
@@ -1020,9 +1134,9 @@ def test_build_parse_script_pypdf_fallback_and_per_part_resume(tmp_path: Path) -
         if line.strip()
     ]
     assert all("PAGE_1_CONTENT" not in c["pages"] and "PAGE_2_CONTENT" not in c["pages"] for c in calls)
-    # Page 3 must have been attempted with both standard and fast before pypdf fallback
-    assert any(c["tier"] == "standard" and c["pages"] == ["PAGE_3_CONTENT"] for c in calls)
-    assert any(c["tier"] == "fast" and c["pages"] == ["PAGE_3_CONTENT"] for c in calls)
+    # Page 3 must have been attempted with standard -> basic -> flash before pypdf fallback
+    p3_tiers = [c["tier"] for c in calls if c["pages"] == ["PAGE_3_CONTENT"]]
+    assert p3_tiers == ["standard", "basic", "flash"]
 
     # All hung child processes must be dead
     for line in hung_pids_log.read_text(encoding="utf-8").splitlines():
@@ -1039,6 +1153,111 @@ def test_build_parse_script_pypdf_fallback_and_per_part_resume(tmp_path: Path) -
     assert "<!-- MINERU_FALLBACK_PAGE 3: MinerU timed out on this page; extracted via pypdf -->" in merged
     positions = [merged.index(m) for m in page_markers]
     assert positions == sorted(positions)
+
+
+def test_build_parse_script_vlm_hang_demotes_remaining_ranges_to_basic(tmp_path: Path) -> None:
+    import json
+    import sys
+
+    page_markers = [f"PAGE_{i}_CONTENT" for i in range(1, 9)]
+    pdf_path = _make_text_pdf(tmp_path / "ch04_demote.pdf", page_markers)
+    shim_dir = tmp_path / "bin"
+    calls_log = tmp_path / "calls.jsonl"
+    hung_pids_log = tmp_path / "hung_pids.jsonl"
+    _create_fake_mineru_kit_shim(
+        shim_dir,
+        calls_log=calls_log,
+        hung_pids_log=hung_pids_log,
+        hang_markers=("PAGE_2_CONTENT", "PAGE_4_CONTENT", "PAGE_6_CONTENT"),
+        hang_tiers=("standard", "advanced"),
+        # Also simulate page 7 failing on --tier basic to verify basic bisect -> --tier flash fallback!
+        fail_markers_by_tier={"basic": ["PAGE_7_CONTENT"]},
+    )
+
+    out_dir = tmp_path / "remote_out"
+    split_dir = tmp_path / "remote_splits"
+    zip_path = tmp_path / "ch04_demote.zip"
+    script_path = tmp_path / "parse_ch04_demote.py"
+    script_path.write_text(
+        _build_parse_script(
+            remote_pdf=str(pdf_path),
+            safe_stem="ch04_demote",
+            tier="standard",
+            language="en",
+            pages_per_split=4,
+            remote_out_dir=str(out_dir),
+            remote_zip=str(zip_path),
+            remote_split_dir=str(split_dir),
+        ),
+        encoding="utf-8",
+    )
+
+    env = os.environ.copy()
+    env["PATH"] = str(shim_dir) + os.pathsep + env.get("PATH", "")
+    env["MINERU_COLAB_TIMEOUT_BASE"] = "1.2"
+    env["MINERU_COLAB_TIMEOUT_PER_PAGE"] = "0.2"
+    env["MINERU_COLAB_TIMEOUT_MAX"] = "2.5"
+    env["MINERU_COLAB_BASIC_TIMEOUT_BASE"] = "1.2"
+    env["MINERU_COLAB_BASIC_TIMEOUT_PER_PAGE"] = "0.2"
+    env["MINERU_COLAB_BASIC_TIMEOUT_MAX"] = "2.0"
+    env["MINERU_COLAB_FALLBACK_BASIC_TIMEOUT"] = "2.0"
+    env["MINERU_COLAB_FALLBACK_FLASH_TIMEOUT"] = "2.0"
+    env["MINERU_COLAB_HEARTBEAT_INTERVAL"] = "0.5"
+
+    proc = subprocess.run(
+        [sys.executable, str(script_path)],
+        env=env,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=60,
+        check=False,
+    )
+    assert proc.returncode == 0, f"Script failed:\nSTDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
+    assert (
+        "[WARN] [colab-runner] Repeated VLM timeouts (2+) in ch04_demote.pdf -> "
+        "switching remaining ranges to --tier basic"
+    ) in proc.stdout
+    # Remaining chunk 5-8 runs with demoted --tier basic and basic timeout (1.2 + 4*0.2 = 2s)
+    assert "Parsing pages 5-8 (4p, tier=basic, timeout=2s)" in proc.stdout
+
+    calls = [
+        json.loads(line)
+        for line in calls_log.read_text(encoding="utf-8").splitlines()
+        if line.strip()
+    ]
+    # Pages 5-8 must NEVER be called with --tier standard after demotion!
+    pages_5_8 = {f"PAGE_{i}_CONTENT" for i in range(5, 9)}
+    assert not any(
+        c["tier"] == "standard" and any(p in pages_5_8 for p in c["pages"])
+        for c in calls
+    )
+    # Page 4 itself (which triggered the 2nd VLM hang) still gets --tier basic fallback
+    assert any(c["tier"] == "basic" and c["pages"] == ["PAGE_4_CONTENT"] for c in calls)
+    # Page 6 succeeds cleanly under demoted --tier basic without hanging
+    assert any(c["tier"] == "basic" and "PAGE_6_CONTENT" in c["pages"] for c in calls)
+    # Page 7 fails under --tier basic -> bisects to 1p -> skips redundant basic -> succeeds on --tier flash
+    p7_single_tiers = [c["tier"] for c in calls if c["pages"] == ["PAGE_7_CONTENT"]]
+    assert p7_single_tiers == ["basic", "flash"]
+
+    # All hung child processes must be dead
+    for line in hung_pids_log.read_text(encoding="utf-8").splitlines():
+        if not line.strip():
+            continue
+        rec = json.loads(line)
+        assert not _pid_is_alive(rec["shim_pid"])
+        assert not _pid_is_alive(rec["child_pid"])
+
+    # Ingest must merge all 8 pages in exact page order 1..8!
+    con = ingest_colab_output(zip_path, tmp_path / "ingested")
+    assert con.merged_markdown is not None and con.merged_markdown.is_file()
+    merged = con.merged_markdown.read_text(encoding="utf-8")
+    positions = [merged.index(m) for m in page_markers]
+    assert positions == sorted(positions)
+    assert "(standard)" in merged
+    assert "(basic)" in merged
+    assert "(flash)" in merged
 
 
 def test_exec_colab_script_with_retry_distinguishes_idle_vs_wall_timeout(
