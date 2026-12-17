@@ -77,6 +77,10 @@ class ColabRunnerError(RuntimeError):
     """Raised when automated remote Google Colab CLI execution fails."""
 
 
+class ColabWallTimeoutError(ColabRunnerError):
+    """Raised when a local wall-clock timeout kills a remote Colab command."""
+
+
 @dataclass
 class ColabAuthStatus:
     """Authentication and compute-unit status reported by ``colab usage``."""
@@ -103,11 +107,11 @@ class ColabRunOptions:
     resume: bool = True
     flat_output: bool = False
     mineru_version: str = ">=4.4"
-    pages_per_split: int = 100
+    pages_per_split: int = 25
     merge: bool = True
     legacy_img_names: bool = False
     dedup_images: bool = True
-    timeout_per_part: int = 1800
+    timeout_per_part: int = 600
     install_timeout: int = 900
     exec_idle_timeout: int = 180
 
@@ -253,7 +257,7 @@ def generate_colab_notebook(
     drive_input_dir: str = "/content/drive/MyDrive/mineru_in",
     drive_output_dir: str = "/content/drive/MyDrive/mineru_out",
     language: str = "ch",
-    pages_per_split: int = 100,
+    pages_per_split: int = 25,
     mineru_version: str = ">=4.4",
 ) -> Path:
     """Generate a valid, ready-to-run Google Colab ``.ipynb`` for MinerU 4.4+ batch extraction."""
@@ -508,8 +512,8 @@ def _run_colab_cmd(
             check=False,
         )
     except subprocess.TimeoutExpired as exc:
-        raise ColabRunnerError(
-            f"{step_label} timed out after {timeout}s: {' '.join(cmd)}"
+        raise ColabWallTimeoutError(
+            f"{step_label} wall-clock timed out after {timeout}s: {' '.join(cmd)}"
         ) from exc
     except OSError as exc:
         raise ColabRunnerError(f"{step_label} failed to launch: {exc}") from exc
@@ -572,8 +576,8 @@ def _run_colab_cmd_streaming(
         reader.join(timeout=2.0)
         tail = "\n".join(lines[-20:]).strip()
         suffix = f" Last output:\n{tail[:400]}" if tail else ""
-        raise ColabRunnerError(
-            f"{step_label} timed out after {timeout}s: {' '.join(cmd)}{suffix}"
+        raise ColabWallTimeoutError(
+            f"{step_label} wall-clock timed out after {timeout}s: {' '.join(cmd)}{suffix}"
         ) from exc
     except BaseException:
         proc.kill()
@@ -617,7 +621,11 @@ def _restart_colab_kernel(colab_bin: Path, session_name: str) -> Tuple[bool, str
 
 
 def _is_transient_exec_error(exc: ColabRunnerError) -> bool:
+    if isinstance(exc, ColabWallTimeoutError):
+        return False
     low = str(exc).lower()
+    if "wall-clock timed out" in low or "wall_timeout" in low:
+        return False
     return any(tok in low for tok in _TRANSIENT_EXEC_ERR_TOKENS)
 
 
@@ -677,12 +685,15 @@ def _exec_colab_script_with_retry(
                 step_label=step_label,
                 stream_output=True,
             )
+        except ColabWallTimeoutError:
+            # Wall-clock timeout is NOT a transient websocket/idle glitch; do not blindly restart and re-run.
+            raise
         except ColabRunnerError as exc:
             if attempt >= max_retries or not _is_transient_exec_error(exc):
                 raise
             attempt += 1
             log_warn(
-                f"[colab-runner] {step_label} hit transient timeout/connection error ({exc}); "
+                f"[colab-runner] {step_label} hit transient idle/connection error ({exc}); "
                 f"restarting kernel on '{session_name}' and retrying ({attempt}/{max_retries})..."
             )
             ok, msg = _restart_colab_kernel(colab_bin, session_name)
@@ -980,9 +991,13 @@ def _build_parse_script(
     remote_out_dir: str,
     remote_zip: str,
     cleanup_paths: Sequence[str] = (),
+    remote_split_dir: Optional[str] = None,
 ) -> str:
+    split_dir_str = remote_split_dir or f"/content/mineru_splits/{safe_stem}"
     return f"""import os
+import re
 import shutil
+import signal
 import subprocess
 import sys
 import threading
@@ -993,12 +1008,19 @@ from pypdf import PdfReader, PdfWriter
 
 os.environ["MINERU_UPDATE_CHECK_ENABLED"] = "false"
 
-def _heartbeat_scope(label, interval=30.0):
+_SINGLE_PAGE_TIMEOUT = float(os.environ.get("MINERU_COLAB_SINGLE_PAGE_TIMEOUT", "180"))
+_MIN_PART_TIMEOUT = float(os.environ.get("MINERU_COLAB_MIN_PART_TIMEOUT", "240"))
+_SEC_PER_PAGE = float(os.environ.get("MINERU_COLAB_SEC_PER_PAGE", "18"))
+_HEARTBEAT_INTERVAL = float(os.environ.get("MINERU_COLAB_HEARTBEAT_INTERVAL", "30"))
+_PART_DIR_RE = re.compile(r"^p(\\d{{4}})_(\\d{{4}})$")
+
+def _heartbeat_scope(label, interval=None):
+    eff_interval = _HEARTBEAT_INTERVAL if interval is None else interval
     stop_ev = threading.Event()
     t0 = time.monotonic()
 
     def _beat():
-        while not stop_ev.wait(interval):
+        while not stop_ev.wait(eff_interval):
             elapsed = int(time.monotonic() - t0)
             print(f"[colab-runner] heartbeat: {{label}} still running ({{elapsed}}s)...", flush=True)
 
@@ -1006,13 +1028,171 @@ def _heartbeat_scope(label, interval=30.0):
     thr.start()
     return stop_ev, thr
 
-def _run_with_heartbeat(cmd, label, interval=30.0, check=True):
-    stop_ev, thr = _heartbeat_scope(label, interval=interval)
+def _attach_win_job(proc):
+    if os.name != "nt":
+        return None
     try:
-        return subprocess.run(cmd, stdin=subprocess.DEVNULL, check=check)
+        import ctypes
+        from ctypes import wintypes
+
+        k32 = ctypes.windll.kernel32
+        k32.CreateJobObjectW.argtypes = [wintypes.LPVOID, wintypes.LPCWSTR]
+        k32.CreateJobObjectW.restype = wintypes.HANDLE
+        k32.AssignProcessToJobObject.argtypes = [wintypes.HANDLE, wintypes.HANDLE]
+        k32.AssignProcessToJobObject.restype = wintypes.BOOL
+        k32.TerminateJobObject.argtypes = [wintypes.HANDLE, wintypes.UINT]
+        k32.TerminateJobObject.restype = wintypes.BOOL
+        k32.CloseHandle.argtypes = [wintypes.HANDLE]
+        k32.CloseHandle.restype = wintypes.BOOL
+
+        job = k32.CreateJobObjectW(None, None)
+        if not job:
+            return None
+        if not k32.AssignProcessToJobObject(job, wintypes.HANDLE(int(proc._handle))):
+            k32.CloseHandle(job)
+            return None
+        return (k32, job)
+    except Exception:
+        return None
+
+def _close_win_job(job_ctx):
+    if job_ctx is None:
+        return
+    k32, job = job_ctx
+    try:
+        k32.CloseHandle(job)
+    except Exception:
+        pass
+
+def _win_kill_descendants(root_pid):
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        TH32CS_SNAPPROCESS = 0x00000002
+        PROCESS_TERMINATE = 0x0001
+        INVALID_HANDLE_VALUE = wintypes.HANDLE(-1).value
+
+        class PROCESSENTRY32W(ctypes.Structure):
+            _fields_ = [
+                ("dwSize", wintypes.DWORD),
+                ("cntUsage", wintypes.DWORD),
+                ("th32ProcessID", wintypes.DWORD),
+                ("th32DefaultHeapID", ctypes.POINTER(wintypes.ULONG)),
+                ("th32ModuleID", wintypes.DWORD),
+                ("cntThreads", wintypes.DWORD),
+                ("th32ParentProcessID", wintypes.DWORD),
+                ("pcPriClassBase", wintypes.LONG),
+                ("dwFlags", wintypes.DWORD),
+                ("szExeFile", wintypes.WCHAR * 260),
+            ]
+
+        k32 = ctypes.windll.kernel32
+        k32.CreateToolhelp32Snapshot.argtypes = [wintypes.DWORD, wintypes.DWORD]
+        k32.CreateToolhelp32Snapshot.restype = wintypes.HANDLE
+        k32.Process32FirstW.argtypes = [wintypes.HANDLE, ctypes.POINTER(PROCESSENTRY32W)]
+        k32.Process32FirstW.restype = wintypes.BOOL
+        k32.Process32NextW.argtypes = [wintypes.HANDLE, ctypes.POINTER(PROCESSENTRY32W)]
+        k32.Process32NextW.restype = wintypes.BOOL
+        k32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+        k32.OpenProcess.restype = wintypes.HANDLE
+        k32.TerminateProcess.argtypes = [wintypes.HANDLE, wintypes.UINT]
+        k32.TerminateProcess.restype = wintypes.BOOL
+        k32.CloseHandle.argtypes = [wintypes.HANDLE]
+        k32.CloseHandle.restype = wintypes.BOOL
+
+        snap = k32.CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0)
+        if not snap or snap == INVALID_HANDLE_VALUE:
+            return
+        children_by_parent = {{}}
+        try:
+            entry = PROCESSENTRY32W()
+            entry.dwSize = ctypes.sizeof(PROCESSENTRY32W)
+            ok = k32.Process32FirstW(snap, ctypes.byref(entry))
+            while ok:
+                children_by_parent.setdefault(entry.th32ParentProcessID, []).append(entry.th32ProcessID)
+                ok = k32.Process32NextW(snap, ctypes.byref(entry))
+        finally:
+            k32.CloseHandle(snap)
+
+        to_kill = []
+        queue = [root_pid]
+        seen = {{root_pid}}
+        while queue:
+            cur = queue.pop(0)
+            for child_pid in children_by_parent.get(cur, ()):
+                if child_pid not in seen:
+                    seen.add(child_pid)
+                    to_kill.append(child_pid)
+                    queue.append(child_pid)
+
+        # Terminate deepest descendants first, then parent
+        for pid in reversed(to_kill):
+            h = k32.OpenProcess(PROCESS_TERMINATE, False, pid)
+            if h:
+                try:
+                    k32.TerminateProcess(h, 1)
+                finally:
+                    k32.CloseHandle(h)
+    except Exception:
+        pass
+
+def _kill_process_group(proc, job_ctx=None):
+    if os.name != "nt":
+        try:
+            os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
+            return
+        except ProcessLookupError:
+            return
+        except OSError:
+            pass
+    else:
+        _win_kill_descendants(proc.pid)
+        if job_ctx is not None:
+            k32, job = job_ctx
+            try:
+                k32.TerminateJobObject(job, 1)
+            except Exception:
+                pass
+    try:
+        proc.kill()
+    except OSError:
+        pass
+
+def _run_with_heartbeat(cmd, label, interval=None, timeout=None, check=True):
+    stop_ev, thr = _heartbeat_scope(label, interval=interval)
+    popen_kwargs = {{"stdin": subprocess.DEVNULL}}
+    if os.name != "nt":
+        popen_kwargs["start_new_session"] = True
+    else:
+        create_pg = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+        if create_pg:
+            popen_kwargs["creationflags"] = create_pg
+    proc = subprocess.Popen(cmd, **popen_kwargs)
+    job_ctx = _attach_win_job(proc)
+    try:
+        returncode = proc.wait(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        _kill_process_group(proc, job_ctx)
+        try:
+            proc.wait(timeout=15)
+        except subprocess.TimeoutExpired:
+            pass
+        raise
+    except BaseException:
+        _kill_process_group(proc, job_ctx)
+        try:
+            proc.wait(timeout=10)
+        except subprocess.SubprocessError:
+            pass
+        raise
     finally:
+        _close_win_job(job_ctx)
         stop_ev.set()
         thr.join(timeout=1.0)
+    if check and returncode != 0:
+        raise subprocess.CalledProcessError(returncode, cmd)
+    return subprocess.CompletedProcess(cmd, returncode)
 
 # Clean up previously downloaded remote artifacts to keep VM disk bounded across chapters.
 for _old_path in {json.dumps(list(cleanup_paths))}:
@@ -1029,10 +1209,10 @@ REMOTE_PDF = Path({json.dumps(remote_pdf)})
 SAFE_STEM = {json.dumps(safe_stem)}
 TIER = {json.dumps(tier)}
 LANGUAGE = {json.dumps(language)}
-PAGES_PER_SPLIT = {int(pages_per_split)}
+PAGES_PER_SPLIT = max(1, {int(pages_per_split)})
 OUT_DIR = Path({json.dumps(remote_out_dir)})
 ZIP_PATH = Path({json.dumps(remote_zip)})
-SPLIT_DIR = Path("/content/mineru_splits") / SAFE_STEM
+SPLIT_DIR = Path({json.dumps(split_dir_str)})
 
 # If a prior attempt already finished creating a valid ZIP before websocket drop, reuse it!
 if ZIP_PATH.is_file() and ZIP_PATH.stat().st_size > 0:
@@ -1048,11 +1228,9 @@ if ZIP_PATH.is_file() and ZIP_PATH.stat().st_size > 0:
 if not REMOTE_PDF.is_file():
     raise FileNotFoundError(f"Uploaded PDF missing on Colab VM: {{REMOTE_PDF}}")
 
-if OUT_DIR.exists():
-    shutil.rmtree(OUT_DIR, ignore_errors=True)
+# Preserve existing completed parts in OUT_DIR for per-part resume across websocket drops.
 OUT_DIR.mkdir(parents=True, exist_ok=True)
-if SPLIT_DIR.exists():
-    shutil.rmtree(SPLIT_DIR, ignore_errors=True)
+SPLIT_DIR.mkdir(parents=True, exist_ok=True)
 
 def _find_cli():
     for name in ("mineru-kit", "mineru"):
@@ -1069,44 +1247,201 @@ cli_kind, cli_bin = _find_cli()
 reader = PdfReader(str(REMOTE_PDF))
 total_pages = len(reader.pages)
 print(
-    f"[colab-runner] Parsing {{REMOTE_PDF.name}} ({{total_pages}} pages) via {{cli_kind}} tier={{TIER}}",
+    f"[colab-runner] Parsing {{REMOTE_PDF.name}} ({{total_pages}} pages) via {{cli_kind}} tier={{TIER}} split={{PAGES_PER_SPLIT}}",
     flush=True,
 )
 
-parts = []
-if total_pages > PAGES_PER_SPLIT:
-    stop_ev, thr = _heartbeat_scope(f"splitting {{REMOTE_PDF.name}}")
-    try:
-        SPLIT_DIR.mkdir(parents=True, exist_ok=True)
-        for idx, start in enumerate(range(0, total_pages, PAGES_PER_SPLIT), start=1):
-            writer = PdfWriter()
-            for p in range(start, min(start + PAGES_PER_SPLIT, total_pages)):
-                writer.add_page(reader.pages[p])
-            part_pdf = SPLIT_DIR / f"{{SAFE_STEM}}_part_{{idx:03d}}.pdf"
-            with open(part_pdf, "wb") as f:
-                writer.write(f)
-            parts.append(part_pdf)
-    finally:
-        stop_ev.set()
-        thr.join(timeout=1.0)
-else:
-    parts = [REMOTE_PDF]
+def _is_part_done(part_dir):
+    return (part_dir / ".part_done").is_file() and any(part_dir.rglob("*.md"))
 
-for idx, part_pdf in enumerate(parts, start=1):
-    part_dir = OUT_DIR / f"part_{{idx:03d}}"
+def _completed_subranges(start, end):
+    found = []
+    if not OUT_DIR.is_dir():
+        return found
+    for child in sorted(OUT_DIR.iterdir()):
+        if not child.is_dir():
+            continue
+        m = _PART_DIR_RE.match(child.name)
+        if not m:
+            continue
+        s = int(m.group(1)) - 1
+        e = int(m.group(2))
+        if start <= s < e <= end and _is_part_done(child):
+            found.append((s, e))
+    found.sort()
+    return found
+
+def _materialize_range_pdf(start, end):
+    if start == 0 and end == total_pages:
+        return REMOTE_PDF
+    SPLIT_DIR.mkdir(parents=True, exist_ok=True)
+    part_pdf = SPLIT_DIR / f"{{SAFE_STEM}}_p{{start + 1:04d}}_{{end:04d}}.pdf"
+    writer = PdfWriter()
+    for p in range(start, end):
+        writer.add_page(reader.pages[p])
+    with open(part_pdf, "wb") as fh:
+        writer.write(fh)
+    return part_pdf
+
+def _run_parse_attempt(part_pdf, part_dir, tier_to_use, label, part_timeout):
+    if part_dir.exists():
+        shutil.rmtree(part_dir, ignore_errors=True)
     part_dir.mkdir(parents=True, exist_ok=True)
     if cli_kind == "mineru-kit":
-        part_zip = OUT_DIR / f"part_{{idx:03d}}.zip"
-        cmd = [cli_bin, "parse", str(part_pdf), "-o", str(part_zip), "--tier", TIER, "--format", "zip"]
-        print("[colab-runner] Exec:", " ".join(cmd), flush=True)
-        _run_with_heartbeat(cmd, f"mineru-kit parse {{part_pdf.name}}")
-        with zipfile.ZipFile(part_zip, "r") as zf:
-            zf.extractall(part_dir)
+        part_zip = OUT_DIR / f"{{part_dir.name}}.zip"
         part_zip.unlink(missing_ok=True)
+        cmd = [cli_bin, "parse", str(part_pdf), "-o", str(part_zip), "--tier", tier_to_use, "--format", "zip"]
+        print("[colab-runner] Exec:", " ".join(cmd), flush=True)
+        try:
+            proc = _run_with_heartbeat(cmd, label, timeout=part_timeout, check=False)
+            if proc.returncode != 0:
+                part_zip.unlink(missing_ok=True)
+                return False, f"exit code {{proc.returncode}}"
+            if not part_zip.is_file() or part_zip.stat().st_size == 0:
+                part_zip.unlink(missing_ok=True)
+                return False, "missing output zip"
+            try:
+                with zipfile.ZipFile(part_zip, "r") as zf:
+                    zf.extractall(part_dir)
+            except zipfile.BadZipFile as exc:
+                return False, f"corrupt output zip: {{exc}}"
+            finally:
+                part_zip.unlink(missing_ok=True)
+            if not any(part_dir.rglob("*.md")):
+                return False, "no markdown produced"
+            return True, "ok"
+        except subprocess.TimeoutExpired:
+            part_zip.unlink(missing_ok=True)
+            return False, f"timed out after {{part_timeout:g}}s"
     else:
         cmd = [cli_bin, "-p", str(part_pdf), "-o", str(part_dir), "-l", LANGUAGE]
         print("[colab-runner] Exec:", " ".join(cmd), flush=True)
-        _run_with_heartbeat(cmd, f"mineru {{part_pdf.name}}")
+        try:
+            proc = _run_with_heartbeat(cmd, label, timeout=part_timeout, check=False)
+            if proc.returncode != 0:
+                return False, f"exit code {{proc.returncode}}"
+            if not any(part_dir.rglob("*.md")):
+                return False, "no markdown produced"
+            return True, "ok"
+        except subprocess.TimeoutExpired:
+            return False, f"timed out after {{part_timeout:g}}s"
+
+def _parse_range(start, end):
+    n = end - start
+    if n <= 0:
+        return
+    part_dir = OUT_DIR / f"p{{start + 1:04d}}_{{end:04d}}"
+    if _is_part_done(part_dir):
+        print(f"[colab-runner] Skipping completed pages {{start + 1}}-{{end}} (resume)", flush=True)
+        return
+
+    done_subs = _completed_subranges(start, end)
+    if done_subs:
+        cursor = start
+        gaps = []
+        for s, e in done_subs:
+            if s > cursor:
+                gaps.append((cursor, s))
+            cursor = max(cursor, e)
+        if cursor < end:
+            gaps.append((cursor, end))
+        if not gaps:
+            print(
+                f"[colab-runner] Skipping completed pages {{start + 1}}-{{end}} (covered by {{len(done_subs)}} sub-parts)",
+                flush=True,
+            )
+            return
+        print(
+            f"[colab-runner] Resuming pages {{start + 1}}-{{end}}: {{len(done_subs)}} sub-part(s) done, {{len(gaps)}} gap(s) remaining",
+            flush=True,
+        )
+        for gs, ge in gaps:
+            _parse_range(gs, ge)
+        return
+
+    part_timeout = _SINGLE_PAGE_TIMEOUT if n == 1 else max(_MIN_PART_TIMEOUT, n * _SEC_PER_PAGE)
+    part_pdf = _materialize_range_pdf(start, end)
+    t_start = time.monotonic()
+    print(
+        f"[colab-runner] Parsing pages {{start + 1}}-{{end}} ({{n}}p, timeout={{part_timeout:g}}s)...",
+        flush=True,
+    )
+    ok, reason = _run_parse_attempt(
+        part_pdf,
+        part_dir,
+        TIER,
+        f"{{cli_kind}} pages {{start + 1}}-{{end}}",
+        part_timeout,
+    )
+    if ok:
+        (part_dir / ".part_done").write_text("ok\\n", encoding="utf-8")
+        elapsed = int(time.monotonic() - t_start)
+        print(f"[colab-runner] Finished pages {{start + 1}}-{{end}} in {{elapsed}}s", flush=True)
+        if part_pdf != REMOTE_PDF:
+            part_pdf.unlink(missing_ok=True)
+        return
+
+    shutil.rmtree(part_dir, ignore_errors=True)
+    if n > 1:
+        if part_pdf != REMOTE_PDF:
+            part_pdf.unlink(missing_ok=True)
+        mid = start + n // 2
+        print(
+            f"[WARN] [colab-runner] Pages {{start + 1}}-{{end}} timed out/failed ({{reason}}) -> "
+            f"bisecting into {{start + 1}}-{{mid}} and {{mid + 1}}-{{end}}",
+            flush=True,
+        )
+        _parse_range(start, mid)
+        _parse_range(mid, end)
+        return
+
+    # Single pathological page: retry once with --tier fast if mineru-kit and TIER != "fast"
+    if cli_kind == "mineru-kit" and TIER != "fast":
+        print(
+            f"[WARN] [colab-runner] Page {{start + 1}} timed out/failed ({{reason}}) -> "
+            f"retrying once with --tier fast (timeout={{_SINGLE_PAGE_TIMEOUT:g}}s)",
+            flush=True,
+        )
+        t_fast = time.monotonic()
+        ok_fast, reason_fast = _run_parse_attempt(
+            part_pdf,
+            part_dir,
+            "fast",
+            f"{{cli_kind}} page {{start + 1}} (--tier fast)",
+            _SINGLE_PAGE_TIMEOUT,
+        )
+        if ok_fast:
+            (part_dir / ".part_done").write_text("ok-fast\\n", encoding="utf-8")
+            elapsed = int(time.monotonic() - t_fast)
+            print(f"[colab-runner] Finished pages {{start + 1}}-{{end}} in {{elapsed}}s (tier=fast)", flush=True)
+            if part_pdf != REMOTE_PDF:
+                part_pdf.unlink(missing_ok=True)
+            return
+        shutil.rmtree(part_dir, ignore_errors=True)
+        reason = f"{{reason}}; --tier fast: {{reason_fast}}"
+
+    # Final fallback: extract page text cleanly via pypdf
+    if part_pdf != REMOTE_PDF:
+        part_pdf.unlink(missing_ok=True)
+    part_dir.mkdir(parents=True, exist_ok=True)
+    extracted_text = reader.pages[start].extract_text() or ""
+    body = extracted_text.strip()
+    fallback_md = (
+        f"<!-- MINERU_FALLBACK_PAGE {{start + 1}}: MinerU timed out on this page; extracted via pypdf -->\\n\\n"
+        + (body + "\\n" if body else "")
+    )
+    (part_dir / f"page_{{start + 1:04d}}.md").write_text(fallback_md, encoding="utf-8")
+    (part_dir / ".part_done").write_text("fallback-pypdf\\n", encoding="utf-8")
+    print(f"[WARN] [colab-runner] Fallback pypdf used for page {{start + 1}} ({{reason}})", flush=True)
+
+for _start in range(0, total_pages, PAGES_PER_SPLIT):
+    _end = min(_start + PAGES_PER_SPLIT, total_pages)
+    _parse_range(_start, _end)
+
+# Remove any incomplete/unmarked stray subdirectories before zipping
+for _child in list(OUT_DIR.iterdir()):
+    if _child.is_dir() and not _is_part_done(_child):
+        shutil.rmtree(_child, ignore_errors=True)
 
 md_files = list(OUT_DIR.rglob("*.md"))
 if not md_files:
@@ -1124,7 +1459,11 @@ stop_ev, thr = _heartbeat_scope(f"zipping {{ZIP_PATH.name}}")
 try:
     with zipfile.ZipFile(tmp_zip, "w", compression=zipfile.ZIP_DEFLATED) as zf:
         for child in sorted(OUT_DIR.rglob("*")):
-            if child.is_file() and child.name != ".done" and child.suffix.lower() != ".zip":
+            if (
+                child.is_file()
+                and child.name not in (".done", ".part_done")
+                and child.suffix.lower() != ".zip"
+            ):
                 zf.write(child, arcname=child.relative_to(OUT_DIR).as_posix())
                 file_count += 1
     os.replace(tmp_zip, ZIP_PATH)
@@ -1373,14 +1712,14 @@ def run_mineru_on_colab(
             remote_zip = f"/content/mineru_out/{safe_stem}.zip"
             local_zip = work_tmp / f"{safe_stem}.zip"
 
-            # Scale wall_timeout by the number of split parts this PDF will produce.
+            # Scale wall_timeout generously to allow internal per-part timeouts & adaptive bisecting.
             est_parts = 1
             try:
                 est_pages = len(open_pdf(pdf).pages)
                 est_parts = max(1, math.ceil(est_pages / max(1, int(options.pages_per_split))))
             except Exception:
                 est_parts = 1
-            pdf_wall_timeout = max(60, int(options.timeout_per_part) * est_parts)
+            pdf_wall_timeout = max(900, int(options.timeout_per_part) * est_parts + 600)
 
             log_info(
                 f"[colab-runner] ({pos}/{len(pending_indices)}) Uploading {pdf.name} -> {remote_pdf}"
@@ -1678,6 +2017,7 @@ __all__ = [
     "VALID_REMOTE_COLAB_GPUS",
     "VALID_COLAB_TIERS",
     "ColabRunnerError",
+    "ColabWallTimeoutError",
     "ColabAuthStatus",
     "ColabRunOptions",
     "ColabRemoteResult",

@@ -19,8 +19,12 @@ from mineru_md.extract.colab import (
     ColabRemoteResult,
     ColabRunnerError,
     ColabRunOptions,
+    ColabWallTimeoutError,
+    _build_parse_script,
+    _exec_colab_script_with_retry,
     check_colab_auth,
     find_colab_cli,
+    ingest_colab_output,
     run_mineru_on_colab,
 )
 from mineru_md.llm.presets import get_preset, resolve_provider_settings
@@ -687,3 +691,418 @@ def test_colab_backend_remote_decrypts_encrypted_pdf_and_flat_output(
     # Flat output directly in out_dir (matching Cloud/Local backends)
     assert res.output_dir == out_dir.resolve()
     assert res.merged_markdown == out_dir.resolve() / "secret_ch.md"
+
+
+# --------------------------------------------------------------------------- #
+# 5. Adaptive Bisect, Process-Group Timeout Kill, Resume, & Wall-Timeout Tests
+# --------------------------------------------------------------------------- #
+def _make_text_pdf(path: Path, page_texts: List[str]) -> Path:
+    """Create a multi-page PDF with real extractable text on each page."""
+    from pypdf import PdfWriter
+    from pypdf.generic import DecodedStreamObject, DictionaryObject, NameObject
+
+    writer = PdfWriter()
+    for text in page_texts:
+        page = writer.add_blank_page(width=612, height=792)
+        font_dict = DictionaryObject(
+            {
+                NameObject("/Type"): NameObject("/Font"),
+                NameObject("/Subtype"): NameObject("/Type1"),
+                NameObject("/BaseFont"): NameObject("/Helvetica"),
+            }
+        )
+        font_ref = writer._add_object(font_dict)
+        page[NameObject("/Resources")] = DictionaryObject(
+            {NameObject("/Font"): DictionaryObject({NameObject("/F1"): font_ref})}
+        )
+        safe = text.replace("\\", "\\\\").replace("(", "\\(").replace(")", "\\)")
+        stream = DecodedStreamObject()
+        stream.set_data(f"BT /F1 12 Tf 72 720 Td ({safe}) Tj ET".encode("latin-1"))
+        page[NameObject("/Contents")] = writer._add_object(stream)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with open(path, "wb") as fh:
+        writer.write(fh)
+    return path
+
+
+def _pid_is_alive(pid: int) -> bool:
+    """Cross-platform check whether a process ID is still running."""
+    if pid <= 0:
+        return False
+    if os.name == "nt":
+        import ctypes
+
+        PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+        STILL_ACTIVE = 259
+        handle = ctypes.windll.kernel32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, pid)
+        if not handle:
+            return False
+        try:
+            code = ctypes.c_ulong(0)
+            if not ctypes.windll.kernel32.GetExitCodeProcess(handle, ctypes.byref(code)):
+                return False
+            return code.value == STILL_ACTIVE
+        finally:
+            ctypes.windll.kernel32.CloseHandle(handle)
+    try:
+        os.kill(pid, 0)
+        return True
+    except OSError:
+        return False
+
+
+def _create_fake_mineru_kit_shim(
+    shim_dir: Path,
+    *,
+    calls_log: Path,
+    hung_pids_log: Path,
+    hang_marker: str = "PAGE_3_CONTENT",
+    hang_on_fast: bool = False,
+) -> Path:
+    """Create a cross-platform fake ``mineru-kit`` CLI shim that hangs on a specific page."""
+    import sys
+
+    shim_dir.mkdir(parents=True, exist_ok=True)
+    helper_py = shim_dir / "_fake_mineru_kit_impl.py"
+    helper_py.write_text(
+        f"""import json
+import os
+import subprocess
+import sys
+import time
+import zipfile
+from pathlib import Path
+from pypdf import PdfReader
+
+args = sys.argv[1:]
+assert args[0] == "parse", f"unexpected args: {{args}}"
+pdf_path = Path(args[1])
+out_zip = Path(args[args.index("-o") + 1])
+tier = args[args.index("--tier") + 1] if "--tier" in args else "standard"
+
+reader = PdfReader(str(pdf_path))
+page_texts = [(p.extract_text() or "").strip() for p in reader.pages]
+
+calls_log = Path({str(calls_log)!r})
+with open(calls_log, "a", encoding="utf-8") as fh:
+    fh.write(json.dumps({{"tier": tier, "pages": page_texts}}) + "\\n")
+    fh.flush()
+
+hang_marker = {hang_marker!r}
+hang_on_fast = {hang_on_fast!r}
+should_hang = any(hang_marker in t for t in page_texts) and (hang_on_fast or tier != "fast")
+if should_hang:
+    child = subprocess.Popen(
+        [sys.executable, "-c", "import time; time.sleep(60)"],
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+    pids_log = Path({str(hung_pids_log)!r})
+    with open(pids_log, "a", encoding="utf-8") as fh:
+        fh.write(json.dumps({{"shim_pid": os.getpid(), "child_pid": child.pid}}) + "\\n")
+        fh.flush()
+    time.sleep(60)
+    sys.exit(0)
+
+out_zip.parent.mkdir(parents=True, exist_ok=True)
+md_body = "\\n\\n".join(f"## Extracted ({{tier}})\\n\\n{{t}}" for t in page_texts) + "\\n"
+with zipfile.ZipFile(out_zip, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+    zf.writestr("full.md", md_body.encode("utf-8"))
+""",
+        encoding="utf-8",
+    )
+
+    if os.name == "nt":
+        shim = shim_dir / "mineru-kit.cmd"
+        shim.write_text(
+            f'@echo off\r\n"{sys.executable}" "{helper_py}" %*\r\n',
+            encoding="utf-8",
+        )
+    else:
+        shim = shim_dir / "mineru-kit"
+        shim.write_text(
+            f'#!/bin/sh\nexec "{sys.executable}" "{helper_py}" "$@"\n',
+            encoding="utf-8",
+        )
+        shim.chmod(0o755)
+    return shim
+
+
+def test_colab_defaults_and_cli_alignment() -> None:
+    from mineru_md.cli import build_parser
+    from mineru_md.config import MinerUConfig
+
+    opts = ColabRunOptions()
+    assert opts.pages_per_split == 25
+    assert opts.timeout_per_part == 600
+
+    # Cloud API / general defaults must stay at 100 pages / 1800s untouched
+    assert ExtractOptions().pages_per_split == 100
+    assert MinerUConfig().pages_per_split == 100
+
+    parser = build_parser()
+    ns_default = parser.parse_args(["colab", "run", "ch04.pdf", "-o", "out"])
+    assert ns_default.pages_per_split == 25
+    assert ns_default.timeout == 600
+
+    ns_alias = parser.parse_args(
+        ["colab", "run", "ch04.pdf", "-o", "out", "--pages-per-split", "15", "--timeout-per-part", "420"]
+    )
+    assert ns_alias.pages_per_split == 15
+    assert ns_alias.timeout == 420
+
+
+def test_build_parse_script_bisect_fast_tier_and_process_group_kill(tmp_path: Path) -> None:
+    import json
+    import sys
+    import zipfile
+
+    page_markers = [f"PAGE_{i}_CONTENT" for i in range(1, 6)]
+    pdf_path = _make_text_pdf(tmp_path / "ch04_hang.pdf", page_markers)
+    shim_dir = tmp_path / "bin"
+    calls_log = tmp_path / "calls.jsonl"
+    hung_pids_log = tmp_path / "hung_pids.jsonl"
+    _create_fake_mineru_kit_shim(
+        shim_dir,
+        calls_log=calls_log,
+        hung_pids_log=hung_pids_log,
+        hang_marker="PAGE_3_CONTENT",
+        hang_on_fast=False,
+    )
+
+    out_dir = tmp_path / "remote_out"
+    split_dir = tmp_path / "remote_splits"
+    zip_path = tmp_path / "ch04_hang.zip"
+    script_path = tmp_path / "parse_ch04.py"
+    script_path.write_text(
+        _build_parse_script(
+            remote_pdf=str(pdf_path),
+            safe_stem="ch04_hang",
+            tier="standard",
+            language="en",
+            pages_per_split=25,
+            remote_out_dir=str(out_dir),
+            remote_zip=str(zip_path),
+            remote_split_dir=str(split_dir),
+        ),
+        encoding="utf-8",
+    )
+
+    env = os.environ.copy()
+    env["PATH"] = str(shim_dir) + os.pathsep + env.get("PATH", "")
+    env["MINERU_COLAB_SINGLE_PAGE_TIMEOUT"] = "1.5"
+    env["MINERU_COLAB_MIN_PART_TIMEOUT"] = "1.5"
+    env["MINERU_COLAB_SEC_PER_PAGE"] = "0.3"
+    env["MINERU_COLAB_HEARTBEAT_INTERVAL"] = "0.5"
+
+    proc = subprocess.run(
+        [sys.executable, str(script_path)],
+        env=env,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=60,
+        check=False,
+    )
+    assert proc.returncode == 0, f"Script failed:\nSTDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
+    assert "bisecting into 1-2 and 3-5" in proc.stdout
+    assert "bisecting into 3-3 and 4-5" in proc.stdout
+    assert "retrying once with --tier fast" in proc.stdout
+    assert "Fallback pypdf used" not in proc.stdout
+
+    # Process-group kill: every hanging shim + spawned child process MUST be dead!
+    pid_records = [
+        json.loads(line)
+        for line in hung_pids_log.read_text(encoding="utf-8").splitlines()
+        if line.strip()
+    ]
+    assert len(pid_records) >= 3  # 1-5, 3-5, and 3-3 (standard)
+    for rec in pid_records:
+        assert not _pid_is_alive(rec["shim_pid"]), f"Leaked shim PID {rec['shim_pid']}"
+        assert not _pid_is_alive(rec["child_pid"]), f"Leaked child PID {rec['child_pid']}"
+
+    # Verify --tier fast ran on isolated page 3
+    calls = [
+        json.loads(line)
+        for line in calls_log.read_text(encoding="utf-8").splitlines()
+        if line.strip()
+    ]
+    assert any(c["tier"] == "fast" and c["pages"] == ["PAGE_3_CONTENT"] for c in calls)
+
+    # ZIP written atomically; OUT_DIR & SPLIT_DIR cleaned up AFTER ZIP succeeded
+    assert zip_path.is_file() and zip_path.stat().st_size > 0
+    assert not out_dir.exists()
+    assert not split_dir.exists()
+    with zipfile.ZipFile(zip_path, "r") as zf:
+        names = zf.namelist()
+        assert not any(n.endswith(".part_done") for n in names)
+
+    # Ingest must merge pages 1..5 in exact page order 1, 2, 3, 4, 5!
+    con = ingest_colab_output(zip_path, tmp_path / "ingested")
+    assert con.merged_markdown is not None and con.merged_markdown.is_file()
+    merged = con.merged_markdown.read_text(encoding="utf-8")
+    positions = [merged.index(m) for m in page_markers]
+    assert positions == sorted(positions)
+    assert "(fast)" in merged
+
+
+def test_build_parse_script_pypdf_fallback_and_per_part_resume(tmp_path: Path) -> None:
+    import json
+    import sys
+
+    page_markers = [f"PAGE_{i}_CONTENT" for i in range(1, 6)]
+    pdf_path = _make_text_pdf(tmp_path / "ch04_pypdf.pdf", page_markers)
+    shim_dir = tmp_path / "bin"
+    calls_log = tmp_path / "calls.jsonl"
+    hung_pids_log = tmp_path / "hung_pids.jsonl"
+    _create_fake_mineru_kit_shim(
+        shim_dir,
+        calls_log=calls_log,
+        hung_pids_log=hung_pids_log,
+        hang_marker="PAGE_3_CONTENT",
+        hang_on_fast=True,  # Even --tier fast hangs on page 3 -> triggers pypdf fallback!
+    )
+
+    # Pre-seed completed part p0001_0002 to verify per-part resume does NOT wipe OUT_DIR
+    out_dir = tmp_path / "remote_out"
+    resumed_part = out_dir / "p0001_0002"
+    resumed_part.mkdir(parents=True)
+    (resumed_part / "full.md").write_text(
+        "## Resumed\n\nPAGE_1_CONTENT\n\nPAGE_2_CONTENT\n",
+        encoding="utf-8",
+    )
+    (resumed_part / ".part_done").write_text("ok\n", encoding="utf-8")
+
+    split_dir = tmp_path / "remote_splits"
+    zip_path = tmp_path / "ch04_pypdf.zip"
+    script_path = tmp_path / "parse_ch04_pypdf.py"
+    script_path.write_text(
+        _build_parse_script(
+            remote_pdf=str(pdf_path),
+            safe_stem="ch04_pypdf",
+            tier="standard",
+            language="en",
+            pages_per_split=25,
+            remote_out_dir=str(out_dir),
+            remote_zip=str(zip_path),
+            remote_split_dir=str(split_dir),
+        ),
+        encoding="utf-8",
+    )
+
+    env = os.environ.copy()
+    env["PATH"] = str(shim_dir) + os.pathsep + env.get("PATH", "")
+    env["MINERU_COLAB_SINGLE_PAGE_TIMEOUT"] = "1.5"
+    env["MINERU_COLAB_MIN_PART_TIMEOUT"] = "1.5"
+    env["MINERU_COLAB_SEC_PER_PAGE"] = "0.3"
+    env["MINERU_COLAB_HEARTBEAT_INTERVAL"] = "0.5"
+
+    proc = subprocess.run(
+        [sys.executable, str(script_path)],
+        env=env,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=60,
+        check=False,
+    )
+    assert proc.returncode == 0, f"Script failed:\nSTDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
+    assert "Resuming pages 1-5" in proc.stdout
+    assert "[WARN] [colab-runner] Fallback pypdf used for page 3" in proc.stdout
+
+    # Pages 1-2 must NOT have been re-parsed by mineru-kit (resumed from .part_done!)
+    calls = [
+        json.loads(line)
+        for line in calls_log.read_text(encoding="utf-8").splitlines()
+        if line.strip()
+    ]
+    assert all("PAGE_1_CONTENT" not in c["pages"] and "PAGE_2_CONTENT" not in c["pages"] for c in calls)
+    # Page 3 must have been attempted with both standard and fast before pypdf fallback
+    assert any(c["tier"] == "standard" and c["pages"] == ["PAGE_3_CONTENT"] for c in calls)
+    assert any(c["tier"] == "fast" and c["pages"] == ["PAGE_3_CONTENT"] for c in calls)
+
+    # All hung child processes must be dead
+    for line in hung_pids_log.read_text(encoding="utf-8").splitlines():
+        if not line.strip():
+            continue
+        rec = json.loads(line)
+        assert not _pid_is_alive(rec["shim_pid"])
+        assert not _pid_is_alive(rec["child_pid"])
+
+    # Ingest merges resumed p0001_0002 + fallback p0003_0003 + p0004_0005 in exact order 1..5!
+    con = ingest_colab_output(zip_path, tmp_path / "ingested")
+    assert con.merged_markdown is not None and con.merged_markdown.is_file()
+    merged = con.merged_markdown.read_text(encoding="utf-8")
+    assert "<!-- MINERU_FALLBACK_PAGE 3: MinerU timed out on this page; extracted via pypdf -->" in merged
+    positions = [merged.index(m) for m in page_markers]
+    assert positions == sorted(positions)
+
+
+def test_exec_colab_script_with_retry_distinguishes_idle_vs_wall_timeout(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    fake_bin = tmp_path / "colab.exe"
+    fake_bin.write_text("", encoding="utf-8")
+    script = tmp_path / "parse_test.py"
+    script.write_text("print('hi')\n", encoding="utf-8")
+
+    # Case 1: Idle timeout / websocket disconnect -> retries ONCE with kernel restart
+    restarts: List[List[str]] = []
+    exec_calls = {"n": 0}
+
+    def fake_popen_idle(cmd: List[str], **kwargs):
+        exec_calls["n"] += 1
+        if exec_calls["n"] == 1:
+            return _FakePopen(cmd, returncode=1, output="Error: websocket disconnected (No output for 180s)\n")
+        return _FakePopen(cmd, returncode=0, output="[colab-runner] ok\n")
+
+    def fake_run_restart(cmd: List[str], **kwargs):
+        restarts.append(list(cmd))
+        return subprocess.CompletedProcess(cmd, 0, stdout="restarted", stderr="")
+
+    monkeypatch.setattr("mineru_md.extract.colab.subprocess.Popen", fake_popen_idle)
+    monkeypatch.setattr("mineru_md.extract.colab.subprocess.run", fake_run_restart)
+
+    res = _exec_colab_script_with_retry(
+        fake_bin,
+        "sess-1",
+        script,
+        idle_timeout=180,
+        wall_timeout=900,
+        step_label="parse idle test",
+        max_retries=1,
+    )
+    assert res.returncode == 0
+    assert exec_calls["n"] == 2
+    assert len(restarts) == 1 and restarts[0][1] == "restart-kernel"
+
+    # Case 2: Wall-clock timeout (subprocess.TimeoutExpired) -> NEVER blindly retries or restarts kernel!
+    restarts.clear()
+    wall_calls = {"n": 0}
+    killed_procs: List[_FakePopen] = []
+
+    def fake_popen_wall(cmd: List[str], **kwargs):
+        wall_calls["n"] += 1
+        p = _FakePopen(cmd, raise_on_wait=subprocess.TimeoutExpired(cmd, 900))
+        killed_procs.append(p)
+        return p
+
+    monkeypatch.setattr("mineru_md.extract.colab.subprocess.Popen", fake_popen_wall)
+
+    with pytest.raises(ColabWallTimeoutError, match="wall-clock timed out"):
+        _exec_colab_script_with_retry(
+            fake_bin,
+            "sess-1",
+            script,
+            idle_timeout=180,
+            wall_timeout=900,
+            step_label="parse wall test",
+            max_retries=2,
+        )
+
+    assert wall_calls["n"] == 1
+    assert restarts == []
+    assert killed_procs and killed_procs[0].killed is True

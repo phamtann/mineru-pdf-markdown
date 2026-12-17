@@ -250,7 +250,7 @@ class PipelineOptions:
 
     # Stage 1: convert / colab ingest
     backend: Optional[str] = None
-    pages_per_split: int = 100
+    pages_per_split: Optional[int] = None
     pages: Optional[str] = None
     by_chapters: bool = False
     merge: bool = True
@@ -874,8 +874,9 @@ def _execute_stage(
             else cfg
         )
         backend = get_backend(backend_name, eff_cfg)
+        is_colab_remote = backend_name == "colab" and opts.colab_remote
         ex_extra: Dict[str, Any] = {}
-        if backend_name == "colab" and opts.colab_remote:
+        if is_colab_remote:
             ex_extra.update(
                 {
                     "remote": True,
@@ -886,8 +887,18 @@ def _execute_stage(
                     "resume": not opts.no_resume,
                 }
             )
+        eff_pages_per_split = (
+            opts.pages_per_split
+            if opts.pages_per_split is not None
+            else (25 if is_colab_remote else eff_cfg.mineru.pages_per_split)
+        )
+        eff_timeout = (
+            opts.timeout
+            if opts.timeout is not None
+            else (600 if is_colab_remote else eff_cfg.mineru.timeout)
+        )
         ex_opts = ExtractOptions(
-            pages_per_split=opts.pages_per_split,
+            pages_per_split=eff_pages_per_split,
             pages=opts.pages,
             by_chapters=opts.by_chapters,
             merge=opts.merge,
@@ -896,7 +907,7 @@ def _execute_stage(
             ocr=opts.ocr,
             enable_formula=opts.enable_formula,
             enable_table=opts.enable_table,
-            timeout=opts.timeout or eff_cfg.mineru.timeout,
+            timeout=eff_timeout,
             poll_interval=opts.poll_interval or eff_cfg.mineru.poll_interval,
             max_workers=opts.convert_workers or eff_cfg.mineru.max_workers,
             resume=not opts.no_resume,
@@ -1206,7 +1217,7 @@ class BookPipelineOptions:
     tier: str = "standard"
     session_name: Optional[str] = None
     keep_session: bool = False
-    pages_per_split: int = 100
+    pages_per_split: Optional[int] = None
     merge: bool = True
     mineru_model: Optional[str] = None
     lang: str = "en"
@@ -2277,10 +2288,10 @@ def run_book_pipeline(
             language=opts.lang,
             session_name=opts.session_name,
             keep_session=opts.keep_session,
-            pages_per_split=opts.pages_per_split,
+            pages_per_split=opts.pages_per_split if opts.pages_per_split is not None else 25,
             merge=opts.merge,
             legacy_img_names=opts.legacy_img_names,
-            timeout_per_part=opts.timeout or cfg.mineru.timeout,
+            timeout_per_part=opts.timeout if opts.timeout is not None else 600,
             resume=not opts.no_resume,
         )
         try:

@@ -338,7 +338,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_cgen.add_argument("--drive-input", default="/content/drive/MyDrive/mineru_in", help="Google Drive input folder.")
     p_cgen.add_argument("--drive-output", default="/content/drive/MyDrive/mineru_out", help="Google Drive output folder.")
     p_cgen.add_argument("--lang", default="ch", help="Document language hint (default: ch).")
-    p_cgen.add_argument("--pages-per-split", type=int, default=100, help="Pages per split inside notebook.")
+    p_cgen.add_argument("--pages-per-split", type=int, default=25, help="Pages per split inside notebook (default: 25).")
     p_cgen.set_defaults(func=_cmd_colab_generate)
 
     p_cing = colab_sub.add_parser("ingest", help="Ingest a Colab output ZIP or directory into consolidated Markdown + images/.")
@@ -359,12 +359,12 @@ def build_parser() -> argparse.ArgumentParser:
     p_crun.add_argument("--lang", default="en", help="Document language hint (default: en).")
     p_crun.add_argument("--session", dest="session_name", default=None, help="Colab session name to create or reuse.")
     p_crun.add_argument("--keep-session", action="store_true", help="Keep Colab VM alive after completion (default: always stop).")
-    p_crun.add_argument("--pages-per-split", type=int, default=100, help="Max pages per remote MinerU split (default: 100).")
+    p_crun.add_argument("--pages-per-split", type=int, default=25, help="Max pages per remote MinerU split (default: 25).")
     crmg = p_crun.add_mutually_exclusive_group()
     crmg.add_argument("--merge", dest="merge", action="store_true", default=True, help="Merge parts into one .md (default).")
     crmg.add_argument("--no-merge", dest="merge", action="store_false", help="Keep per-part .md files separate.")
     p_crun.add_argument("--legacy-img-names", action="store_true", help="Use legacy pNNN_<name> image naming.")
-    p_crun.add_argument("--timeout", type=int, default=1800, help="Timeout per PDF part in seconds (default: 1800).")
+    p_crun.add_argument("--timeout", "--timeout-per-part", dest="timeout", type=int, default=600, help="Timeout per PDF part in seconds (default: 600).")
     p_crun.add_argument("--no-resume", action="store_true", help="Ignore existing .done markers and re-extract all PDFs.")
     p_crun.add_argument("--json-report", default=None, help="Write remote Colab run JSON report.")
     p_crun.set_defaults(func=_cmd_colab_run)
@@ -429,7 +429,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_brun.add_argument("--tier", choices=VALID_COLAB_TIERS, default="standard", help="MinerU 4.4+ parsing tier (default: standard).")
     p_brun.add_argument("--session", dest="session_name", default=None, help="Optional Colab session name to create or reuse.")
     p_brun.add_argument("--keep-session", action="store_true", help="Keep Colab VM running after extraction finishes.")
-    p_brun.add_argument("--pages-per-split", type=int, default=100, help="Max pages per split part (default: 100).")
+    p_brun.add_argument("--pages-per-split", type=int, default=None, help="Max pages per split part (default: 25 for Colab remote, 100 otherwise).")
     p_brun.add_argument("--lang", default="en", help="MinerU document language hint (default: en).")
     p_brun.add_argument("--mineru-model", default=None, help="MinerU model version (vlm|pipeline).")
     p_brun.add_argument("--ocr", action="store_true", help="Enable OCR in MinerU.")
@@ -612,7 +612,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     # Stage 1 pipeline args
     p_pipe.add_argument("--backend", choices=("cloud", "local", "colab"), default=None, help="Extraction backend.")
-    p_pipe.add_argument("--pages-per-split", type=int, default=100, help="Pages per split for PDF extraction.")
+    p_pipe.add_argument("--pages-per-split", type=int, default=None, help="Pages per split for PDF extraction (default: 25 for Colab remote, 100 otherwise).")
     p_pipe.add_argument("--pages", default=None, help="Page range spec for PDF extraction.")
     p_pipe.add_argument("--by-chapters", action="store_true", help="Split PDF by chapter bookmarks.")
     pmg = p_pipe.add_mutually_exclusive_group()
@@ -739,8 +739,10 @@ def _cmd_convert(args: argparse.Namespace) -> int:
     elif cfg.mineru.backend == "colab":
         extra["gpu"] = getattr(args, "gpu", "L4")
 
+    is_colab_remote = cfg.mineru.backend == "colab" and getattr(args, "remote", False)
     opts = ExtractOptions(
-        pages_per_split=args.pages_per_split or cfg.mineru.pages_per_split,
+        pages_per_split=args.pages_per_split
+        or (25 if is_colab_remote else cfg.mineru.pages_per_split),
         pages=args.pages,
         by_chapters=args.by_chapters,
         merge=args.merge,
@@ -749,7 +751,7 @@ def _cmd_convert(args: argparse.Namespace) -> int:
         ocr=args.ocr or cfg.mineru.ocr,
         enable_formula=not args.no_formula,
         enable_table=not args.no_table,
-        timeout=args.timeout or cfg.mineru.timeout,
+        timeout=args.timeout or (600 if is_colab_remote else cfg.mineru.timeout),
         poll_interval=args.poll_interval or cfg.mineru.poll_interval,
         max_workers=args.workers or cfg.mineru.max_workers,
         resume=not args.no_resume,
