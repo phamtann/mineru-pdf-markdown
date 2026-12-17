@@ -267,6 +267,8 @@ def _prepare_modal_env(
     env["PYTHONUTF8"] = "1"
     env["PYTHONIOENCODING"] = "utf-8"
     env["PYTHONUNBUFFERED"] = "1"
+    if not env.get("MODAL_IMAGE_BUILDER_VERSION", "").strip():
+        env["MODAL_IMAGE_BUILDER_VERSION"] = "2025.06"
 
     eff_id, eff_secret, _source, _has_id, _has_secret = _resolve_modal_auth(
         token_id=token_id,
