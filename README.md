@@ -1,448 +1,309 @@
-# MinerU PDF → Markdown Tool
+# MinerU PDF → Markdown → Obsidian Textbook → Offline MathML HTML
 
-Công cụ dòng lệnh (CLI) chuyển **PDF → Markdown** dùng **MinerU API** (qua **302.AI**),
-kèm khả năng **tách** một PDF lớn thành nhiều phần nhỏ theo số trang và **ghép** lại.
+Hệ thống CLI end-to-end (v2.0) chuyển đổi **nguyên cuốn sách giáo khoa / tài liệu kỹ thuật PDF** thành bộ ghi chú **Obsidian (`textbook-layout.css`)** và **thư viện trình đọc HTML 100% MathML ngoại tuyến** theo **kiến trúc 3 tầng tối ưu chi phí & chất lượng**:
 
-> File chính: `mineru_tool.py` · Chạy được trên **Windows / macOS / Linux** · Python 3.9+
+1. **Tầng 1 — Tách chương thông minh & Google Colab GPU tự động (`book` + `colab run`)**:
+   - Tự động phát hiện mục lục chương vượt qua mọi bẫy PDF thực tế (bẫy 1-page stub `9`/`e9`, `Appendix A`/`eA`, lồng mục lục L1 dưới `Part`, mục lục giả 1-trang-1-bookmark, hoặc PDF không có bookmark) → sinh `book_manifest.json`.
+   - Chạy **MinerU 4.4+ trực tiếp trên GPU L4/T4/A100 của Google Colab** qua `google-colab-cli` (`mineru-md colab run` / `mineru-md book run --backend colab --colab-remote`), **tái sử dụng đúng 1 VM Colab cho toàn bộ các chương** và **luôn tự động tắt VM (`colab stop`)** trong khối `finally` để không rò rỉ Compute Units.
+2. **Tầng 2 — Dịch thuật kỹ thuật đa luồng tốc độ cao (`translate`)**:
+   - Mặc định **DeepSeek (`deepseek-flash`)** song song 6–8 luồng với từ điển chuyên ngành (`vlsi | cs | general`), JSONL checkpoint/resume và cơ chế tự chia nhỏ chunk khi phát hiện cắt cụt.
+3. **Tầng 3 — Antigravity Skill + Kiểm định độc lập (`textbook-polish-html`, `polish`, `verify-md`, `build-html`, `verify-html`)**:
+   - Chuẩn hóa tất định (YAML frontmatter, 1 H1 duy nhất, bảng GFM, lưới ảnh `.fig-grid-2/3/4`, đo kích thước ảnh Pillow, `\tag{...}`, callout, bài tập).
+   - Kèm **Antigravity Skill tái sử dụng** ([`.agents/skills/textbook-polish-html/SKILL.md`](.agents/skills/textbook-polish-html/SKILL.md)) tối ưu cho **Gemini 4 Neon** thực hiện kiểm tra ảnh trực quan (multimodal), ghép câu bị hình nổi cắt ngang, đổi tên giữ backlink, xuất **HTML ngoại tuyến 100% MathML** (kèm trang mục lục `index.html`), và xác minh qua **2 cổng kiểm định độc lập** (`verify-md` & `verify-html`).
+
+> Entrypoint chính: `mineru-md` (hoặc `mineru-pdf-markdown`, `python -m mineru_md`) · Giữ **tương thích ngược hoàn toàn** với `python mineru_tool.py` · Hỗ trợ **Windows (UTF-8 chuẩn, không lỗi CP437) / macOS / Linux** · Python `>=3.10` (`>=3.12` cho extra `colab`).
 
 ---
 
 ## Mục lục
-1. [Tính năng](#1-tính-năng)
-2. [Cách hoạt động](#2-cách-hoạt-động)
-3. [Yêu cầu hệ thống](#3-yêu-cầu-hệ-thống)
-4. [Cài đặt (Windows chi tiết)](#4-cài-đặt-windows-chi-tiết)
-5. [Lấy API key 302.AI](#5-lấy-api-key-302ai)
-6. [Cấu hình `.env`](#6-cấu-hình-env)
-7. [Sử dụng](#7-sử-dụng)
-   - [Lệnh `convert`](#71-lệnh-convert--pdf--markdown)
-   - [Lệnh `split`](#72-lệnh-split--chỉ-tách-pdf)
-   - [Lệnh `merge`](#73-lệnh-merge--chỉ-ghép-pdf)
-8. [Bảng tham số đầy đủ](#8-bảng-tham-số-đầy-đủ-convert)
-9. [Cấu trúc thư mục kết quả](#9-cấu-trúc-thư-mục-kết-quả)
-10. [Giới hạn của MinerU](#10-giới-hạn-của-mineru)
-11. [Xử lý lỗi thường gặp](#11-xử-lý-lỗi-thường-gặp)
-12. [Câu hỏi thường gặp (FAQ)](#12-câu-hỏi-thường-gặp-faq)
-13. [Mẹo & lưu ý](#13-mẹo--lưu-ý)
+
+1. [Kiến trúc 3 tầng & 4 giai đoạn](#1-kiến-trúc-3-tầng--4-giai-đoạn)
+2. [Cài đặt nhanh (`uv` & `pip`)](#2-cài-đặt-nhanh-uv--pip)
+3. [Kiểm tra môi trường với `doctor` & `colab status`](#3-kiểm-tra-môi-trường-với-doctor--colab-status)
+4. [Cấu hình `.env` & `mineru-md.toml`](#4-cấu-hình-env--mineru-mdtoml)
+5. [Quy trình nguyên cuốn sách (`book plan` / `book split` / `book run`)](#5-quy-trình-nguyên-cuốn-sách-book-plan--book-split--book-run)
+6. [Quy trình Google Colab GPU tự động (`colab status` / `colab run`) & thủ công (`generate` / `ingest`)](#6-quy-trình-google-colab-gpu-tự-động-colab-status--colab-run--thủ-công-generate--ingest)
+7. [Antigravity Skill tái sử dụng cho Gemini 4 Neon (Stage 3–4)](#7-antigravity-skill-tái-sử-dụng-cho-gemini-4-neon-stage-34)
+8. [Tham chiếu đầy đủ 17 nhóm lệnh CLI](#8-tham-chiếu-đầy-đủ-17-nhóm-lệnh-cli)
+9. [Tích hợp Obsidian, HTML Offline MathML & Cổng kiểm định](#9-tích-hợp-obsidian-html-offline-mathml--cổng-kiểm-định)
+10. [Tương thích ngược & Xử lý lỗi thường gặp](#10-tương-thích-ngược--xử-lý-lỗi-thường-gặp)
 
 ---
 
-## 1. Tính năng
-
-- **`convert`**: PDF → Markdown. Tự động:
-  - Tách PDF theo số trang quy định (để vừa giới hạn của MinerU).
-  - Gửi từng phần lên MinerU, chờ xử lý, tải kết quả.
-  - **Gộp ảnh** của tất cả các phần vào một thư mục `images/` và **viết lại đường dẫn** trong file `.md`.
-  - **Ghép** thành 1 file `.md` hoàn thiện **HOẶC** giữ riêng từng phần (`--no-merge`).
-- **`split`**: chỉ tách 1 PDF thành nhiều file nhỏ theo số trang.
-- **`merge`**: chỉ ghép nhiều file PDF thành 1 file (theo đúng thứ tự).
-
----
-
-## 2. Cách hoạt động
-
-Lệnh `convert` thực hiện theo các bước (theo đúng tài liệu API MinerU – luồng *file upload*):
+## 1. Kiến trúc 3 tầng & 4 giai đoạn
 
 ```
-PDF gốc
-  │  ① Tách theo --pages-per-split (pypdf)
+Sách giáo khoa PDF (700+ trang)
+  │
+  ├─► [Book Planner] mineru-md book plan / book split
+  │     • 4 tầng nhận diện chương: Outline chuẩn hóa (gộp stub 9/e9, nâng cấp L1, loại outline giả)
+  │       → TOC text-layer tự căn offset PDF → tùy chọn --llm-toc → fixed_chunks fallback
+  │     • Sinh book_manifest.json + tách gọn từng chương PDF (pdfs/ch01_*.pdf ... ch09_*.pdf)
   ▼
-part_001.pdf, part_002.pdf, ...
-  │  ② POST /file-urls/batch  →  nhận batch_id + signed upload URL
-  │  ③ PUT từng part lên signed URL (không set Content-Type/Authorization)
-  │  ④ GET /extract-results/batch/{batch_id}  → poll tới khi state = done
+  ├─► [Tầng 1 / Stage 1] Google Colab GPU tự động (colab run / book run --backend colab --colab-remote)
+  │     • Dùng google-colab-cli tạo ĐÚNG 1 VM L4/T4/A100 cho toàn bộ các chương đã chọn
+  │     • Cài mineru>=4.4 1 lần → upload/parse/zip/download từng chương (có marker .done resume)
+  │     • ALWAYS gọi `colab stop` trong khối finally (trừ khi truyền --keep-session)
+  │     • Ngoài ra vẫn hỗ trợ Cloud API v4 (302.AI / mineru.net) & Local MinerU 4.4+
   ▼
-ZIP kết quả mỗi phần (markdown + images + json)
-  │  ⑤ Giải nén, lấy .md, copy ảnh vào images/ + viết lại link
+raw.md + images/ (chống trùng SHA-256)
+  │
+  ├─► [Tầng 2 / Stage 2] DeepSeek Parallel Translation (translate)
+  │     • Mặc định deepseek-flash (DeepSeek V4.1-Flash) đa luồng 6–8 workers, per-thread httpx.Client
+  │     • Hỗ trợ Gemini 4 Hydrogen, Gemini 3.1 Flash-Lite, Qwen3.8-Flash, GLM-5.3-Flash, Custom
+  │     • Từ điển VLSI/CS/General + JSONL checkpoint + tự chia nhỏ chunk nếu phát hiện cắt cụt
   ▼
-  ⑥ Ghép theo thứ tự → 1 file .md   (hoặc giữ riêng từng .md nếu --no-merge)
+chapter.vi.md
+  │
+  ├─► [Tầng 3 / Stage 3 + Gate 1] Obsidian Polish + Antigravity Neon Skill + verify-md
+  │     • polish: YAML frontmatter, 1 H1 duy nhất, HTML table → GFM, lưới ảnh .fig-grid-2/3/4, Pillow sizing
+  │     • audit-images + Neon Vision: phát hiện & xác nhận ảnh rác/trùng bằng thị giác, bảo vệ link chéo vault
+  │     • Neon Semantic Repair: nối câu bị hình nổi cắt ngang, vá mục bị thiếu, rename cập nhật [[wikilinks]]
+  │     • verify-md: cổng kiểm định độc lập (exit code != 0 nếu lỗi)
+  ▼
+chapter.polished.md
+  │
+  └─► [Tầng 3 / Stage 4 + Gate 2] Offline MathML HTML + index.html + verify-html
+        • build-html: gọi KaTeX batch 1 lần qua Node/fnm/Bun (cache ngoài vault) → native <math> offline
+        • --build-index: sinh trang mục lục index.html (Dark/Light + tìm kiếm chương) liên kết mọi chương HTML
+        • verify-html --md: kiểm định 0 <merror>, 0 LaTeX thô, JS hợp lệ, 100% parity với Markdown nguồn
 ```
 
 ---
 
-## 3. Yêu cầu hệ thống
+## 2. Cài đặt nhanh (`uv` & `pip`)
 
-- **Python 3.9 trở lên**.
-- Thư viện Python:
-  - `requests` – gọi HTTP API
-  - `pypdf` – tách/ghép PDF
-  - `python-dotenv` – đọc file `.env`
-- Một **API key 302.AI** (xem [mục 5](#5-lấy-api-key-302ai)).
-- Kết nối Internet.
+### Cách 1: Dùng `uv` (khuyến nghị — kèm đầy đủ `dev` + `colab`)
 
----
-
-## 4. Cài đặt (Windows chi tiết)
-
-### 4.1. Cài Python
-Tải tại <https://www.python.org/downloads/windows/>. Khi cài, **tích chọn “Add Python to PATH”**.
-
-Kiểm tra:
 ```powershell
-python --version
+cd <repo-dir>
+uv sync --extra dev --extra colab
 ```
 
-### 4.2. Lấy mã nguồn
-Đặt 3 file vào cùng một thư mục, ví dụ `C:\tools\mineru\`:
-```
-mineru_tool.py
-requirements.txt
-.env            (tạo từ .env.example)
-```
-
-### 4.3. (Khuyến nghị) Tạo môi trường ảo
+*(Hoặc nếu dùng `uv venv` + `uv pip`:)*
 ```powershell
-cd C:\tools\mineru
+uv venv .venv --python 3.13
+uv pip install --python .venv\Scripts\python.exe -e ".[dev,colab]"
+```
+
+Đăng nhập Google Colab CLI một lần (OAuth2 tự động mở trình duyệt khi chạy `colab usage`):
+```powershell
+.\.venv\Scripts\colab.exe usage
+.\.venv\Scripts\mineru-md.exe colab status
+```
+
+### Cách 2: Dùng `python -m venv` + `pip`
+
+```powershell
 python -m venv .venv
 .\.venv\Scripts\activate
-```
-> Mỗi lần mở terminal mới, chạy lại `.\.venv\Scripts\activate` để kích hoạt venv.
-
-### 4.4. Cài thư viện
-```powershell
-pip install -r requirements.txt
+pip install -e ".[dev,colab]"
 ```
 
-### 4.5. Kiểm tra cài đặt
-```powershell
-python mineru_tool.py --help
-python mineru_tool.py convert --help
-```
+### Extras tùy chọn (`pyproject.toml`)
+- `colab` — cài `google-colab-cli` (Python `>=3.12`) để chạy `colab status`, `colab run`, `book run --backend colab --colab-remote`.
+- `dev` — cài `pytest`, `pytest-mock` để chạy bộ kiểm thử.
+- `local-mineru` — cài gói `mineru` nếu muốn chạy Stage 1 local (yêu cầu GPU `>= 8 GB VRAM`).
+- `playwright` — phục vụ kiểm tra trình duyệt tự động khi cần.
 
 ---
 
-## 5. Lấy API key 302.AI
+## 3. Kiểm tra môi trường với `doctor` & `colab status`
 
-1. Đăng ký / đăng nhập tại <https://302.ai>.
-2. Vào **Console → API Keys** (Quản lý API Key).
-3. Tạo key mới, sao chép chuỗi dạng `sk-xxxxxxxx...`.
-4. Nạp tiền hoặc dùng quota miễn phí (302.AI tính **pay-as-you-go**).
+```powershell
+# Kiểm tra toàn diện (Python, deps, Node/fnm/Bun, KaTeX cache, GPU VRAM, API keys, Colab auth)
+mineru-md doctor
 
-> **Ghi chú:** Bạn KHÔNG cần xin token của MinerU.net. Dùng thẳng key của 302.AI.
+# Tự động cài KaTeX vào cache ngoài vault (%LOCALAPPDATA%\mineru-pdf-markdown\katex)
+mineru-md doctor --install-katex
+
+# Kiểm tra riêng trạng thái Google Colab CLI (Compute Units còn lại & số VM đang chạy)
+mineru-md colab status
+```
+
+> **Cam kết sạch Vault:** KaTeX luôn cài tập trung tại `%LOCALAPPDATA%\mineru-pdf-markdown\katex` (hoặc `~/.cache/mineru-pdf-markdown/katex`) — **tuyệt đối không tạo `node_modules` trong Obsidian vault**.
 
 ---
 
-## 6. Cấu hình `.env`
+## 4. Cấu hình `.env` & `mineru-md.toml`
 
-Tạo file tên `.env` (không có phần mở rộng) trong thư mục chứa tool, nội dung:
+Thứ tự ưu tiên cấu hình:
+> **Tham số CLI (`--...`) > Biến môi trường & file `.env` > File `mineru-md.toml` > Giá trị mặc định**
+
+Sao chép `.env.example` thành `.env` tại thư mục gốc dự án và điền API key:
 
 ```dotenv
-# API key lấy từ https://302.ai
+# Stage 1: MinerU Cloud API (nếu không dùng Colab GPU)
 MINERU_API_KEY=sk-xxxxxxxxxxxxxxxxxxxxxxxx
-
-# Base URL (mặc định dùng 302.AI). Có thể đổi sang MinerU.net gốc nếu cần:
-#   https://mineru.net/api/v4
 MINERU_BASE_URL=https://api.302.ai/mineru/api/v4
+MINERU_BACKEND=cloud
+
+# Stage 2 & 3: LLM Translation (mặc định DeepSeek)
+LLM_PROVIDER=deepseek
+LLM_WORKERS=8
+LLM_TEMPERATURE=0.2
+DEEPSEEK_API_KEY=sk-xxxxxxxxxxxxxxxxxxxxxxxx
+
+# Các provider tùy chọn khác:
+# GEMINI_API_KEY=AIzaSyxxxxxxxxxxxxxxxxxxxxxxxx
+# QWEN_API_KEY=sk-xxxxxxxxxxxxxxxxxxxxxxxx
+# GLM_API_KEY=xxxxxxxxxxxxxxxxxxxxxxxx
 ```
 
-> Có thể bỏ qua `.env` và truyền trực tiếp `--api-key` / `--base-url` khi chạy lệnh,
-> nhưng dùng `.env` an toàn hơn (không lộ key trong lịch sử lệnh).
+### Bảng Preset Provider LLM tích hợp sẵn
 
-> ⚠️ **Bảo mật:** **KHÔNG** commit/chia sẻ file `.env` (chứa API key thật). Dự án đã kèm
-> `.gitignore` để loại trừ `.env`, `.venv/` và các file checkpoint `.*.jsonl`. Nếu key từng
-> bị lộ (gửi kèm thư mục, đẩy lên git…), hãy **thu hồi và tạo key mới** ngay.
+| `--provider` | Model mặc định | Biến API Key | Ghi chú |
+|---|---|---|---|
+| `deepseek` *(mặc định)* | `deepseek-flash` *(alias `deepseek-chat`, `deepseek-v4.1-flash-1214`, `deepseek-v4-pro`)* | `DEEPSEEK_API_KEY` | Đã xác minh live HTTP 200 (1M ctx, tối ưu tốc độ & chi phí) |
+| `gemini` | `gemini-4-hydrogen` | `GEMINI_API_KEY` | Chất lượng cao, hỗ trợ `--thinking-level minimal\|low\|medium\|high` |
+| `gemini-lite` | `gemini-3.1-flash-lite` | `GEMINI_API_KEY` | Nhanh, rẻ, hỗ trợ `--thinking-level` |
+| `qwen` | `qwen3.8-flash` | `QWEN_API_KEY` / `DASHSCOPE_API_KEY` | DashScope OpenAI-compatible |
+| `glm` | `glm-5.3-flash` | `GLM_API_KEY` / `ZHIPU_API_KEY` | Zhipu BigModel OpenAI-compatible |
+| `custom` | `LLM_MODEL` / `OPENAI_MODEL` | `LLM_API_KEY` / `OPENAI_API_KEY` | Bất kỳ endpoint OpenAI-compatible nào |
+
+> ⚠️ **Bảo mật:** `.gitignore` đã loại trừ `.env`, `.env.*` (trừ `.env.example`), `.venv/`, `.convert_state.json`, `.pipeline_state.json`, `.done` và checkpoint `.*.jsonl`. Không bao giờ commit `.env`.
 
 ---
 
-## 7. Sử dụng
+## 5. Quy trình nguyên cuốn sách (`book plan` / `book split` / `book run`)
 
-Cú pháp tổng quát:
+### Bước 1 — Quét cấu trúc sách & lưu `book_manifest.json` (`book plan`)
 ```powershell
-python mineru_tool.py <lệnh> [tham số...]
+# Quét và in bảng chương phát hiện được (tự xử lý stub 9/e9, nâng L1, loại outline giả)
+mineru-md book plan "<books-dir>\Digital Design and Computer Architecture - RISC-V Edition.pdf" `
+  -o ".\ddca_riscv\book_manifest.json"
+
+# Xem trước riêng Chương 1–9 (bỏ phụ lục)
+mineru-md book plan "book.pdf" --chapters 1-9 --no-appendix
+
+# Với sách không có PDF bookmark và TOC phức tạp, bật LLM hỗ trợ đọc mục lục:
+mineru-md book plan "scanned_toc_book.pdf" --llm-toc --provider deepseek -o book_manifest.json
 ```
-Ba lệnh: `convert`, `split`, `merge`.
 
-### 7.1. Lệnh `convert` – PDF → Markdown
-
-**Cơ bản** (mặc định: ghép thành 1 file `.md`, model `vlm`, 100 trang/phần):
+### Bước 2 — Tách PDF theo từng chương sạch sẽ (`book split`)
 ```powershell
-python mineru_tool.py convert "C:\tai_lieu\bao_cao.pdf"
+mineru-md book split "book.pdf" -o ".\ddca_riscv\pdfs" `
+  --manifest ".\ddca_riscv\book_manifest.json" `
+  --chapters 1-9
 ```
 
-**Giữ riêng từng phần** (không ghép):
+### Bước 3 — Chạy trọn gói nguyên cuốn sách (`book run`)
 ```powershell
-python mineru_tool.py convert "bao_cao.pdf" --no-merge
+# 1. Xem trước kế hoạch không tốn tiền / không mở VM Colab (--dry-run):
+mineru-md book run "book.pdf" -o ".\ddca_riscv" `
+  --chapters 1-9 --backend colab --colab-remote --gpu L4 --tier standard `
+  --provider deepseek --workers 8 --domain vlsi --offline-strict --build-index --dry-run
+
+# 2. Chạy thật: 1 VM Colab L4 duy nhất cho cả 9 chương -> DeepSeek 8 luồng -> Polish -> HTML + index.html:
+mineru-md book run "book.pdf" -o ".\ddca_riscv" `
+  --chapters 1-9 `
+  --backend colab --colab-remote --gpu L4 --tier standard `
+  --provider deepseek --workers 8 --domain vlsi `
+  --offline-strict --build-index
 ```
 
-**Chỉ định thư mục kết quả, số trang mỗi phần, model, OCR:**
-```powershell
-python mineru_tool.py convert "bao_cao.pdf" `
-  -o "C:\ket_qua\bao_cao_md" `
-  --pages-per-split 100 `
-  --model vlm `
-  --ocr `
-  --lang ch
-```
-> Trong PowerShell, dấu `` ` `` (backtick) để xuống dòng. Nếu dùng `cmd.exe`, viết lệnh trên một dòng hoặc dùng `^`.
-
-**Tài liệu scan / nhiều công thức / nhiều bảng:**
-```powershell
-python mineru_tool.py convert "scan.pdf" --model vlm --ocr
-```
-
-**Tắt nhận diện công thức/bảng để chạy nhanh hơn:**
-```powershell
-python mineru_tool.py convert "vanban.pdf" --no-formula --no-table
-```
-
-### 7.2. Lệnh `split` – chỉ tách PDF
-
-```powershell
-python mineru_tool.py split "bao_cao.pdf" --pages-per-split 50 -o "phan_tach"
-```
-Kết quả: `phan_tach\bao_cao_part_001.pdf`, `..._part_002.pdf`, …
-
-### 7.3. Lệnh `merge` – chỉ ghép PDF
-
-```powershell
-python mineru_tool.py merge part_001.pdf part_002.pdf part_003.pdf -o "full.pdf"
-```
-Các file được ghép theo **đúng thứ tự** bạn liệt kê.
-
----
-
-## 7B. Các lệnh AI: `clean` · `fix` · `translate` · `process`
-
-> Các lệnh này chạy trên **file `.md` đã có** (kết quả của `convert`) và dùng **OpenAI API**.
-> Cần khai báo `OPENAI_API_KEY` (và tùy chọn `OPENAI_MODEL` mặc định `gpt-4o`, `OPENAI_MAX_TOKENS`) trong `.env`.
-> **Quan trọng:** xuất file ra **cùng thư mục** với file gốc để link `images/...` vẫn hoạt động.
-
-### Nguyên tắc an toàn của các lệnh AI
-- **Giữ nguyên**: code block (```), inline code, **link ảnh** `![](images/...)`, URL, thuật ngữ kỹ thuật.
-- Văn bản được xử lý theo **từng chunk** (chia nhỏ tự động, không cắt giữa code/mermaid/bảng).
-- ⚠️ Tài liệu lớn (vài trăm KB→MB) sẽ tốn **nhiều token** và chạy lâu (nhiều lượt gọi API).
-
-### `clean` — xóa nội dung trước mục lục
-AI tự tìm điểm bắt đầu **Table of Contents / Mục lục** rồi cắt bỏ bìa, trang bản quyền, lời nói đầu…
-```powershell
-python mineru_tool.py clean "RTL Modeling with SystemVerilog.md"
-# -> RTL Modeling with SystemVerilog.cleaned.md
-```
-
-### `fix` — AI sửa trình bày + chart mermaid lỗi
-Sửa bảng lệch, heading sai, khoảng trắng; **sửa hoặc xóa** block `mermaid` bị lỗi (giữ ảnh gốc).
-Không dịch, không đổi text/code/link ảnh.
-```powershell
-python mineru_tool.py fix "RTL Modeling with SystemVerilog.md"
-# -> RTL Modeling with SystemVerilog.fixed.md
-```
-
-### `translate` — dịch sang tiếng Việt
-Dịch phần văn xuôi sang tiếng Việt, **giữ nguyên** code/ảnh/thuật ngữ và đánh số Figure/Table.
-```powershell
-python mineru_tool.py translate "RTL Modeling with SystemVerilog.md"
-# -> RTL Modeling with SystemVerilog.vi.md
-
-# Dịch sang ngôn ngữ khác:
-python mineru_tool.py translate "input.md" --target-lang Japanese
-```
-
-### `process` — chạy cả chuỗi clean → fix → translate
-```powershell
-python mineru_tool.py process "RTL Modeling with SystemVerilog.md"
-# -> RTL Modeling with SystemVerilog.processed.md  (đã cắt đầu + sửa + dịch)
-
-# Bỏ bớt bước nếu muốn:
-python mineru_tool.py process "input.md" --no-clean          # chỉ fix + translate
-python mineru_tool.py process "input.md" --no-translate      # chỉ clean + fix
-```
-
-### Tham số chung của lệnh AI
-| Tham số | Mặc định | Ý nghĩa |
-|---------|----------|---------|
-| `input` *(bắt buộc)* | – | File `.md` đầu vào. |
-| `-o`, `--output` | tên mới cạnh file gốc | File `.md` đầu ra. |
-| `--model` | `OPENAI_MODEL` / `gpt-4o` | Model LLM. |
-| `--max-chars` | `10000` | Kích thước mỗi chunk (ký tự). Lớn hơn = ít lượt gọi hơn. Nếu một chunk bị model **cắt cụt** (`finish_reason=length`), tool **tự chia nhỏ chunk đó rồi gọi lại** để không mất nội dung — bạn chỉ cần giảm trị này khi thấy cảnh báo "không thể chia nhỏ thêm" (khối code/bảng quá lớn). |
-| `--max-tokens` | `OPENAI_MAX_TOKENS` / *(trống)* | Giới hạn token **output** mỗi lượt gọi LLM. Bỏ trống = để model tự quyết (khuyến nghị). Đặt số nếu muốn ép giới hạn; **quá nhỏ sẽ cắt cụt output**. Có thể đặt cố định trong `.env` (`OPENAI_MAX_TOKENS=`) cho dễ chỉnh. |
-| `--head-chars` | `12000` | (chỉ `clean`/`process`) số ký tự đầu tài liệu gửi cho AI để dò điểm bắt đầu Mục lục. Tăng nếu phần đầu sách (bìa, lời nói đầu…) dài hơn mức này. |
-| `--target-lang` | `Vietnamese` | (chỉ `translate`/`process`) ngôn ngữ đích. |
-| `--openai-key` | từ `.env` | Ghi đè `OPENAI_API_KEY`. |
-| `--openai-base-url` | `https://api.openai.com/v1` | Ghi đè endpoint. |
-| `--no-resume` | *(tắt)* | Xóa checkpoint cũ và chạy lại từ đầu. |
-
-### Checkpoint & Resume (chống mất tiến độ)
-`fix`, `translate`, `process` tự **lưu tiến độ từng chunk** vào file checkpoint ẩn cạnh file output
-(vd `.RTL....vi.md.translate.jsonl`). Nhờ vậy:
-- **Đứt giữa chừng** (Ctrl+C, lỗi mạng, mất điện) → chạy lại lệnh y hệt sẽ **bỏ qua các chunk đã xong**,
-  chỉ làm phần còn lại → **không tốn lại token**.
-- **File `.md` gốc không bao giờ bị sửa**; file output chỉ ghi 1 lần ở cuối.
-- Chạy **hoàn tất** xong, các file checkpoint được **tự xóa**.
-- Với `process`, mỗi bước (clean/fix/translate) được cache riêng nên resume nối tiếp đúng chỗ.
-
-> Lưu ý: checkpoint được khóa theo **nội dung input + `--max-chars` + model + ngôn ngữ đích**.
-> Nhờ vậy khi bạn **đổi `--model` hoặc `--target-lang`**, tool sẽ **không tái dùng nhầm** kết quả cũ
-> (tự chạy lại từ đầu cho ngữ cảnh mới). Muốn làm mới hoàn toàn thì thêm `--no-resume`
-> (hoặc xóa các file `.*.jsonl` / `.*.md` ẩn cạnh output).
->
-> Ngoài ra, một chunk bị **cắt cụt** sẽ **không được lưu checkpoint** — lần chạy sau sẽ làm lại
-> chunk đó (không bao giờ "đóng băng" nội dung thiếu).
-
-```powershell
-# Lần đầu chạy, lỡ bị đứt ở chunk 60/90...
-python ...\mineru_tool.py translate "RTL Modeling with SystemVerilog.md" --max-chars 20000
-# ...chạy lại đúng lệnh đó -> tiếp tục từ chunk 61, không dịch lại 60 chunk đầu
-python ...\mineru_tool.py translate "RTL Modeling with SystemVerilog.md" --max-chars 20000
-```
-
-### Quy trình khuyến nghị cho cuốn sách của bạn
-```powershell
-# 1) Convert PDF -> MD (đã làm)
-python mineru_tool.py convert "RTL Modeling with SystemVerilog.pdf" -o "D:\MinerU\RTL Modeling with SystemVerilog" --pages-per-split 200 --model vlm
-
-# 2) Xóa phần đầu trước mục lục, sửa trình bày, rồi dịch — một phát:
-cd "D:\MinerU\RTL Modeling with SystemVerilog"
-python <đường_dẫn>\mineru_tool.py process "RTL Modeling with SystemVerilog.md"
-```
-
----
-
-## 8. Bảng tham số đầy đủ (`convert`)
-
-| Tham số | Mặc định | Ý nghĩa |
-|---------|----------|---------|
-| `input` *(bắt buộc)* | – | Đường dẫn file PDF đầu vào. |
-| `-o`, `--output-dir` | `<tên>_mineru` | Thư mục chứa kết quả. |
-| `--pages-per-split` | `100` | Số trang mỗi phần khi tách. Nên ≤ 200 (giới hạn MinerU). |
-| `--merge` | *(bật)* | Ghép tất cả thành 1 file `.md`. |
-| `--no-merge` | – | Giữ riêng từng phần thành nhiều file `.md`. |
-| `--model` | `vlm` | `pipeline` (nhanh) · `vlm` (chính xác) · `MinerU-HTML` (file HTML). |
-| `--lang` | `ch` | Ngôn ngữ tài liệu (vd `ch`, `en`). Chỉ ảnh hưởng `pipeline`/`vlm`. |
-| `--ocr` | *(tắt)* | Bật OCR cho PDF scan/ảnh. |
-| `--no-formula` | *(tắt)* | Tắt nhận diện công thức toán. |
-| `--no-table` | *(tắt)* | Tắt nhận diện bảng. |
-| `--timeout` | `1800` | Thời gian chờ tối đa (giây) khi poll kết quả. |
-| `--poll-interval` | `5` | Chu kỳ hỏi trạng thái (giây). |
-| `--keep-temp` | *(tắt)* | Giữ lại thư mục tạm để kiểm tra/debug. |
-| `--api-key` | từ `.env` | Ghi đè API key. |
-| `--base-url` | từ `.env` | Ghi đè base URL API. |
-
-> **`pipeline` vs `vlm`:** `pipeline` nhanh, hợp văn bản đơn giản; `vlm` chính xác hơn
-> với bố cục phức tạp, bảng, công thức. Cờ `--ocr` (per-file `is_ocr`) chủ yếu có ý nghĩa
-> với `pipeline`; model `vlm` thường tự xử lý OCR.
->
-> **`MinerU-HTML`** là `model_version` dành cho **đầu vào HTML**, không phải PDF — khi dùng
-> nó các cờ `--ocr/--no-formula/--no-table/--lang` gần như không tác dụng. Tool này tách trang
-> bằng `pypdf` nên tối ưu cho PDF; với HTML hãy chuyển sang PDF trước hoặc dùng đúng nguồn HTML.
-
----
-
-## 9. Cấu trúc thư mục kết quả
-
-**Khi ghép (`--merge`, mặc định):**
-```
-bao_cao_mineru/
-├── bao_cao.md          ← file Markdown hoàn thiện
-└── images/
-    ├── p001_xxx.jpg
-    ├── p002_yyy.png
+Cấu trúc thư mục kết quả do `book run` tạo ra:
+```text
+ddca_riscv/
+├── book_manifest.json         # Manifest chuẩn hóa (method, số trang, slug)
+├── index.html                 # Trang mục lục sách Dark/Light liên kết toàn bộ chương HTML
+├── pdfs/                      # Các file PDF đã tách sạch theo chương
+│   ├── ch01_from_zero_to_one.pdf
+│   └── ...
+└── chapters/                  # Từng chương có checkpoint độc lập (.done / .pipeline_state.json)
+    ├── ch01_from_zero_to_one/
+    │   ├── images/
+    │   ├── ch01_from_zero_to_one.md
+    │   ├── ch01_from_zero_to_one.vi.md
+    │   ├── ch01_from_zero_to_one.vi.polished.md
+    │   └── ch01_from_zero_to_one.vi.polished.html
     └── ...
 ```
 
-**Khi giữ riêng (`--no-merge`):**
+---
+
+## 6. Quy trình Google Colab GPU tự động (`colab status` / `colab run`) & thủ công (`generate` / `ingest`)
+
+### Tự động hoàn toàn qua `google-colab-cli` (Khuyến nghị)
+```powershell
+# 1. Kiểm tra đăng nhập & số Compute Units còn lại
+mineru-md colab status
+
+# 2. Chạy MinerU 4.4+ trực tiếp trên Colab L4 cho 1 file, nhiều file, hoặc cả thư mục PDF:
+mineru-md colab run ".\ddca_riscv\pdfs" -o ".\ddca_riscv\chapters" `
+  --gpu L4 --tier standard --lang en
+
+# 3. Hoặc dùng trực tiếp qua lệnh convert:
+mineru-md convert "chapter_01.pdf" -o ".\ch01_out" --backend colab --remote --gpu L4 --tier standard --lang en
 ```
-bao_cao_mineru/
-├── bao_cao_part_001.md
-├── bao_cao_part_002.md
-├── ...
-└── images/             ← ảnh dùng chung, đặt tiền tố pNNN_ tránh trùng
+- **An toàn Compute Units:** `colab run` luôn gọi `colab stop -s <session>` trong khối `finally` ngay cả khi lỗi hoặc `Ctrl+C` (chỉ giữ lại VM nếu bạn chủ động truyền `--keep-session`).
+- **Tự động Resume:** Mỗi PDF hoàn tất ghi marker `.done` — chạy lại lệnh sẽ tự bỏ qua các chương đã xong.
+
+### Thủ công qua `.ipynb` + Google Drive (khi không cài `google-colab-cli`)
+```powershell
+mineru-md colab generate -o mineru_l4.ipynb --gpu L4 --tier standard --lang en
+# Chạy trên Colab, tải mineru_output.zip về, rồi nạp vào hệ thống:
+mineru-md colab ingest mineru_output.zip -o .\ch01_mineru
 ```
 
-> Ảnh được đổi tên theo tiền tố `pNNN_` (NNN = số thứ tự phần) để không bị trùng khi gộp.
-> Đường dẫn ảnh trong `.md` đã được sửa thành `images/pNNN_<tên>`.
+---
+
+## 7. Antigravity Skill tái sử dụng cho Gemini 4 Neon (Stage 3–4)
+
+Thay vì dán prompt khổng lồ lặp lại mỗi chương, repo cung cấp sẵn **Antigravity Skill**:
+- File: [`.agents/skills/textbook-polish-html/SKILL.md`](.agents/skills/textbook-polish-html/SKILL.md)
+
+Quy trình phối hợp 3 tầng chuẩn mực:
+1. Chạy `book run ... --to polish` để Colab GPU + DeepSeek làm toàn bộ công việc nặng với chi phí tối thiểu.
+2. Gọi **Gemini 4 Neon** với skill `textbook-polish-html` để:
+   - Soi thị giác (vision) các ảnh nằm trong danh sách `junk_candidates` / `duplicates` từ `audit-images`,
+   - Nối câu bị hình nổi (`floating_figures`) cắt ngang & vá mục bị thiếu nếu có,
+   - Đổi tên chương an toàn trong vault bằng `rename --apply`,
+   - Chạy **Gate 1 (`verify-md`) → `build-html --offline-strict` → Gate 2 (`verify-html --md`)**.
 
 ---
 
-## 10. Giới hạn của MinerU
+## 8. Tham chiếu đầy đủ 17 nhóm lệnh CLI
 
-| Hạng mục | Giá trị |
-|----------|---------|
-| Kích thước file tối đa | 200 MB / phần |
-| Số trang tối đa | ~200–600 trang / phần (đặt `--pages-per-split` ≤ 200 cho an toàn) |
-| Định dạng hỗ trợ | PDF, ảnh (png/jpg/jpeg/...), Doc/Docx, Ppt/Pptx, HTML |
-| Quota | Tùy gói 302.AI (pay-as-you-go / quota miễn phí giới hạn ngày) |
-
-> **Lưu ý URL nước ngoài:** Nếu nguồn file là URL GitHub/AWS có thể bị timeout. Tool này
-> upload trực tiếp file local nên không gặp vấn đề này.
-
----
-
-## 11. Xử lý lỗi thường gặp
-
-### ❗ Lỗi ở bước "xin signed upload URL" (`file-urls/batch`)
-Trang sản phẩm 302.AI chỉ ghi rõ endpoint `/extract/task` (theo URL). Tool dùng luồng
-upload file `/file-urls/batch` (luồng chuẩn MinerU). **Nếu 302.AI chưa proxy endpoint này**,
-bạn sẽ thấy lỗi `API trả lỗi` hoặc `404`. Cách xử lý:
-1. **Đổi sang MinerU.net gốc** trong `.env`:
-   ```dotenv
-   MINERU_BASE_URL=https://mineru.net/api/v4
-   MINERU_API_KEY=<token MinerU.net>
-   ```
-   (luồng upload chắc chắn được hỗ trợ ở MinerU.net).
-2. Hoặc liên hệ để tool dùng `/extract/task` theo URL công khai (cần tự host file PDF).
-
-### `Chưa có API key`
-Chưa đặt `MINERU_API_KEY` trong `.env`, hoặc chưa truyền `--api-key`. Kiểm tra file `.env`
-nằm đúng thư mục đang chạy lệnh.
-
-### `Thiếu package 'pypdf'` / `'requests'`
-Chưa cài thư viện. Chạy `pip install -r requirements.txt` (nhớ kích hoạt venv nếu dùng).
-
-### `Hết thời gian chờ ... khi poll batch`
-Tài liệu lớn xử lý lâu. Tăng `--timeout` (vd `--timeout 3600`).
-
-### `state=failed`
-MinerU xử lý phần đó lỗi (file hỏng, mật khẩu, định dạng lạ). Xem `err_msg` in ra,
-thử bật/tắt `--ocr`, hoặc giảm `--pages-per-split`.
-
-### Lỗi mã hóa khi mở file `.md` trên Windows
-File luôn được ghi **UTF-8**. Mở bằng VS Code / Notepad++ và chọn encoding UTF-8 nếu cần.
-
-### Tài liệu có mật khẩu
-`pypdf` không tách được PDF mã hóa. Hãy gỡ mật khẩu trước khi xử lý.
+| # | Lệnh | Vai trò | Tùy chọn nổi bật |
+|---|---|---|---|
+| 1 | `doctor` | Chẩn đoán môi trường & Colab auth | `--check-network`, `--install-katex`, `--json-report` |
+| 2 | `book` | **Mới:** Quản lý nguyên cuốn sách | `book plan` (`-o`, `--chapters`, `--llm-toc`) · `book split` (`-o`, `--manifest`, `--chapters`, `--dry-run`) · `book run` (`--backend colab --colab-remote`, `--gpu`, `--tier`, `--workers`, `--domain`, `--build-index`, `--dry-run`) |
+| 3 | `colab` | Google Colab GPU tự động & thủ công | `colab status` · `colab run (<pdfs/dirs> -o --gpu --tier --lang --session --keep-session --no-resume)` · `colab generate` · `colab ingest` |
+| 4 | `convert` | Stage 1: PDF → Markdown + `images/` | `--backend cloud\|local\|colab`, `--remote`/`--colab-remote` (với `colab`), `--gpu`, `--tier`, `--pages-per-split`, `--pages`, `--by-chapters`, `--merge/--no-merge`, `--lang`, `--ocr` |
+| 5 | `split` | Tách PDF theo trang hoặc bookmark | `--pages-per-split`, `--pages "1-50,100-120"`, `--by-chapters`, `-o` |
+| 6 | `merge` | Ghép nhiều file PDF theo thứ tự | `inputs...`, `-o` |
+| 7 | `translate` | Stage 2: Dịch đa luồng + checkpoint | `--provider`, `--model`, `--target-lang`, `--workers`, `--rpm`, `--thinking-level`, `--domain vlsi\|cs\|general`, `--glossary`, `--dry-run`, `--no-resume` |
+| 8 | `clean` | Cắt phần mở đầu trước Mục lục | `--wrap-callout`, `--head-chars`, `--no-llm`, `--provider` |
+| 9 | `fix` | Sửa trình bày & block Mermaid lỗi bằng LLM | `--provider`, `--model`, `--max-chars`, `--no-resume`, `--json-report` |
+| 10 | `polish` | Stage 3: Chuẩn hóa giáo trình Obsidian | `--title`, `--book`, `--authors`, `--chapter`, `--source-pages`, `--tags`, `--grid-4 2x2\|1x4`, `--llm`, `--no-frontmatter`, `--json-report` |
+| 11 | `audit-images` | Kiểm toán ảnh bằng Pillow (dry-run mặc định) | `--vault-root`, `--apply`, `--delete-junk`, `--json-report` |
+| 12 | `rename` | Đổi tên chương & cập nhật `[[wikilinks]]` vault | `md_path new_name`, `--vault-root`, `--apply` *(dry-run mặc định!)* |
+| 13 | `verify-md` | Cổng kiểm định Markdown độc lập | `--source`, `--vault-root`, `--json-report` *(exit code `!= 0` nếu FAIL)* |
+| 14 | `build-html` | Stage 4: Xuất trình đọc HTML offline MathML | `-o`, `--theme dark\|light`, `--offline-strict`, `--katex-dir`, `--no-auto-katex` |
+| 15 | `verify-html` | Cổng kiểm định HTML & parity độc lập | `--md`, `--offline-strict`, `--json-report` *(exit code `!= 0` nếu FAIL)* |
+| 16 | `process` | Luồng cũ `clean → fix → translate` | `--no-clean`, `--no-fix`, `--no-translate`, `--polish`, `--build-html` |
+| 17 | `pipeline` | Chạy trọn gói 7 bước cho 1 file/chương | `--from`, `--to`, `--skip`, `--from-colab-zip`, `--colab-remote`, `--gpu`, `--tier`, `--timeout`, `--poll-interval`, `--convert-workers`, `--offline-strict`, `--fail-fast`, `--dry-run` |
 
 ---
 
-## 12. Câu hỏi thường gặp (FAQ)
+## 9. Tích hợp Obsidian, HTML Offline MathML & Cổng kiểm định
 
-**Q: Tôi có bắt buộc phải tách file không?**
-A: Không. Nếu PDF có số trang ≤ `--pages-per-split`, tool xử lý nguyên file (không tách).
-
-**Q: Ảnh trong Markdown có hiển thị được không?**
-A: Có. Ảnh được gộp vào `images/` và link đã được sửa tương đối, chỉ cần giữ file `.md`
-cùng thư mục `images/`.
-
-**Q: Tôi muốn vừa có file ghép, vừa có từng phần?**
-A: Chạy 2 lần: một lần mặc định (`--merge`), một lần `--no-merge` với `-o` khác nhau.
-
-**Q: Dùng được cho file Word/PPT không?**
-A: MinerU hỗ trợ Doc/Docx/Ppt/Pptx, nhưng tool này tách trang bằng `pypdf` nên tối ưu cho
-**PDF**. Với Office, hãy chuyển sang PDF trước.
-
-**Q: Chi phí thế nào?**
-A: Theo bảng giá 302.AI (pay-as-you-go, có gói/quota miễn phí giới hạn). Kiểm tra trong console.
+- **Obsidian (`textbook-layout.css`)**: YAML frontmatter chuẩn, đúng 1 H1 duy nhất, HTML `<table>` → GFM, lưới ảnh `.fig-grid-2/3/4`, đo kích thước Pillow tự động, chuẩn hóa `\tag{...}` ngoài `aligned`, callout `> [!example]`, footnote & bài tập. Khi cài lại Windows, sao chép file mẫu [`assets/obsidian/textbook-layout.css`](assets/obsidian/textbook-layout.css) vào `<vault>/.obsidian/snippets/textbook-layout.css` và bật trong Obsidian Settings → Appearance → CSS snippets.
+- **Offline MathML HTML (`build-html`)**: Render toàn bộ công thức 1 lần duy nhất tại build-time bằng KaTeX (`output: "mathml", throwOnError: true`) qua Node/fnm/Bun ngoài vault → nhúng thẳng `<math>` HTML5, chế độ Dark/Light, mục lục theo cuộn, tìm kiếm, lightbox ảnh, in ấn (`@media print`), và `--offline-strict` 0 request mạng.
+- **2 cổng kiểm định độc lập (`verify-md` & `verify-html`)**: Chặn mọi lỗi gãy ảnh, thiếu mục (`section gap`), lỗi KaTeX `<merror>`, rò LaTeX thô `$$`, lỗi cú pháp JS, và kiểm tra **100% parity** giữa Markdown và HTML.
 
 ---
 
-## 13. Mẹo & lưu ý
+## 10. Tương thích ngược & Xử lý lỗi thường gặp
 
-- **Chọn `--pages-per-split` hợp lý:** phần càng nhỏ → nhiều request hơn nhưng an toàn quota
-  và dễ thử lại khi lỗi. 50–150 trang/phần thường ổn.
-- **`--keep-temp`** hữu ích khi debug: giữ lại PDF đã tách và ZIP kết quả gốc.
-- **Tài liệu scan** nhớ thêm `--ocr`.
-- **Tài liệu tiếng Anh:** đặt `--lang en` cho kết quả tốt hơn (mặc định `ch`).
-- **Tự động hóa:** vì là CLI, có thể gọi từ script `.bat`/PowerShell để xử lý hàng loạt.
+`mineru_tool.py` vẫn được giữ nguyên làm thin wrapper trỏ vào `mineru_md.cli:main` — mọi câu lệnh cũ đều chạy bình thường.
 
----
-
-## Phụ lục: tham chiếu API MinerU đã dùng
-
-| Bước | Method & Endpoint | Mô tả |
-|------|-------------------|-------|
-| Xin upload URL | `POST {BASE}/file-urls/batch` | Trả `batch_id` + danh sách `file_urls` |
-| Upload file | `PUT <signed_url>` | Body = nội dung file; **không** set `Content-Type`/`Authorization` |
-| Poll kết quả | `GET {BASE}/extract-results/batch/{batch_id}` | Trả `state` & `full_zip_url` mỗi file |
-
-Trong đó `{BASE}` = `https://api.302.ai/mineru/api/v4` (mặc định) hoặc `https://mineru.net/api/v4`.
-
-Header xác thực: `Authorization: Bearer <API_KEY>`.
+| Tình huống | Nguyên nhân & Cách xử lý |
+|---|---|
+| `google-colab-cli ('colab') is not installed` | Cài bằng `uv sync --extra dev --extra colab` (Python `>=3.12`), rồi chạy `.\.venv\Scripts\colab.exe usage` để đăng nhập OAuth2 và kiểm tra bằng `mineru-md colab status`. |
+| Quên dừng VM Colab sau `--keep-session` | Chạy `mineru-md colab status` để xem `Active VMs`, rồi dừng bằng `.venv\Scripts\colab.exe stop -s <session>`. Mặc định không truyền `--keep-session` sẽ luôn tự dừng VM. |
+| `Chưa cấu hình API key` | Tạo `.env` từ `.env.example`, điền `DEEPSEEK_API_KEY` (Stage 2) và `MINERU_API_KEY` (nếu dùng Cloud Stage 1), rồi chạy `mineru-md doctor`. |
+| Thiếu KaTeX khi chạy `build-html` | Chạy `mineru-md doctor --install-katex` (cài ngoài vault vào `%LOCALAPPDATA%\mineru-pdf-markdown\katex`). |
+| Dịch bị gián đoạn giữa chừng | Chạy lại đúng lệnh vừa rồi — hệ thống tự đọc JSONL checkpoint và bỏ qua chunk đã xong. Muốn dịch lại từ đầu thì thêm `--no-resume`. |
+| `verify-md` báo lỗi thiếu mục (`section gap`) | Chạy lại `translate` (engine tự chia nhỏ chunk khi cắt cụt) hoặc dùng Antigravity Skill để đối chiếu với `--source` và bổ sung đúng phần thiếu. |

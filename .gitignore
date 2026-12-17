@@ -1,26 +1,38 @@
-# Bí mật — KHÔNG commit API key
+# Secrets — NEVER commit API keys
 .env
-.env.local
+.env.*
+!.env.example
 
-# Môi trường ảo Python
+# Python virtual environments
 .venv/
 venv/
 env/
 
-# Checkpoint / cache của các lệnh AI (clean/fix/translate/process)
-.*.jsonl
-.*.clean.md
-.*.fix.md
-
-# Bytecode / cache
+# Bytecode & build artifacts
 __pycache__/
+*.pyc
 *.py[cod]
+*$py.class
+build/
+dist/
 *.egg-info/
+.pytest_cache/
 
-# Kết quả convert (tùy chọn — bỏ comment nếu không muốn theo dõi)
+# Stage checkpoints & state files
+.*.jsonl
+.*.md
+.convert_state.json
+.pipeline_state.json
+.pipeline_state.json.tmp
+.done
+
+# Node / JS tooling
+node_modules/
+
+# Optional conversion outputs (uncomment to ignore locally)
 # *_mineru/
 # *_splits/
 
-# OS
+# OS metadata
 .DS_Store
 Thumbs.db

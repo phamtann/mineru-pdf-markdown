@@ -1,0 +1,7 @@
+# Enforce consistent LF line endings across Windows/macOS/Linux clones
+* text=auto eol=lf
+
+# Windows batch / PowerShell scripts
+*.bat text eol=crlf
+*.cmd text eol=crlf
+*.ps1 text eol=crlf

@@ -1,0 +1,582 @@
+"""Unified application configuration with precedence: CLI > env > mineru-md.toml > defaults."""
+
+from __future__ import annotations
+
+import os
+from dataclasses import asdict, dataclass, field
+from pathlib import Path
+from typing import Any, Dict, List, Mapping, Optional, Tuple
+
+from dotenv import dotenv_values
+
+try:
+    import tomllib  # Python 3.11+
+except ImportError:  # pragma: no cover - Python 3.10 fallback
+    try:
+        import tomli as tomllib  # type: ignore[no-redef]
+    except ImportError:
+        tomllib = None  # type: ignore[assignment]
+
+DEFAULT_MINERU_BASE_URL = "https://api.302.ai/mineru/api/v4"
+MINERU_NET_BASE_URL = "https://mineru.net/api/v4"
+DEFAULT_CONFIG_FILENAME = "mineru-md.toml"
+
+
+def _repo_root() -> Optional[Path]:
+    """Locate the repository root relative to this module (editable checkouts only)."""
+    candidate = Path(__file__).resolve().parents[2]
+    if (candidate / "pyproject.toml").is_file():
+        return candidate
+    return None
+
+
+def _parse_bool(val: Any, default: bool) -> bool:
+    if isinstance(val, bool):
+        return val
+    if val is None:
+        return default
+    s = str(val).strip().lower()
+    if s in ("1", "true", "yes", "on"):
+        return True
+    if s in ("0", "false", "no", "off"):
+        return False
+    return default
+
+
+def _parse_int(val: Any, default: Optional[int]) -> Optional[int]:
+    if val is None or val == "":
+        return default
+    try:
+        return int(val)
+    except (TypeError, ValueError):
+        return default
+
+
+def _parse_float(val: Any, default: float) -> float:
+    if val is None or val == "":
+        return default
+    try:
+        return float(val)
+    except (TypeError, ValueError):
+        return default
+
+
+def _parse_optional_positive_int(val: Any) -> Optional[int]:
+    v = _parse_int(val, None)
+    if v is None or v <= 0:
+        return None
+    return v
+
+
+def _load_toml_file(path: Path) -> Dict[str, Any]:
+    if not path.is_file():
+        return {}
+    if tomllib is None:
+        raise RuntimeError(
+            f"Found config file {path}, but tomllib/tomli is unavailable on Python <3.11. "
+            "Install 'tomli' or upgrade to Python 3.11+."
+        )
+    with open(path, "rb") as f:
+        data = tomllib.load(f)
+    return data if isinstance(data, dict) else {}
+
+
+def _redact(value: Optional[str]) -> str:
+    if not value:
+        return ""
+    if len(value) <= 6:
+        return "***"
+    return f"{value[:3]}***({len(value)} chars)"
+
+
+@dataclass
+class MinerUConfig:
+    backend: str = "cloud"
+    api_key: str = ""
+    base_url: str = DEFAULT_MINERU_BASE_URL
+    model_version: str = "vlm"
+    language: str = "ch"
+    ocr: bool = False
+    enable_formula: bool = True
+    enable_table: bool = True
+    pages_per_split: int = 100
+    timeout: int = 1800
+    poll_interval: int = 5
+    max_workers: int = 4
+    local_url: Optional[str] = None
+    local_mode: str = "standard"
+    local_bin: Optional[str] = None
+
+
+@dataclass
+class LLMConfig:
+    provider: str = "deepseek"
+    model: Optional[str] = None
+    api_key: Optional[str] = None
+    base_url: Optional[str] = None
+    temperature: float = 0.2
+    max_tokens: Optional[int] = None
+    max_chars: int = 20000
+    workers: Optional[int] = None
+    rpm: Optional[int] = None
+    thinking_level: Optional[str] = None
+    gemini_thinking_level: Optional[str] = None
+    target_lang: str = "Vietnamese"
+    glossary: Optional[str] = None
+    deepseek_api_key: str = ""
+    gemini_api_key: str = ""
+    qwen_api_key: str = ""
+    glm_api_key: str = ""
+    openai_api_key: str = ""
+    openai_base_url: Optional[str] = None
+    openai_model: Optional[str] = None
+
+
+@dataclass
+class HtmlConfig:
+    katex_dir: Optional[str] = None
+    offline_strict: bool = False
+    js_runtime: Optional[str] = None
+    theme_default: str = "dark"
+
+
+@dataclass
+class AppConfig:
+    mineru: MinerUConfig = field(default_factory=MinerUConfig)
+    llm: LLMConfig = field(default_factory=LLMConfig)
+    html: HtmlConfig = field(default_factory=HtmlConfig)
+    config_path: Optional[Path] = None
+    env_files: List[Path] = field(default_factory=list)
+    _cli_llm_api_key: Optional[str] = field(default=None, repr=False, compare=False)
+
+    @classmethod
+    def load(
+        cls,
+        config_file: Optional[Path] = None,
+        cli_overrides: Optional[Dict[str, Any]] = None,
+        env: Optional[Mapping[str, str]] = None,
+        load_dotenv_files: bool = True,
+        cwd: Optional[Path] = None,
+    ) -> "AppConfig":
+        """Load configuration with strict precedence: CLI > env > mineru-md.toml > defaults."""
+        work_cwd = Path(cwd).resolve() if cwd is not None else Path.cwd().resolve()
+        repo = _repo_root()
+
+        # 1) Discover & load .env files without mutating global os.environ
+        # (cwd takes priority over repo root; explicit env/os.environ wins over both)
+        loaded_env_files: List[Path] = []
+        merged_env: Dict[str, str] = {}
+
+        if load_dotenv_files:
+            candidates: List[Path] = []
+            if repo is not None:
+                candidates.append(repo / ".env")
+            candidates.append(work_cwd / ".env")
+            # Deduplicate while preserving low->high priority order: repo_root/.env then cwd/.env
+            seen: set[Path] = set()
+            ordered_candidates: List[Path] = []
+            for p in candidates:
+                rp = p.resolve()
+                if rp not in seen and rp.is_file():
+                    seen.add(rp)
+                    ordered_candidates.append(rp)
+
+            for env_path in ordered_candidates:
+                loaded_env_files.append(env_path)
+                raw = dotenv_values(env_path)
+                for k, v in raw.items():
+                    if v is not None:
+                        merged_env[k] = v
+
+        source_env = env if env is not None else os.environ
+        for k, v in source_env.items():
+            merged_env[k] = v
+
+        # 2) Discover & load optional mineru-md.toml
+        toml_path: Optional[Path] = None
+        if config_file is not None:
+            toml_path = Path(config_file).expanduser().resolve()
+            toml_data = _load_toml_file(toml_path)
+        else:
+            toml_data = {}
+            toml_candidates: List[Path] = [work_cwd / DEFAULT_CONFIG_FILENAME]
+            if repo is not None:
+                toml_candidates.append(repo / DEFAULT_CONFIG_FILENAME)
+            for candidate in toml_candidates:
+                if candidate.is_file():
+                    toml_path = candidate.resolve()
+                    toml_data = _load_toml_file(toml_path)
+                    break
+
+        mineru_cfg = MinerUConfig()
+        llm_cfg = LLMConfig()
+        html_cfg = HtmlConfig()
+
+        # 3) Apply TOML layer
+        t_mineru = toml_data.get("mineru", {})
+        if isinstance(t_mineru, dict):
+            cls._apply_mineru_mapping(mineru_cfg, t_mineru)
+
+        t_llm = toml_data.get("llm", {})
+        if isinstance(t_llm, dict):
+            cls._apply_llm_mapping(llm_cfg, t_llm)
+
+        t_html = toml_data.get("html", {})
+        if isinstance(t_html, dict):
+            cls._apply_html_mapping(html_cfg, t_html)
+
+        # 4) Apply Environment layer (overrides TOML)
+        cls._apply_env(mineru_cfg, llm_cfg, html_cfg, merged_env)
+
+        # 5) Apply CLI overrides (highest priority)
+        cli_llm_api_key: Optional[str] = None
+        if cli_overrides:
+            cli_llm_api_key = cls._apply_cli_overrides(
+                mineru_cfg, llm_cfg, html_cfg, cli_overrides
+            )
+
+        return cls(
+            mineru=mineru_cfg,
+            llm=llm_cfg,
+            html=html_cfg,
+            config_path=toml_path,
+            env_files=loaded_env_files,
+            _cli_llm_api_key=cli_llm_api_key,
+        )
+
+    @staticmethod
+    def _apply_mineru_mapping(cfg: MinerUConfig, data: Mapping[str, Any]) -> None:
+        if data.get("backend"):
+            cfg.backend = str(data["backend"]).strip().lower()
+        if data.get("api_key") is not None:
+            cfg.api_key = str(data["api_key"])
+        if data.get("base_url"):
+            cfg.base_url = str(data["base_url"]).rstrip("/")
+        if data.get("model_version"):
+            cfg.model_version = str(data["model_version"])
+        if data.get("language"):
+            cfg.language = str(data["language"])
+        if "ocr" in data and data["ocr"] is not None:
+            cfg.ocr = _parse_bool(data["ocr"], cfg.ocr)
+        if "enable_formula" in data and data["enable_formula"] is not None:
+            cfg.enable_formula = _parse_bool(data["enable_formula"], cfg.enable_formula)
+        if "enable_table" in data and data["enable_table"] is not None:
+            cfg.enable_table = _parse_bool(data["enable_table"], cfg.enable_table)
+        if data.get("pages_per_split") is not None:
+            v = _parse_int(data["pages_per_split"], cfg.pages_per_split)
+            if v is not None and v >= 1:
+                cfg.pages_per_split = v
+        if data.get("timeout") is not None:
+            v = _parse_int(data["timeout"], cfg.timeout)
+            if v is not None and v >= 1:
+                cfg.timeout = v
+        if data.get("poll_interval") is not None:
+            v = _parse_int(data["poll_interval"], cfg.poll_interval)
+            if v is not None and v >= 1:
+                cfg.poll_interval = v
+        if data.get("max_workers") is not None:
+            v = _parse_int(data["max_workers"], cfg.max_workers)
+            if v is not None and v >= 1:
+                cfg.max_workers = v
+        if data.get("local_url"):
+            cfg.local_url = str(data["local_url"]).rstrip("/")
+        if data.get("local_mode"):
+            cfg.local_mode = str(data["local_mode"]).strip().lower()
+        if data.get("local_bin"):
+            cfg.local_bin = str(data["local_bin"])
+
+    @staticmethod
+    def _apply_llm_mapping(cfg: LLMConfig, data: Mapping[str, Any]) -> None:
+        if data.get("provider"):
+            cfg.provider = str(data["provider"]).strip().lower()
+        if data.get("model"):
+            cfg.model = str(data["model"])
+        if data.get("api_key"):
+            cfg.api_key = str(data["api_key"])
+        if data.get("base_url"):
+            cfg.base_url = str(data["base_url"]).rstrip("/")
+        if data.get("temperature") is not None:
+            cfg.temperature = _parse_float(data["temperature"], cfg.temperature)
+        if "max_tokens" in data and data["max_tokens"] is not None:
+            cfg.max_tokens = _parse_optional_positive_int(data["max_tokens"])
+        if data.get("max_chars") is not None:
+            v = _parse_int(data["max_chars"], cfg.max_chars)
+            if v is not None and v >= 1:
+                cfg.max_chars = v
+        if data.get("workers") is not None:
+            v = _parse_int(data["workers"], cfg.workers)
+            if v is not None and v >= 1:
+                cfg.workers = v
+        if "rpm" in data and data["rpm"] is not None:
+            cfg.rpm = _parse_optional_positive_int(data["rpm"])
+        if data.get("thinking_level"):
+            cfg.thinking_level = str(data["thinking_level"]).strip().lower()
+        if data.get("target_lang"):
+            cfg.target_lang = str(data["target_lang"])
+        if data.get("glossary"):
+            cfg.glossary = str(data["glossary"])
+
+    @staticmethod
+    def _apply_html_mapping(cfg: HtmlConfig, data: Mapping[str, Any]) -> None:
+        if data.get("katex_dir"):
+            cfg.katex_dir = str(data["katex_dir"])
+        if "offline_strict" in data and data["offline_strict"] is not None:
+            cfg.offline_strict = _parse_bool(data["offline_strict"], cfg.offline_strict)
+        if data.get("js_runtime"):
+            cfg.js_runtime = str(data["js_runtime"])
+        theme_val = data.get("theme_default") or data.get("theme")
+        if theme_val:
+            norm_theme = str(theme_val).strip().lower()
+            if norm_theme in ("dark", "light"):
+                cfg.theme_default = norm_theme
+
+    @staticmethod
+    def _apply_env(
+        mineru_cfg: MinerUConfig,
+        llm_cfg: LLMConfig,
+        html_cfg: HtmlConfig,
+        env: Mapping[str, str],
+    ) -> None:
+        # MinerU env vars
+        if env.get("MINERU_BACKEND"):
+            mineru_cfg.backend = env["MINERU_BACKEND"].strip().lower()
+        if env.get("MINERU_API_KEY"):
+            mineru_cfg.api_key = env["MINERU_API_KEY"].strip()
+        if env.get("MINERU_BASE_URL"):
+            mineru_cfg.base_url = env["MINERU_BASE_URL"].strip().rstrip("/")
+        if env.get("MINERU_MODEL_VERSION"):
+            mineru_cfg.model_version = env["MINERU_MODEL_VERSION"].strip()
+        if env.get("MINERU_LANGUAGE"):
+            mineru_cfg.language = env["MINERU_LANGUAGE"].strip()
+        if env.get("MINERU_LOCAL_URL"):
+            mineru_cfg.local_url = env["MINERU_LOCAL_URL"].strip().rstrip("/")
+        if env.get("MINERU_LOCAL_MODE"):
+            mineru_cfg.local_mode = env["MINERU_LOCAL_MODE"].strip().lower()
+        if env.get("MINERU_LOCAL_BIN"):
+            mineru_cfg.local_bin = env["MINERU_LOCAL_BIN"].strip()
+
+        # Provider-specific API keys
+        llm_cfg.deepseek_api_key = env.get("DEEPSEEK_API_KEY", "").strip()
+        llm_cfg.gemini_api_key = env.get("GEMINI_API_KEY", "").strip()
+        llm_cfg.qwen_api_key = (
+            env.get("QWEN_API_KEY", "").strip() or env.get("DASHSCOPE_API_KEY", "").strip()
+        )
+        llm_cfg.glm_api_key = (
+            env.get("GLM_API_KEY", "").strip() or env.get("ZHIPU_API_KEY", "").strip()
+        )
+        llm_cfg.openai_api_key = env.get("OPENAI_API_KEY", "").strip()
+        llm_cfg.openai_base_url = env.get("OPENAI_BASE_URL", "").strip().rstrip("/") or None
+        llm_cfg.openai_model = env.get("OPENAI_MODEL", "").strip() or None
+
+        # Generic LLM env vars
+        if env.get("LLM_PROVIDER"):
+            llm_cfg.provider = env["LLM_PROVIDER"].strip().lower()
+        if env.get("LLM_MODEL"):
+            llm_cfg.model = env["LLM_MODEL"].strip()
+        if env.get("LLM_API_KEY"):
+            llm_cfg.api_key = env["LLM_API_KEY"].strip()
+        if env.get("LLM_BASE_URL"):
+            llm_cfg.base_url = env["LLM_BASE_URL"].strip().rstrip("/")
+        if env.get("LLM_TEMPERATURE"):
+            llm_cfg.temperature = _parse_float(env["LLM_TEMPERATURE"], llm_cfg.temperature)
+        if env.get("LLM_MAX_TOKENS"):
+            llm_cfg.max_tokens = _parse_optional_positive_int(env["LLM_MAX_TOKENS"])
+        elif env.get("OPENAI_MAX_TOKENS") and llm_cfg.max_tokens is None:
+            llm_cfg.max_tokens = _parse_optional_positive_int(env["OPENAI_MAX_TOKENS"])
+        if env.get("LLM_MAX_CHARS"):
+            v = _parse_int(env["LLM_MAX_CHARS"], llm_cfg.max_chars)
+            if v is not None and v >= 1:
+                llm_cfg.max_chars = v
+        if env.get("LLM_WORKERS"):
+            v = _parse_int(env["LLM_WORKERS"], llm_cfg.workers)
+            if v is not None and v >= 1:
+                llm_cfg.workers = v
+        if env.get("LLM_RPM"):
+            llm_cfg.rpm = _parse_optional_positive_int(env["LLM_RPM"])
+        if env.get("GEMINI_THINKING_LEVEL"):
+            llm_cfg.gemini_thinking_level = env["GEMINI_THINKING_LEVEL"].strip().lower()
+        if env.get("LLM_THINKING_LEVEL"):
+            llm_cfg.thinking_level = env["LLM_THINKING_LEVEL"].strip().lower()
+        if env.get("LLM_TARGET_LANG"):
+            llm_cfg.target_lang = env["LLM_TARGET_LANG"].strip()
+        if env.get("LLM_GLOSSARY"):
+            llm_cfg.glossary = env["LLM_GLOSSARY"].strip()
+
+        # HTML / KaTeX env vars
+        if env.get("MINERU_KATEX_DIR"):
+            html_cfg.katex_dir = env["MINERU_KATEX_DIR"].strip()
+        if env.get("MINERU_OFFLINE_STRICT"):
+            html_cfg.offline_strict = _parse_bool(
+                env["MINERU_OFFLINE_STRICT"], html_cfg.offline_strict
+            )
+        if env.get("MINERU_JS_RUNTIME"):
+            html_cfg.js_runtime = env["MINERU_JS_RUNTIME"].strip()
+        if env.get("MINERU_HTML_THEME"):
+            norm_theme = env["MINERU_HTML_THEME"].strip().lower()
+            if norm_theme in ("dark", "light"):
+                html_cfg.theme_default = norm_theme
+
+    @classmethod
+    def _apply_cli_overrides(
+        cls,
+        mineru_cfg: MinerUConfig,
+        llm_cfg: LLMConfig,
+        html_cfg: HtmlConfig,
+        overrides: Mapping[str, Any],
+    ) -> Optional[str]:
+        cli_llm_api_key: Optional[str] = None
+        # Support nested section dicts
+        if isinstance(overrides.get("mineru"), Mapping):
+            cls._apply_mineru_mapping(mineru_cfg, overrides["mineru"])
+        if isinstance(overrides.get("llm"), Mapping):
+            cls._apply_llm_mapping(llm_cfg, overrides["llm"])
+            if overrides["llm"].get("api_key"):
+                cli_llm_api_key = str(overrides["llm"]["api_key"])
+        if isinstance(overrides.get("html"), Mapping):
+            cls._apply_html_mapping(html_cfg, overrides["html"])
+
+        # Also support convenient flat CLI keys
+        flat_mineru_keys = {
+            "backend",
+            "api_key",
+            "base_url",
+            "model_version",
+            "language",
+            "ocr",
+            "enable_formula",
+            "enable_table",
+            "pages_per_split",
+            "timeout",
+            "poll_interval",
+            "max_workers",
+            "local_url",
+            "local_mode",
+            "local_bin",
+        }
+        flat_mineru = {
+            k: v for k, v in overrides.items() if k in flat_mineru_keys and v is not None
+        }
+        if flat_mineru:
+            cls._apply_mineru_mapping(mineru_cfg, flat_mineru)
+
+        flat_llm_keys = {
+            "provider",
+            "model",
+            "temperature",
+            "max_tokens",
+            "max_chars",
+            "workers",
+            "rpm",
+            "thinking_level",
+            "target_lang",
+            "glossary",
+        }
+        flat_llm = {k: v for k, v in overrides.items() if k in flat_llm_keys and v is not None}
+        if overrides.get("llm_api_key"):
+            flat_llm["api_key"] = str(overrides["llm_api_key"])
+            cli_llm_api_key = str(overrides["llm_api_key"])
+        if overrides.get("llm_base_url"):
+            flat_llm["base_url"] = overrides["llm_base_url"]
+        if overrides.get("openai_key"):
+            llm_cfg.openai_api_key = str(overrides["openai_key"])
+            flat_llm.setdefault("api_key", str(overrides["openai_key"]))
+            if not cli_llm_api_key:
+                cli_llm_api_key = str(overrides["openai_key"])
+        if overrides.get("openai_base_url"):
+            llm_cfg.openai_base_url = str(overrides["openai_base_url"]).rstrip("/")
+            flat_llm.setdefault("base_url", llm_cfg.openai_base_url)
+        if flat_llm:
+            cls._apply_llm_mapping(llm_cfg, flat_llm)
+
+        flat_html_keys = {"katex_dir", "offline_strict", "js_runtime", "theme", "theme_default"}
+        flat_html = {k: v for k, v in overrides.items() if k in flat_html_keys and v is not None}
+        if flat_html:
+            cls._apply_html_mapping(html_cfg, flat_html)
+        return cli_llm_api_key
+
+    def resolve_llm_api_key(self, provider: Optional[str] = None) -> str:
+        """Resolve the API key for a given LLM provider.
+
+        Precedence:
+        1. Explicit CLI ``--api-key`` / ``--openai-key`` override
+        2. Provider-specific env var (``DEEPSEEK_API_KEY``, ``GEMINI_API_KEY``, etc.)
+        3. Generic ``LLM_API_KEY`` fallback (and ``OPENAI_API_KEY`` ONLY for ``custom``)
+        """
+        prov = (provider or self.llm.provider or "deepseek").strip().lower()
+        if self._cli_llm_api_key:
+            return self._cli_llm_api_key
+        if prov == "deepseek":
+            return self.llm.deepseek_api_key or self.llm.api_key or ""
+        if prov in ("gemini", "gemini-lite"):
+            return self.llm.gemini_api_key or self.llm.api_key or ""
+        if prov == "qwen":
+            return self.llm.qwen_api_key or self.llm.api_key or ""
+        if prov == "glm":
+            return self.llm.glm_api_key or self.llm.api_key or ""
+        # custom / legacy fallback
+        return self.llm.api_key or self.llm.openai_api_key or ""
+
+    def resolve_thinking_level(self, provider: Optional[str] = None) -> Optional[str]:
+        """Resolve thinking_level scoped strictly to providers that support it (Gemini)."""
+        prov = (provider or self.llm.provider or "deepseek").strip().lower()
+        if prov in ("gemini", "gemini-lite"):
+            return self.llm.thinking_level or self.llm.gemini_thinking_level
+        return None
+
+    def resolve_llm_workers(self, provider: Optional[str] = None) -> int:
+        """Return configured worker count, deferring to ProviderPreset.default_workers when unset."""
+        if self.llm.workers is not None:
+            return self.llm.workers
+        prov = (provider or self.llm.provider or "deepseek").strip().lower()
+        try:
+            from mineru_md.llm.presets import get_preset
+
+            return get_preset(prov).default_workers
+        except Exception:
+            return 6
+
+    def resolve_llm_endpoint(
+        self, provider: Optional[str] = None
+    ) -> Tuple[str, Optional[str], Optional[str]]:
+        """Return ``(api_key, base_url, model)`` resolved from config for the provider."""
+        prov = (provider or self.llm.provider or "deepseek").strip().lower()
+        api_key = self.resolve_llm_api_key(prov)
+        base_url = self.llm.base_url
+        model = self.llm.model
+        if prov == "custom":
+            base_url = base_url or self.llm.openai_base_url
+            model = model or self.llm.openai_model
+        return api_key, base_url, model
+
+    def to_dict(self, redact_secrets: bool = True) -> Dict[str, Any]:
+        """Serialize configuration to a plain dict, optionally redacting API keys."""
+        data = {
+            "mineru": asdict(self.mineru),
+            "llm": asdict(self.llm),
+            "html": asdict(self.html),
+            "config_path": str(self.config_path) if self.config_path else None,
+            "env_files": [str(p) for p in self.env_files],
+        }
+        if redact_secrets:
+            data["mineru"]["api_key"] = _redact(data["mineru"]["api_key"])
+            for secret_field in (
+                "api_key",
+                "deepseek_api_key",
+                "gemini_api_key",
+                "qwen_api_key",
+                "glm_api_key",
+                "openai_api_key",
+            ):
+                data["llm"][secret_field] = _redact(data["llm"].get(secret_field))
+        return data
+
+
+__all__ = [
+    "DEFAULT_MINERU_BASE_URL",
+    "MINERU_NET_BASE_URL",
+    "DEFAULT_CONFIG_FILENAME",
+    "MinerUConfig",
+    "LLMConfig",
+    "HtmlConfig",
+    "AppConfig",
+]

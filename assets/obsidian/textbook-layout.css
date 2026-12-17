@@ -1,0 +1,180 @@
+/* ==========================================================================
+   mineru-pdf-markdown — Obsidian Textbook Layout Snippet
+   Copy to: <your-obsidian-vault>/.obsidian/snippets/textbook-layout.css
+   Enable in: Obsidian -> Settings -> Appearance -> CSS snippets
+   Activated by YAML frontmatter:  cssclasses: [textbook]
+   ========================================================================== */
+
+.textbook {
+  --tb-font-sans: 'Be Vietnam Pro', var(--font-text, system-ui, -apple-system, 'Segoe UI', Roboto, sans-serif);
+  --tb-font-mono: 'JetBrains Mono', var(--font-monospace, ui-monospace, SFMono-Regular, Menlo, Consolas, monospace);
+  --tb-max-width: 860px;
+  --tb-radius: 10px;
+}
+
+.theme-dark .textbook {
+  --tb-accent: #7dd3fc;
+  --tb-purple: #c4b5fd;
+  --tb-emerald: #6ee7b7;
+  --tb-border: #263044;
+  --tb-surface: #171c27;
+  --tb-table-head: #1c2434;
+  --tb-table-stripe: rgba(255, 255, 255, 0.025);
+  --tb-caption: #a6b4c8;
+  --tb-img-shadow: 0 6px 22px rgba(0, 0, 0, 0.42);
+}
+
+.theme-light .textbook {
+  --tb-accent: #1d4ed8;
+  --tb-purple: #6d28d9;
+  --tb-emerald: #047857;
+  --tb-border: #dbe3ee;
+  --tb-surface: #ffffff;
+  --tb-table-head: #eff4fa;
+  --tb-table-stripe: #f8fafd;
+  --tb-caption: #475569;
+  --tb-img-shadow: 0 3px 14px rgba(15, 23, 42, 0.09);
+}
+
+/* Readable textbook measure */
+.markdown-preview-view.textbook .markdown-preview-sizer,
+.markdown-source-view.mod-cm6.textbook .cm-sizer {
+  max-width: var(--tb-max-width);
+  margin-left: auto;
+  margin-right: auto;
+  font-family: var(--tb-font-sans);
+  line-height: 1.75;
+}
+
+/* Headings */
+.textbook h1,
+.textbook .HyperMD-header-1 {
+  border-bottom: 2px solid var(--tb-border);
+  padding-bottom: 0.35em;
+  margin-top: 1.2em;
+  margin-bottom: 0.8em;
+}
+
+.textbook h2,
+.textbook .HyperMD-header-2 {
+  border-bottom: 1px solid var(--tb-border);
+  padding-bottom: 0.2em;
+  margin-top: 1.8em;
+}
+
+.textbook h3,
+.textbook .HyperMD-header-3 {
+  margin-top: 1.4em;
+}
+
+/* Centered figures & captions */
+.textbook img {
+  display: block;
+  margin: 0.9rem auto;
+  max-width: 100%;
+  height: auto;
+  border-radius: var(--tb-radius);
+  box-shadow: var(--tb-img-shadow);
+}
+
+.textbook p:has(> img) + p > em:only-child,
+.textbook .fig-caption {
+  display: block;
+  text-align: center;
+  color: var(--tb-caption);
+  font-size: 0.9rem;
+  margin-top: -0.35rem;
+  margin-bottom: 1.25rem;
+}
+
+/* Multi-part figure grid tables (GFM tables containing images) */
+.textbook table:has(img) {
+  width: 100%;
+  border-collapse: separate;
+  border-spacing: 0.75rem 0.35rem;
+  border: none;
+  background: transparent;
+  margin: 1rem auto;
+}
+
+.textbook table:has(img) thead,
+.textbook table:has(img) tr,
+.textbook table:has(img) th,
+.textbook table:has(img) td {
+  border: none !important;
+  background: transparent !important;
+  text-align: center;
+  vertical-align: bottom;
+  padding: 0.25rem 0.35rem;
+}
+
+.textbook table:has(img) img {
+  margin: 0 auto;
+}
+
+/* Data tables */
+.textbook table:not(:has(img)) {
+  width: 100%;
+  border-collapse: collapse;
+  margin: 1.1rem 0;
+  font-size: 0.93rem;
+}
+
+.textbook table:not(:has(img)) thead th {
+  background: var(--tb-table-head);
+  border-bottom: 2px solid var(--tb-border);
+  padding: 0.55rem 0.75rem;
+  font-weight: 600;
+}
+
+.textbook table:not(:has(img)) tbody td {
+  border-bottom: 1px solid var(--tb-border);
+  padding: 0.5rem 0.75rem;
+}
+
+.textbook table:not(:has(img)) tbody tr:nth-child(even) {
+  background: var(--tb-table-stripe);
+}
+
+/* Callouts (Worked examples, info, abstract, notes) */
+.textbook .callout[data-callout="example"] {
+  --callout-color: 139, 92, 246;
+  border-left: 4px solid var(--tb-purple);
+  border-radius: var(--tb-radius);
+}
+
+.textbook .callout[data-callout="info"] {
+  --callout-color: 56, 189, 248;
+  border-radius: var(--tb-radius);
+}
+
+.textbook .callout[data-callout="note"] {
+  --callout-color: 52, 211, 153;
+  border-radius: var(--tb-radius);
+}
+
+/* Display math spacing */
+.textbook .math-block,
+.textbook mjx-container[display="true"] {
+  margin: 1.15rem 0;
+  overflow-x: auto;
+  overflow-y: hidden;
+}
+
+/* Code blocks */
+.textbook pre,
+.textbook code {
+  font-family: var(--tb-font-mono);
+}
+
+/* Print support */
+@media print {
+  .textbook img {
+    box-shadow: none;
+    break-inside: avoid;
+  }
+  .textbook .callout,
+  .textbook table {
+    break-inside: avoid;
+  }
+}
