@@ -79,7 +79,7 @@ Never ask the user to repeat paths or metadata that already exist on disk:
 2. Load `.agents/skills/textbook-polish-html/SKILL.md` and run Steps 0–7 (deterministic `polish`, Pillow + vision `audit-images`, targeted `edit_file` semantic fixes, dry-run → `--apply` `rename`, Gate 1 `verify-md`, `build-html --theme dark --offline-strict`, Gate 2 `verify-html --md --offline-strict`).
 
 ### D. Multi-Chapter Finish & Incremental `index.html`
-1. Apply Playbook C to each requested chapter in `<work_dir>\chapters\` (recommend `/goal` or `/swarm` if processing 4+ chapters).
+1. Run **full Playbook C on every requested chapter** in `<work_dir>\chapters\` — including Pillow + multimodal vision image audit (`audit-images`), floating-figure sentence repair, backlink-safe Vietnamese `rename --apply`, zero vault pollution, and both Gate 1 (`verify-md`) & Gate 2 (`verify-html --md --offline-strict`). **NEVER skip visual image audit or floating-figure checks on later chapters in a batch** (recommend `/goal` or `/swarm` when processing 4+ chapters).
 2. Rebuild any updated/renamed chapters and refresh the book `index.html` (automatically preserves previously built chapters):
    ```powershell
    & $CLI book run --manifest "<work_dir>\book_manifest.json" -o "<work_dir>" `

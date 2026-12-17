@@ -135,40 +135,45 @@ Mở workspace `<repo-dir>` trên Antigravity — 2 skill **`book-autopilot`** (
 ### 1. Lập kế hoạch & tách chương sách mới (Stage 0)
 ```text
 Dùng skill book-autopilot lập kế hoạch (book plan) cho file: "<books-dir>\<ten-sach>.pdf"
-Cho tôi duyệt bảng chương trước, rồi mới tách PDF.
+Tự suy luận thư mục làm việc & domain, kiểm tra bẫy bookmark/phụ lục và cho tôi duyệt bảng chương trước khi tách PDF.
 ```
 
 ### 2. Trích xuất Colab GPU + Dịch DeepSeek an toàn CU (Tầng 1–2)
 ```text
 Dùng skill book-autopilot chạy Stage 1 (Colab L4) + Stage 2 (DeepSeek) cho thư mục ".\out_book", chương 1-2 (bỏ phụ lục).
-Kiểm tra colab status trước/sau, chạy --dry-run cho tôi xác nhận trước khi mở VM.
+Kiểm tra colab status trước/sau (đảm bảo Active VMs: 0) và chạy --dry-run cho tôi xác nhận trước khi mở VM.
 ```
-*(Chạy tiếp phần còn lại chỉ cần đổi `chương 1-2` thành `chương 3-9` — tự resume.)*
+*(Chạy tiếp chỉ cần đổi `chương 1-2` → `chương 3-9` — tự resume; bỏ cụm `(bỏ phụ lục)` nếu muốn xử lý cả phụ lục.)*
 
 ### 3. Hoàn thiện trực quan & xuất HTML cho 1 chương (Tầng 3)
 ```text
 Dùng skill book-autopilot + textbook-polish-html hoàn thiện chương: ".\out_book\chapters\<slug>\<slug>.vi.md"
-Tự lấy metadata & --source từ manifest, soi ảnh rác bằng vision, đổi tên tiếng Việt và vượt cả 2 gate verify-md & verify-html --offline-strict.
+Tự lấy metadata & --source từ manifest, soi ảnh rác bằng vision, nối câu bị hình nổi, đổi tên tiếng Việt, không để rác vào vault và vượt đủ 2 gate verify-md & verify-html --offline-strict.
 ```
 *(Nếu lưu trong Obsidian Vault khác thư mục hiện tại, chỉ cần thêm 1 dòng: `Vault: "<vault-dir>"`.)*
 
 ### 4. Hoàn thiện nhiều chương & dựng `index.html` toàn sách
 *(Với 4+ chương, gõ thêm `/goal` để chạy bền bỉ đến xong hoặc `/swarm` để làm song song từng chương.)*
 ```text
-Dùng skill book-autopilot + textbook-polish-html hoàn thiện các chương 1-9 trong ".\out_book" rồi dựng HTML offline + cập nhật index.html toàn sách.
+Dùng skill book-autopilot + textbook-polish-html hoàn thiện từng chương 1-9 trong ".\out_book": tự lấy metadata & --source từ manifest, soi ảnh rác bằng vision, nối câu bị hình nổi, đổi tên tiếng Việt, không để rác vào vault và vượt đủ 2 gate verify-md & verify-html --offline-strict.
+Sau đó dựng HTML offline & cập nhật index.html toàn sách mà không làm mất các chương đã làm trước đó.
 ```
+*(Nếu lưu trong Obsidian Vault khác thư mục hiện tại, chỉ cần thêm 1 dòng: `Vault: "<vault-dir>"`.)*
 
 ### 5. Tự sửa lỗi khi chương bị FAIL `verify-md` hoặc `verify-html`
 ```text
-Dùng skill book-autopilot sửa toàn bộ lỗi gate cho file: "<path\to\chapter.md>" đến khi verify-md và verify-html --offline-strict PASS 100%.
+Dùng skill book-autopilot sửa toàn bộ lỗi gate cho file: "<path\to\chapter.md hoặc .html>"
+Sửa đúng nguyên nhân gốc (không xóa hay tóm tắt nội dung), build lại HTML nếu cần, đến khi cả verify-md & verify-html --offline-strict đều PASS 100%.
 ```
 
 ### 6. Xử lý nhanh 1 file PDF lẻ / bài báo kỹ thuật (End-to-End)
 ```text
-Dùng skill book-autopilot chuyển trọn gói file PDF lẻ: "<path\to\paper.pdf>" sang Markdown Obsidian + HTML MathML offline (hỏi tôi trước khi mở Colab VM).
+Dùng skill book-autopilot chuyển trọn gói file PDF lẻ: "<path\to\paper.pdf>" sang Markdown Obsidian + HTML MathML offline.
+Hỏi tôi trước khi mở Colab VM, đảm bảo Active VMs: 0 sau khi xong, soi ảnh rác bằng vision và vượt đủ 2 gate verify-md & verify-html --offline-strict.
 ```
 
 ### 7. Khôi phục & kiểm tra môi trường sau khi cài lại Windows
 ```text
-Dùng skill book-autopilot chạy khôi phục môi trường sau khi cài lại Windows (uv sync, doctor --install-katex, pytest) rồi liệt kê các bước thủ công tôi cần làm.
+Dùng skill book-autopilot chạy khôi phục môi trường sau khi cài lại Windows (uv sync, doctor --install-katex, pytest).
+Không đọc/in .env và không bật Colab VM; cuối cùng liệt kê ngắn gọn các bước thủ công tôi cần tự làm.
 ```
