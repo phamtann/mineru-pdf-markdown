@@ -289,23 +289,180 @@ def test_run_mineru_on_colab_retries_once_with_kernel_restart_on_timeout(
     assert len(restarts) == 2
 
 
-def test_run_mineru_on_colab_503_capacity_hint(
-    tmp_path: Path, make_pdf, monkeypatch: pytest.MonkeyPatch
+def test_run_mineru_on_colab_503_retries_until_l4_provisioned(
+    tmp_path: Path, make_pdf, make_mineru_zip, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    pdf = make_pdf("cap.pdf", num_pages=1)
+    pdf = make_pdf("cap_retry.pdf", num_pages=1)
     fake_bin = tmp_path / "colab.exe"
     fake_bin.write_text("", encoding="utf-8")
     monkeypatch.setattr("mineru_md.extract.colab.find_colab_cli", lambda: fake_bin)
 
-    _install_fake_colab_subprocesses(
-        monkeypatch,
-        lambda cmd: subprocess.CompletedProcess(
-            cmd, 1, stdout="", stderr="HTTP 503 Service Unavailable: backend capacity exhausted"
-        ),
-    )
+    sleeps: List[float] = []
+    monkeypatch.setattr("mineru_md.extract.colab.time.sleep", lambda secs: sleeps.append(secs))
 
-    with pytest.raises(ColabRunnerError, match="--gpu T4"):
-        run_mineru_on_colab([pdf], tmp_path / "cap_out", opts=ColabRunOptions(gpu="L4"))
+    new_cmds: List[List[str]] = []
+    stop_cmds: List[List[str]] = []
+
+    def handler(cmd: List[str]) -> subprocess.CompletedProcess[str]:
+        sub = cmd[1]
+        if sub == "new":
+            new_cmds.append(list(cmd))
+            if len(new_cmds) <= 2:
+                return subprocess.CompletedProcess(
+                    cmd, 1, stdout="", stderr="HTTP 503 Service Unavailable: backend capacity exhausted"
+                )
+        elif sub == "download":
+            Path(cmd[5]).write_bytes(make_mineru_zip("# Provisioned After 503 Retry\n"))
+        elif sub == "stop":
+            stop_cmds.append(list(cmd))
+        return subprocess.CompletedProcess(cmd, 0, stdout="ok\n", stderr="")
+
+    _install_fake_colab_subprocesses(monkeypatch, handler)
+
+    res = run_mineru_on_colab([pdf], tmp_path / "cap_retry_out", opts=ColabRunOptions(gpu="L4"))
+    assert res.gpu == "L4"
+    assert res.session_stopped is True
+    assert len(new_cmds) == 3
+    assert all(c[c.index("--gpu") + 1] == "L4" for c in new_cmds)
+    # Each retry without explicit session_name generates a fresh unique session name
+    session_names = [c[c.index("-s") + 1] for c in new_cmds]
+    assert len(set(session_names)) == 3
+    assert res.session_name == session_names[-1]
+    assert sleeps == [60, 60]
+    assert stop_cmds and stop_cmds[-1] == [str(fake_bin), "stop", "-s", res.session_name]
+    assert "Provisioned After 503 Retry" in res.items[0][1].merged_markdown.read_text(encoding="utf-8")
+
+
+def test_run_mineru_on_colab_503_fallback_to_a100(
+    tmp_path: Path, make_pdf, make_mineru_zip, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    pdf = make_pdf("cap_fallback.pdf", num_pages=1)
+    fake_bin = tmp_path / "colab.exe"
+    fake_bin.write_text("", encoding="utf-8")
+    monkeypatch.setattr("mineru_md.extract.colab.find_colab_cli", lambda: fake_bin)
+
+    sleeps: List[float] = []
+    monkeypatch.setattr("mineru_md.extract.colab.time.sleep", lambda secs: sleeps.append(secs))
+
+    # Case 1: L4 hits 503 -> immediately falls back to A100 with 0 sleeps
+    new_gpus: List[str] = []
+
+    def handler_immediate_a100(cmd: List[str]) -> subprocess.CompletedProcess[str]:
+        if cmd[1] == "new":
+            gpu = cmd[cmd.index("--gpu") + 1]
+            new_gpus.append(gpu)
+            if gpu == "L4":
+                return subprocess.CompletedProcess(
+                    cmd, 1, stdout="", stderr="HTTP 503 Service Unavailable: cannot assign L4"
+                )
+        elif cmd[1] == "download":
+            Path(cmd[5]).write_bytes(make_mineru_zip("# Fallback A100 OK\n"))
+        return subprocess.CompletedProcess(cmd, 0, stdout="ok\n", stderr="")
+
+    _install_fake_colab_subprocesses(monkeypatch, handler_immediate_a100)
+    res = run_mineru_on_colab(
+        [pdf],
+        tmp_path / "cap_a100_out",
+        opts=ColabRunOptions(gpu="L4", fallback_gpu="A100"),
+    )
+    assert res.gpu == "A100"
+    assert res.session_stopped is True
+    assert new_gpus == ["L4", "A100"]
+    assert sleeps == []
+
+    # Case 2: Both L4 and A100 hit 503 in round 1 -> sleeps 60s -> succeeds on A100 in round 2
+    new_gpus.clear()
+    sleeps.clear()
+    attempts = {"n": 0}
+
+    def handler_round2_a100(cmd: List[str]) -> subprocess.CompletedProcess[str]:
+        if cmd[1] == "new":
+            attempts["n"] += 1
+            gpu = cmd[cmd.index("--gpu") + 1]
+            new_gpus.append(gpu)
+            if attempts["n"] <= 3:  # round 1: L4, A100; round 2: L4 -> all 503
+                return subprocess.CompletedProcess(cmd, 1, stdout="", stderr="503 capacity unavailable")
+        elif cmd[1] == "download":
+            Path(cmd[5]).write_bytes(make_mineru_zip("# Round 2 A100 OK\n"))
+        return subprocess.CompletedProcess(cmd, 0, stdout="ok\n", stderr="")
+
+    _install_fake_colab_subprocesses(monkeypatch, handler_round2_a100)
+    res2 = run_mineru_on_colab(
+        [pdf],
+        tmp_path / "cap_a100_r2_out",
+        opts=ColabRunOptions(gpu="L4", fallback_gpu="a100"),
+    )
+    assert res2.gpu == "A100"
+    assert new_gpus == ["L4", "A100", "L4", "A100"]
+    assert sleeps == [60]
+
+
+def test_run_mineru_on_colab_401_fatal_fails_fast_without_retry(
+    tmp_path: Path, make_pdf, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    pdf = make_pdf("auth_fail.pdf", num_pages=1)
+    fake_bin = tmp_path / "colab.exe"
+    fake_bin.write_text("", encoding="utf-8")
+    monkeypatch.setattr("mineru_md.extract.colab.find_colab_cli", lambda: fake_bin)
+
+    sleeps: List[float] = []
+    monkeypatch.setattr("mineru_md.extract.colab.time.sleep", lambda secs: sleeps.append(secs))
+
+    seen_cmds: List[List[str]] = []
+
+    def handler(cmd: List[str]) -> subprocess.CompletedProcess[str]:
+        seen_cmds.append(list(cmd))
+        return subprocess.CompletedProcess(cmd, 1, stdout="", stderr="HTTP 401 Unauthorized: please login")
+
+    _install_fake_colab_subprocesses(monkeypatch, handler)
+    with pytest.raises(ColabRunnerError, match="401 Unauthorized"):
+        run_mineru_on_colab(
+            [pdf],
+            tmp_path / "auth_fail_out",
+            opts=ColabRunOptions(gpu="L4", fallback_gpu="A100"),
+        )
+
+    assert len(seen_cmds) == 1
+    assert seen_cmds[0][1] == "new"
+    assert sleeps == []
+
+
+def test_run_mineru_on_colab_provision_max_wait_stops_when_exceeded(
+    tmp_path: Path, make_pdf, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    pdf = make_pdf("max_wait.pdf", num_pages=1)
+    fake_bin = tmp_path / "colab.exe"
+    fake_bin.write_text("", encoding="utf-8")
+    monkeypatch.setattr("mineru_md.extract.colab.find_colab_cli", lambda: fake_bin)
+
+    sleeps: List[float] = []
+    monkeypatch.setattr("mineru_md.extract.colab.time.sleep", lambda secs: sleeps.append(secs))
+
+    new_calls = {"n": 0}
+
+    def handler(cmd: List[str]) -> subprocess.CompletedProcess[str]:
+        if cmd[1] == "new":
+            new_calls["n"] += 1
+        return subprocess.CompletedProcess(
+            cmd, 1, stdout="", stderr="HTTP 503 Service Unavailable: no GPU available"
+        )
+
+    _install_fake_colab_subprocesses(monkeypatch, handler)
+
+    with pytest.raises(ColabRunnerError, match="provision_max_wait=120s") as exc_info:
+        run_mineru_on_colab(
+            [pdf],
+            tmp_path / "max_wait_out",
+            opts=ColabRunOptions(
+                gpu="L4",
+                provision_retry_interval=60,
+                provision_max_wait=120,
+            ),
+        )
+
+    assert "--gpu T4" not in str(exc_info.value)
+    assert new_calls["n"] == 3
+    assert sleeps == [60, 60]
 
 
 def test_run_mineru_on_colab_resume_skips_completed_and_avoids_vm(
@@ -847,6 +1004,10 @@ def test_colab_defaults_and_cli_alignment() -> None:
     from mineru_md.config import MinerUConfig
 
     opts = ColabRunOptions()
+    assert opts.gpu == "L4"
+    assert opts.fallback_gpu is None
+    assert opts.provision_retry_interval == 60
+    assert opts.provision_max_wait == 0
     assert opts.pages_per_split == 25
     assert opts.timeout_per_part == 600
 
@@ -858,12 +1019,83 @@ def test_colab_defaults_and_cli_alignment() -> None:
     ns_default = parser.parse_args(["colab", "run", "ch04.pdf", "-o", "out"])
     assert ns_default.pages_per_split == 25
     assert ns_default.timeout == 600
+    assert ns_default.gpu == "L4"
+    assert ns_default.fallback_gpu is None
+    assert ns_default.provision_retry_interval == 60
 
     ns_alias = parser.parse_args(
-        ["colab", "run", "ch04.pdf", "-o", "out", "--pages-per-split", "15", "--timeout-per-part", "420"]
+        [
+            "colab",
+            "run",
+            "ch04.pdf",
+            "-o",
+            "out",
+            "--pages-per-split",
+            "15",
+            "--timeout-per-part",
+            "420",
+            "--fallback-gpu",
+            "a100",
+            "--provision-retry-interval",
+            "30",
+        ]
     )
     assert ns_alias.pages_per_split == 15
     assert ns_alias.timeout == 420
+    assert ns_alias.fallback_gpu == "A100"
+    assert ns_alias.provision_retry_interval == 30
+
+    # Verify --fallback-gpu (case-insensitive) and --provision-retry-interval on convert, pipeline, book run
+    ns_conv = parser.parse_args(
+        [
+            "convert",
+            "ch04.pdf",
+            "--backend",
+            "colab",
+            "--remote",
+            "--fallback-gpu",
+            "a100",
+            "--provision-retry-interval",
+            "45",
+        ]
+    )
+    assert ns_conv.fallback_gpu == "A100"
+    assert ns_conv.provision_retry_interval == 45
+
+    ns_pipe = parser.parse_args(
+        [
+            "pipeline",
+            "ch04.pdf",
+            "--backend",
+            "colab",
+            "--colab-remote",
+            "--fallback-gpu",
+            "h100",
+            "--provision-retry-interval",
+            "90",
+        ]
+    )
+    assert ns_pipe.fallback_gpu == "H100"
+    assert ns_pipe.provision_retry_interval == 90
+
+    ns_book = parser.parse_args(
+        [
+            "book",
+            "run",
+            "book.pdf",
+            "-o",
+            "out",
+            "--backend",
+            "colab",
+            "--colab-remote",
+            "--fallback-gpu",
+            "A100",
+            "--provision-retry-interval",
+            "75",
+        ]
+    )
+    assert ns_book.fallback_gpu == "A100"
+    assert ns_book.provision_retry_interval == 75
 
 
 def test_colab_tiers_and_timeout_formula(tmp_path: Path) -> None:

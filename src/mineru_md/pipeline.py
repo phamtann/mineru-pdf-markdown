@@ -271,6 +271,9 @@ class PipelineOptions:
     password: Optional[str] = None
     colab_remote: bool = False
     colab_gpu: str = "L4"
+    colab_fallback_gpu: Optional[str] = None
+    colab_provision_retry_interval: int = 60
+    colab_provision_max_wait: int = 0
     colab_tier: Optional[str] = None
     colab_session: Optional[str] = None
     colab_keep_session: bool = False
@@ -881,6 +884,9 @@ def _execute_stage(
                 {
                     "remote": True,
                     "gpu": opts.colab_gpu,
+                    "fallback_gpu": opts.colab_fallback_gpu,
+                    "provision_retry_interval": opts.colab_provision_retry_interval,
+                    "provision_max_wait": opts.colab_provision_max_wait,
                     "tier": opts.colab_tier or opts.local_mode or "standard",
                     "session_name": opts.colab_session,
                     "keep_session": opts.colab_keep_session,
@@ -1214,6 +1220,9 @@ class BookPipelineOptions:
     backend: Optional[str] = None
     colab_remote: bool = False
     gpu: str = "L4"
+    fallback_gpu: Optional[str] = None
+    provision_retry_interval: int = 60
+    provision_max_wait: int = 0
     tier: str = "standard"
     session_name: Optional[str] = None
     keep_session: bool = False
@@ -2055,6 +2064,9 @@ def _build_chapter_pipeline_options(
         password=opts.password,
         colab_remote=opts.colab_remote,
         colab_gpu=opts.gpu,
+        colab_fallback_gpu=opts.fallback_gpu,
+        colab_provision_retry_interval=opts.provision_retry_interval,
+        colab_provision_max_wait=opts.provision_max_wait,
         colab_tier=opts.tier,
         colab_session=opts.session_name,
         colab_keep_session=opts.keep_session,
@@ -2214,8 +2226,9 @@ def run_book_pipeline(
         active_stages = [
             s for i, s in enumerate(PIPELINE_STAGES) if from_idx <= i <= to_idx and s not in skips
         ]
+        gpu_desc = f"{opts.gpu}->{opts.fallback_gpu}" if opts.fallback_gpu else opts.gpu
         backend_desc = (
-            f"colab-remote ({opts.gpu}/{opts.tier}, 1 shared VM)"
+            f"colab-remote ({gpu_desc}/{opts.tier}, 1 shared VM)"
             if use_shared_colab
             else backend_name
         )
@@ -2276,6 +2289,7 @@ def run_book_pipeline(
     colab_raw_by_slug: Dict[str, Path] = {}
     colab_session_name: Optional[str] = None
     colab_session_stopped: Optional[bool] = None
+    colab_gpu_actual: str = opts.gpu
     colab_batch_error: Optional[str] = None
     overall_ok = True
 
@@ -2284,6 +2298,9 @@ def run_book_pipeline(
         ordered_pdfs = [chapter_pdf_map[ch.slug] for ch in selected if ch.slug in chapter_pdf_map]
         colab_opts = _make_colab_run_options(
             gpu=opts.gpu,
+            fallback_gpu=opts.fallback_gpu,
+            provision_retry_interval=opts.provision_retry_interval,
+            provision_max_wait=opts.provision_max_wait,
             tier=opts.tier,
             language=opts.lang,
             session_name=opts.session_name,
@@ -2298,6 +2315,7 @@ def run_book_pipeline(
             remote_res = run_mineru_on_colab(ordered_pdfs, chapters_root, opts=colab_opts)
             colab_session_name = remote_res.session_name
             colab_session_stopped = remote_res.session_stopped
+            colab_gpu_actual = remote_res.gpu
             warnings.extend(remote_res.warnings)
             for src_pdf, con_res in remote_res.items:
                 raw_md = con_res.merged_markdown or (
@@ -2357,7 +2375,7 @@ def run_book_pipeline(
                         pdf_path=ch_pdf,
                         raw_md=raw_md,
                         duration_seconds=time.monotonic() - t_ch,
-                        message=f"Extracted via shared Colab GPU ({opts.gpu}/{opts.tier})",
+                        message=f"Extracted via shared Colab GPU ({colab_gpu_actual}/{opts.tier})",
                     )
                 )
                 continue

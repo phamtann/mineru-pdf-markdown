@@ -76,7 +76,7 @@ Luôn chạy `--dry-run` trước và thử 1–2 chương đầu (`--chapters 1
 ```
 - **Tự động Resume:** mỗi chương có `.done` (Colab) và JSONL checkpoint (DeepSeek) — rớt mạng chỉ cần chạy lại đúng lệnh trên.
 - **Chạy lại từ đầu (bỏ qua cache):** thêm `--no-resume`.
-- **Lỗi HTTP 503 thiếu GPU L4:** đổi `--gpu T4`.
+- **Chính sách GPU khi gặp HTTP 503:** **LUÔN dùng `--gpu L4`** — khi bị HTTP 503 / thiếu capacity, `mineru-md` tự động chờ 60 giây (`--provision-retry-interval 60`) và thử lại liên tục cho đến khi cấp phát được L4 (hoặc thêm `--fallback-gpu A100` nếu muốn tự chuyển sang A100; **TUYỆT ĐỐI KHÔNG hạ xuống `--gpu T4`**).
 - **Domain có sẵn:** `vlsi` | `cs` | `general` (hoặc thêm `--glossary "<file>.yaml"`).
 
 ### Bước 3 — Làm sạch trực quan & đổi tên với Antigravity Neon (Tầng 3)

@@ -89,6 +89,11 @@ from mineru_md.translate import (
 from mineru_md.verify import GateReport, verify_html, verify_markdown
 
 PROVIDER_CHOICES = tuple(PROVIDER_PRESETS.keys())
+FALLBACK_COLAB_GPU_CHOICES = ("L4", "A100", "H100", "T4")
+
+
+def _parse_gpu_choice(value: str) -> str:
+    return value.strip().upper()
 
 
 def _parse_csv_list(values: Optional[Sequence[str]]) -> Optional[List[str]]:
@@ -304,6 +309,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_conv.add_argument("--password", default=None, help="Password for encrypted PDFs.")
     p_conv.add_argument("--remote", "--colab-remote", dest="remote", action="store_true", help="With --backend colab, run MinerU remotely on Colab GPU.")
     p_conv.add_argument("--gpu", choices=VALID_REMOTE_COLAB_GPUS, default="L4", help="Colab GPU for --backend colab --remote (default: L4).")
+    p_conv.add_argument("--fallback-gpu", type=_parse_gpu_choice, choices=FALLBACK_COLAB_GPU_CHOICES, default=None, help="Optional fallback Colab GPU on HTTP 503 (e.g. A100; default: None — retry primary GPU, never downgrade to T4).")
+    p_conv.add_argument("--provision-retry-interval", type=int, default=60, help="Seconds between Colab GPU HTTP 503 provisioning retries (default: 60).")
     p_conv.add_argument("--tier", choices=VALID_COLAB_TIERS, default=None, help="MinerU 4.4+ tier for remote Colab (standard|advanced|basic|flash).")
     p_conv.add_argument("--session", dest="colab_session", default=None, help="Optional Colab session name to create/reuse.")
     p_conv.add_argument("--keep-session", action="store_true", help="Keep Colab VM running after extraction finishes.")
@@ -355,6 +362,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_crun.add_argument("inputs", nargs="+", help="One or more PDF files or directories containing PDFs.")
     p_crun.add_argument("-o", "--output-dir", required=True, help="Output directory for consolidated per-PDF Markdown + images/.")
     p_crun.add_argument("--gpu", choices=VALID_REMOTE_COLAB_GPUS, default="L4", help="Colab GPU runtime (default: L4).")
+    p_crun.add_argument("--fallback-gpu", type=_parse_gpu_choice, choices=FALLBACK_COLAB_GPU_CHOICES, default=None, help="Optional fallback Colab GPU on HTTP 503 (e.g. A100; default: None — retry primary GPU, never downgrade to T4).")
+    p_crun.add_argument("--provision-retry-interval", type=int, default=60, help="Seconds between Colab GPU HTTP 503 provisioning retries (default: 60).")
     p_crun.add_argument("--tier", choices=VALID_COLAB_TIERS, default="standard", help="MinerU 4.4+ parsing tier (default: standard).")
     p_crun.add_argument("--lang", default="en", help="Document language hint (default: en).")
     p_crun.add_argument("--session", dest="session_name", default=None, help="Colab session name to create or reuse.")
@@ -426,6 +435,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_brun.add_argument("--backend", choices=("colab", "cloud", "local"), default=None, help="Stage 1 extraction backend.")
     p_brun.add_argument("--colab-remote", action="store_true", help="With --backend colab, reuse ONE remote Colab GPU VM for all chapters.")
     p_brun.add_argument("--gpu", choices=VALID_REMOTE_COLAB_GPUS, default="L4", help="Colab GPU for --colab-remote (default: L4).")
+    p_brun.add_argument("--fallback-gpu", type=_parse_gpu_choice, choices=FALLBACK_COLAB_GPU_CHOICES, default=None, help="Optional fallback Colab GPU on HTTP 503 (e.g. A100; default: None — retry primary GPU, never downgrade to T4).")
+    p_brun.add_argument("--provision-retry-interval", type=int, default=60, help="Seconds between Colab GPU HTTP 503 provisioning retries (default: 60).")
     p_brun.add_argument("--tier", choices=VALID_COLAB_TIERS, default="standard", help="MinerU 4.4+ parsing tier (default: standard).")
     p_brun.add_argument("--session", dest="session_name", default=None, help="Optional Colab session name to create or reuse.")
     p_brun.add_argument("--keep-session", action="store_true", help="Keep Colab VM running after extraction finishes.")
@@ -635,6 +646,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_pipe.add_argument("--password", default=None, help="Password for encrypted PDF.")
     p_pipe.add_argument("--colab-remote", action="store_true", help="With --backend colab, run MinerU remotely on Colab GPU.")
     p_pipe.add_argument("--gpu", choices=VALID_REMOTE_COLAB_GPUS, default="L4", help="Colab GPU for --colab-remote (default: L4).")
+    p_pipe.add_argument("--fallback-gpu", type=_parse_gpu_choice, choices=FALLBACK_COLAB_GPU_CHOICES, default=None, help="Optional fallback Colab GPU on HTTP 503 (e.g. A100; default: None — retry primary GPU, never downgrade to T4).")
+    p_pipe.add_argument("--provision-retry-interval", type=int, default=60, help="Seconds between Colab GPU HTTP 503 provisioning retries (default: 60).")
     p_pipe.add_argument("--tier", choices=VALID_COLAB_TIERS, default=None, help="MinerU 4.4+ tier for remote Colab.")
     p_pipe.add_argument("--session", dest="colab_session", default=None, help="Optional Colab session name to create/reuse.")
     p_pipe.add_argument("--keep-session", action="store_true", help="Keep Colab VM alive after extraction finishes.")
@@ -730,6 +743,8 @@ def _cmd_convert(args: argparse.Namespace) -> int:
             {
                 "remote": True,
                 "gpu": getattr(args, "gpu", "L4"),
+                "fallback_gpu": getattr(args, "fallback_gpu", None),
+                "provision_retry_interval": getattr(args, "provision_retry_interval", 60),
                 "tier": getattr(args, "tier", None) or args.local_mode or "standard",
                 "session_name": getattr(args, "colab_session", None),
                 "keep_session": bool(getattr(args, "keep_session", False)),
@@ -867,6 +882,8 @@ def _cmd_colab_run(args: argparse.Namespace) -> int:
     out_dir = nfc_path(args.output_dir).expanduser().resolve()
     opts = _make_colab_run_options(
         gpu=args.gpu,
+        fallback_gpu=args.fallback_gpu,
+        provision_retry_interval=args.provision_retry_interval,
         tier=args.tier,
         language=args.lang,
         session_name=args.session_name,
@@ -1176,6 +1193,8 @@ def _cmd_book_run(args: argparse.Namespace) -> int:
         backend=args.backend,
         colab_remote=args.colab_remote,
         gpu=args.gpu,
+        fallback_gpu=args.fallback_gpu,
+        provision_retry_interval=args.provision_retry_interval,
         tier=args.tier,
         session_name=args.session_name,
         keep_session=args.keep_session,
@@ -1748,6 +1767,8 @@ def _cmd_pipeline(args: argparse.Namespace) -> int:
         password=args.password,
         colab_remote=args.colab_remote,
         colab_gpu=args.gpu,
+        colab_fallback_gpu=args.fallback_gpu,
+        colab_provision_retry_interval=args.provision_retry_interval,
         colab_tier=args.tier,
         colab_session=args.colab_session,
         colab_keep_session=args.keep_session,

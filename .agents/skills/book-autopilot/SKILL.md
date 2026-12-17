@@ -31,7 +31,7 @@ $CLI = if (Test-Path ".\.venv\Scripts\mineru-md.exe") { ".\.venv\Scripts\mineru-
 3. **Zero Leaked Colab Compute Units**:
    - Run `& $CLI colab status` **before** and **after** every Colab run and confirm `Active VMs: 0`.
    - NEVER pass `--keep-session` unless the user explicitly asks for it.
-   - If Colab L4 fails with transient HTTP 503 capacity error, retry with `--gpu T4`.
+   - **Strict GPU Provisioning Policy**: **ALWAYS use `--gpu L4`**; NEVER downgrade to `--gpu T4`. On transient HTTP 503 / capacity unavailable errors, `mineru-md` automatically waits 60s (`--provision-retry-interval 60`) and retries indefinitely until L4 is allocated (or pass `--fallback-gpu A100` to allow A100 fallback).
    - Keep resume enabled by default (only pass `--no-resume` when the user explicitly asks to re-run from scratch).
 4. **Zero Obsidian Vault Pollution**:
    - NEVER write `node_modules/`, `*.json` reports, `.ipynb`, or `.pipeline_state.json` inside an Obsidian vault. Always write `--json-report` to `$env:TEMP` (or scratch outside the vault), keep KaTeX in `%LOCALAPPDATA%\mineru-pdf-markdown\katex`, and pass `--state-dir "$env:TEMP\mineru_state"` if needed.
@@ -77,7 +77,7 @@ Never ask the user to repeat paths or metadata that already exist on disk:
      --backend colab --colab-remote --gpu L4 --tier standard `
      --provider deepseek --workers 8 --domain <domain> --to translate --dry-run
    ```
-3. Execute live run (remove `--dry-run`). On transient L4 503, switch to `--gpu T4`.
+3. Execute live run (remove `--dry-run`). **ALWAYS use `--gpu L4`** — on HTTP 503, `mineru-md` automatically waits 60s and retries indefinitely until L4 is allocated (or pass `--fallback-gpu A100` to allow A100 fallback; **NEVER downgrade to `--gpu T4`**).
 4. Post-flight: `& $CLI colab status` (confirm `Active VMs: 0`) and report produced `.vi.md` paths.
 
 ### C. Polish & Build Offline MathML HTML for 1 Chapter (Stages 3–4)

@@ -65,11 +65,34 @@ _TRANSIENT_EXEC_ERR_TOKENS = (
 _CAPACITY_ERR_TOKENS = (
     "503",
     "service unavailable",
-    "capacity",
-    "exhausted",
+    "unavailable",
+    "no gpu",
     "cannot assign",
-    "no backend",
     "unable to assign",
+    "capacity",
+    "try again",
+    "rate limit",
+    "too many requests",
+    "429",
+    "resource exhausted",
+    "exhausted",
+    "no backend",
+    "timeout",
+)
+_FATAL_PROVISION_ERR_TOKENS = (
+    "unauthenticated",
+    "unauthorized",
+    "401",
+    "403",
+    "forbidden",
+    "login",
+    "not logged in",
+    "sign in",
+    "not found",
+    "invalid gpu",
+    "unknown gpu",
+    "invalid argument",
+    "unrecognized arguments",
 )
 
 
@@ -114,6 +137,9 @@ class ColabRunOptions:
     timeout_per_part: int = 600
     install_timeout: int = 900
     exec_idle_timeout: int = 180
+    provision_retry_interval: int = 60
+    provision_max_wait: int = 0
+    fallback_gpu: Optional[str] = None
 
 
 @dataclass
@@ -627,6 +653,16 @@ def _is_transient_exec_error(exc: ColabRunnerError) -> bool:
     if "wall-clock timed out" in low or "wall_timeout" in low:
         return False
     return any(tok in low for tok in _TRANSIENT_EXEC_ERR_TOKENS)
+
+
+def _is_transient_provision_error(exc: ColabRunnerError) -> bool:
+    """Return True if a ``colab new`` failure is a transient 503/capacity error worth retrying."""
+    if isinstance(exc, ColabWallTimeoutError):
+        return False
+    low = str(exc).lower()
+    if any(tok in low for tok in _FATAL_PROVISION_ERR_TOKENS):
+        return False
+    return any(tok in low for tok in _CAPACITY_ERR_TOKENS)
 
 
 def _run_colab_cmd_with_retry(
@@ -1567,6 +1603,21 @@ def run_mineru_on_colab(
             f"Unsupported remote Colab GPU {options.gpu!r}. "
             f"Choose from: {', '.join(VALID_REMOTE_COLAB_GPUS)}."
         )
+    fallback_gpu_norm: Optional[str] = None
+    if options.fallback_gpu is not None and str(options.fallback_gpu).strip():
+        fallback_gpu_norm = str(options.fallback_gpu).strip().upper()
+        if fallback_gpu_norm not in VALID_REMOTE_COLAB_GPUS:
+            raise ValueError(
+                f"Unsupported fallback Colab GPU {options.fallback_gpu!r}. "
+                f"Choose from: {', '.join(VALID_REMOTE_COLAB_GPUS)}."
+            )
+    candidate_gpus: List[str] = [gpu_norm]
+    if fallback_gpu_norm and fallback_gpu_norm not in candidate_gpus:
+        candidate_gpus.append(fallback_gpu_norm)
+
+    retry_interval = max(1, int(options.provision_retry_interval))
+    provision_max_wait = max(0, int(options.provision_max_wait))
+
     tier_norm = (options.tier or "standard").strip().lower()
     if tier_norm not in VALID_COLAB_TIERS:
         raise ValueError(
@@ -1690,39 +1741,94 @@ def run_mineru_on_colab(
                 pass
 
     try:
+        provisioned_gpu = gpu_norm
         reusing_session = bool(explicit_session and _session_exists(colab_bin, session_name))
         if reusing_session:
             session_allocated = True
             should_stop = bool(options.stop_reused_session) and not options.keep_session
             log_info(f"[colab-runner] Reusing existing Colab session '{session_name}'.")
         else:
-            # Mark allocated BEFORE invoking `colab new` so timeout/partial-init errors
-            # always attempt `colab stop -s <session>` and never leak billable GPU VMs.
-            session_allocated = True
             should_stop = not options.keep_session
-            log_info(f"[colab-runner] Provisioning Colab GPU session '{session_name}' (--gpu {gpu_norm})...")
-            try:
-                _run_colab_cmd(
-                    [str(colab_bin), "new", "-s", session_name, "--gpu", gpu_norm],
-                    timeout=300,
-                    step_label=f"colab new ({session_name})",
-                )
-            except ColabRunnerError as exc:
-                low_err = str(exc).lower()
-                if any(tok in low_err for tok in _CAPACITY_ERR_TOKENS):
-                    capacity_rejected = True
-                    if gpu_norm != "T4":
-                        hint = (
-                            f" Hint: Google Colab may be temporarily out of {gpu_norm} GPU capacity; "
-                            "retry with '--gpu T4' or try again later."
+            provision_started = time.monotonic()
+            slept_total = 0.0
+            attempt = 0
+            first_try = True
+            candidates_str = ", ".join(candidate_gpus)
+            provisioned = False
+
+            while not provisioned:
+                attempt += 1
+                last_capacity_exc: Optional[ColabRunnerError] = None
+
+                for gpu_idx, cand_gpu in enumerate(candidate_gpus):
+                    if not first_try:
+                        if explicit_session is None:
+                            session_name = f"mineru-{uuid.uuid4().hex[:8]}"
+                        else:
+                            # Clean up any stale partial named session before retrying.
+                            _stop_colab_session(colab_bin, session_name, max_attempts=1)
+                    first_try = False
+
+                    # Mark allocated BEFORE invoking `colab new` so wall-clock timeouts or
+                    # Ctrl+C interrupts during provisioning always run `colab stop`.
+                    session_allocated = True
+                    log_info(
+                        f"[colab-runner] Provisioning Colab GPU session '{session_name}' "
+                        f"(--gpu {cand_gpu}, attempt #{attempt})..."
+                    )
+                    try:
+                        _run_colab_cmd(
+                            [str(colab_bin), "new", "-s", session_name, "--gpu", cand_gpu],
+                            timeout=300,
+                            step_label=f"colab new ({session_name})",
                         )
+                    except ColabWallTimeoutError:
+                        # Local wall-clock timeout: VM may be partially allocated, so keep
+                        # session_allocated=True for guaranteed teardown in finally.
+                        raise
+                    except ColabRunnerError as exc:
+                        # `colab new` exited non-zero cleanly (no VM assigned).
+                        session_allocated = False
+                        if not _is_transient_provision_error(exc):
+                            raise
+                        last_capacity_exc = exc
+                        if gpu_idx + 1 < len(candidate_gpus):
+                            next_gpu = candidate_gpus[gpu_idx + 1]
+                            log_warn(
+                                f"[colab-runner] GPU {cand_gpu} hit HTTP 503 / capacity unavailable "
+                                f"(attempt #{attempt}); trying fallback GPU {next_gpu}..."
+                            )
+                        continue
                     else:
-                        hint = (
-                            " Hint: Google Colab GPU capacity may be temporarily exhausted; "
-                            "try again shortly or check 'mineru-md colab status'."
-                        )
-                    raise ColabRunnerError(f"{exc}{hint}") from exc
-                raise
+                        provisioned_gpu = cand_gpu
+                        provisioned = True
+                        break
+
+                if provisioned:
+                    break
+
+                assert last_capacity_exc is not None
+                effective_elapsed = max(time.monotonic() - provision_started, slept_total)
+                if provision_max_wait > 0 and effective_elapsed >= provision_max_wait:
+                    capacity_rejected = True
+                    hint = (
+                        f" Exceeded provision_max_wait={provision_max_wait}s after {attempt} attempt(s) "
+                        f"across GPU(s) [{candidates_str}]. "
+                        "Use provision_max_wait=0 to keep retrying, or pass '--fallback-gpu A100'."
+                    )
+                    raise ColabRunnerError(f"{last_capacity_exc}{hint}") from last_capacity_exc
+
+                sleep_secs = (
+                    retry_interval
+                    if provision_max_wait == 0
+                    else min(retry_interval, max(1, int(math.ceil(provision_max_wait - effective_elapsed))))
+                )
+                log_warn(
+                    f"[colab-runner] GPU(s) {candidates_str} hit HTTP 503 / capacity unavailable "
+                    f"(attempt #{attempt}); retrying in {sleep_secs}s..."
+                )
+                time.sleep(sleep_secs)
+                slept_total += sleep_secs
 
         # Step 2: Check nvidia-smi & install mineru + pypdf once per session
         bootstrap_script = work_tmp / "bootstrap_mineru.py"
@@ -1855,7 +1961,7 @@ def run_mineru_on_colab(
 
     return ColabRemoteResult(
         session_name=session_name,
-        gpu=gpu_norm,
+        gpu=provisioned_gpu,
         tier=tier_norm,
         session_stopped=session_stopped,
         items=[items_by_index[i] for i in range(total) if i in items_by_index],
@@ -1947,6 +2053,9 @@ class ColabExtractionBackend(ExtractionBackend):
 
                 colab_opts = ColabRunOptions(
                     gpu=str(options.extra.get("gpu", "L4")),
+                    fallback_gpu=options.extra.get("fallback_gpu"),
+                    provision_retry_interval=int(options.extra.get("provision_retry_interval", 60)),
+                    provision_max_wait=int(options.extra.get("provision_max_wait", 0)),
                     tier=str(options.extra.get("tier") or options.local_mode or "standard"),
                     language=options.language,
                     session_name=options.extra.get("session_name"),
