@@ -27,6 +27,9 @@ dependencies = [
 colab = [
     "google-colab-cli; python_version >= '3.12'",
 ]
+modal = [
+    "modal>=0.73",
+]
 dev = [
     "pytest>=8.0",
     "pytest-mock>=3.12",

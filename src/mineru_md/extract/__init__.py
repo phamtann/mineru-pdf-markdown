@@ -1,4 +1,4 @@
-"""Stage 1 PDF extraction package (Cloud API, Local MinerU 4.4+, Colab, PDF ops, Consolidator)."""
+"""Stage 1 PDF extraction package (Cloud API, Local MinerU 4.4+, Colab, Modal, PDF ops, Consolidator)."""
 
 from __future__ import annotations
 
@@ -58,6 +58,19 @@ from mineru_md.extract.local import (
     VALID_LOCAL_MODES,
     LocalExtractionBackend,
     LocalMinerUError,
+)
+from mineru_md.extract.modal_backend import (
+    DEFAULT_MODAL_APP_NAME,
+    DEFAULT_MODAL_FUNCTION_NAME,
+    DEFAULT_MODAL_WORKER_PATH,
+    ModalAuthStatus,
+    ModalExtractionBackend,
+    ModalRemoteResult,
+    ModalRunnerError,
+    ModalRunOptions,
+    check_modal_status,
+    deploy_modal_worker,
+    run_mineru_on_modal,
 )
 from mineru_md.extract.pdf_ops import (
     EncryptedPdfError,
@@ -143,4 +156,16 @@ __all__ = [
     "run_colab_cli_hook",
     "run_mineru_on_colab",
     "ColabExtractionBackend",
+    # Modal
+    "DEFAULT_MODAL_APP_NAME",
+    "DEFAULT_MODAL_FUNCTION_NAME",
+    "DEFAULT_MODAL_WORKER_PATH",
+    "ModalRunnerError",
+    "ModalAuthStatus",
+    "ModalRunOptions",
+    "ModalRemoteResult",
+    "check_modal_status",
+    "deploy_modal_worker",
+    "run_mineru_on_modal",
+    "ModalExtractionBackend",
 ]

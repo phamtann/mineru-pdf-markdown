@@ -14,13 +14,16 @@ from PIL import Image
 from pypdf import PdfWriter
 
 from mineru_md.cli import build_parser, main
-from mineru_md.config import AppConfig
+from mineru_md.config import VALID_BACKENDS, AppConfig
 from mineru_md.extract import (
     BookManifest,
     ChapterSpec,
     ColabAuthStatus,
     ColabRemoteResult,
     ConsolidateResult,
+    ModalAuthStatus,
+    ModalRemoteResult,
+    ModalRunnerError,
 )
 from mineru_md.html import (
     KaTeXBatchRenderer,
@@ -1523,4 +1526,400 @@ def test_book_run_mid_batch_colab_failure_writes_json_report(
     assert rep["ok"] is False
     assert len(rep["chapters"]) == 2
     assert all(ch["status"] == "failed" for ch in rep["chapters"])
+
+
+# ---------------------------------------------------------------------------
+# 6. Modal Serverless L4 CLI, Config, Doctor & Book Pipeline wiring tests
+# ---------------------------------------------------------------------------
+
+def test_parser_modal_subcommands_and_backend_flags() -> None:
+    parser = build_parser()
+
+    assert "modal" in VALID_BACKENDS
+
+    # modal status / deploy / run
+    ns_st = parser.parse_args(["modal", "status", "--check-deployed", "--json", "--modal-app", "custom-app"])
+    assert ns_st.command == "modal" and ns_st.modal_command == "status"
+    assert ns_st.check_deployed is True and ns_st.json_stdout is True and ns_st.modal_app == "custom-app"
+
+    ns_dep = parser.parse_args(["modal", "deploy", "--worker", "modal_app/mineru_worker.py", "--timeout", "600"])
+    assert ns_dep.command == "modal" and ns_dep.modal_command == "deploy"
+    assert ns_dep.worker == "modal_app/mineru_worker.py" and ns_dep.timeout == 600
+
+    ns_run = parser.parse_args([
+        "modal", "run", "ch1.pdf", "ch2.pdf", "-o", "out",
+        "--tier", "standard", "--lang", "en", "--pages-per-split", "25",
+        "--max-parallel", "3", "--no-resume", "--modal-app", "my-modal-app",
+    ])
+    assert ns_run.command == "modal" and ns_run.modal_command == "run"
+    assert ns_run.inputs == ["ch1.pdf", "ch2.pdf"] and ns_run.max_parallel == 3
+    assert ns_run.pages_per_split == 25 and ns_run.no_resume is True and ns_run.modal_app == "my-modal-app"
+
+    # convert / pipeline / book run with --backend modal
+    ns_conv = parser.parse_args([
+        "convert", "ch1.pdf", "--backend", "modal", "--tier", "standard",
+        "--modal-app", "app-x", "--modal-max-parallel", "2",
+    ])
+    assert ns_conv.backend == "modal" and ns_conv.modal_app == "app-x" and ns_conv.modal_max_parallel == 2
+
+    ns_pipe = parser.parse_args([
+        "pipeline", "ch1.pdf", "--backend", "modal", "--tier", "flash",
+        "--modal-app", "app-y", "--modal-max-parallel", "4", "--dry-run",
+    ])
+    assert ns_pipe.backend == "modal" and ns_pipe.modal_app == "app-y" and ns_pipe.modal_max_parallel == 4
+
+    ns_book = parser.parse_args([
+        "book", "run", "book.pdf", "-o", "out", "--backend", "modal",
+        "--tier", "standard", "--modal-app", "app-z", "--modal-max-parallel", "4", "--dry-run",
+    ])
+    assert ns_book.backend == "modal" and ns_book.modal_app == "app-z" and ns_book.modal_max_parallel == 4
+
+
+def test_config_modal_env_loading_no_mutation_and_redaction(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import os
+
+    token_id = "ak-test-modal-id-987654321"
+    token_secret = "as-test-modal-secret-123456789"
+    for var in (
+        "MODAL_TOKEN_ID",
+        "MODAL_TOKEN_SECRET",
+        "MODAL_APP_NAME",
+        "MODAL_FUNCTION_NAME",
+        "MODAL_MAX_PARALLEL",
+    ):
+        monkeypatch.delenv(var, raising=False)
+
+    (tmp_path / ".env").write_text(
+        f"MODAL_TOKEN_ID={token_id}\n"
+        f"MODAL_TOKEN_SECRET={token_secret}\n"
+        "MODAL_APP_NAME=custom-modal-app\n"
+        "MODAL_FUNCTION_NAME=custom_parse_fn\n"
+        "MODAL_MAX_PARALLEL=3\n"
+        "MINERU_BACKEND=modal\n",
+        encoding="utf-8",
+    )
+
+    cfg = AppConfig.load(load_dotenv_files=True, cwd=tmp_path)
+    # Must NOT mutate global os.environ
+    assert "MODAL_TOKEN_ID" not in os.environ
+    assert "MODAL_TOKEN_SECRET" not in os.environ
+
+    assert cfg.mineru.backend == "modal"
+    assert cfg.modal.token_id == token_id
+    assert cfg.modal.token_secret == token_secret
+    assert cfg.modal.app_name == "custom-modal-app"
+    assert cfg.modal.function_name == "custom_parse_fn"
+    assert cfg.modal.max_parallel == 3
+
+    # Neither repr() nor redacted to_dict() may leak raw tokens
+    assert token_id not in repr(cfg)
+    assert token_secret not in repr(cfg)
+    dumped = json.dumps(cfg.to_dict(redact_secrets=True))
+    assert token_id not in dumped
+    assert token_secret not in dumped
+    assert cfg.to_dict(redact_secrets=True)["modal"]["app_name"] == "custom-modal-app"
+
+
+def test_doctor_modal_check_redacts_tokens(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from mineru_md.doctor import run_doctor
+
+    tok_id = "ak-doctor-secret-id-99999"
+    tok_sec = "as-doctor-secret-val-88888"
+    cfg = AppConfig.load(
+        env={
+            "MINERU_BACKEND": "modal",
+            "MODAL_TOKEN_ID": tok_id,
+            "MODAL_TOKEN_SECRET": tok_sec,
+            "DEEPSEEK_API_KEY": "sk-ds-doctor-test",
+            "MINERU_KATEX_DIR": str(tmp_path / "katex"),
+        },
+        load_dotenv_files=False,
+    )
+
+    monkeypatch.setattr(
+        "mineru_md.doctor.discover_js_runtime",
+        lambda preferred=None: {"kind": "node", "path": "node", "version": "v22.0.0", "npm_path": None},
+    )
+    monkeypatch.setattr("mineru_md.doctor.probe_gpu_vram", lambda: None)
+    monkeypatch.setattr("mineru_md.extract.colab.find_colab_cli", lambda: None)
+    monkeypatch.setattr(
+        "mineru_md.extract.colab.check_colab_auth",
+        lambda bin_path=None, **kw: ColabAuthStatus(installed=False, logged_in=False),
+    )
+    monkeypatch.setattr(
+        "mineru_md.extract.modal_backend.check_modal_status",
+        lambda **kw: ModalAuthStatus(
+            sdk_installed=True,
+            sdk_version="0.73.1",
+            auth_source="env",
+            has_token_id=True,
+            has_token_secret=True,
+            app_name="mineru-pdf-markdown",
+            function_name="parse_pdf_part",
+        ),
+    )
+
+    report = run_doctor(check_network=False, install_katex=False, config=cfg)
+    by_name = {c.name: c for c in report.checks}
+    assert "modal" in by_name
+    assert by_name["modal"].status == "ok"
+    assert by_name["modal"].details["sdk_installed"] is True
+    assert by_name["modal"].details["auth_source"] == "env"
+    assert by_name["api-keys"].details["configured"]["MODAL_TOKEN_ID"] is True
+    assert by_name["api-keys"].details["configured"]["MODAL_TOKEN_SECRET"] is True
+
+    serialized = json.dumps(report.to_dict())
+    assert tok_id not in serialized
+    assert tok_sec not in serialized
+    assert "sk-ds-doctor-test" not in serialized
+
+
+def test_cli_modal_status_deploy_run_and_error_handling(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    tok_id = "ak-cli-no-leak-11111"
+    tok_sec = "as-cli-no-leak-22222"
+    isolated_cfg = AppConfig.load(
+        env={"MODAL_TOKEN_ID": tok_id, "MODAL_TOKEN_SECRET": tok_sec},
+        load_dotenv_files=False,
+    )
+    monkeypatch.setattr("mineru_md.cli._load_cfg", lambda args, overrides=None: isolated_cfg)
+
+    # 1. modal status --check-deployed --json (rc=0, tokens never printed)
+    monkeypatch.setattr(
+        "mineru_md.cli.check_modal_status",
+        lambda **kw: ModalAuthStatus(
+            sdk_installed=True,
+            sdk_version="0.73.5",
+            auth_source="env",
+            has_token_id=True,
+            has_token_secret=True,
+            app_name=kw.get("app_name", "mineru-pdf-markdown"),
+            function_name="parse_pdf_part",
+            deployed=True if kw.get("check_deployed") else None,
+            detail="Deployed Modal function mineru-pdf-markdown/parse_pdf_part is reachable.",
+        ),
+    )
+    rc_st = main(["--no-color", "modal", "status", "--check-deployed", "--json"])
+    assert rc_st == 0
+    out_txt = capsys.readouterr().out
+    assert tok_id not in out_txt and tok_sec not in out_txt
+    st_json = json.loads(out_txt)
+    assert st_json["sdk_installed"] is True
+    assert st_json["authenticated"] is True
+    assert st_json["deployed"] is True
+
+    # 2. modal deploy (mocked -> rc=0)
+    dep_calls = {}
+
+    def _fake_deploy(worker_path=None, token_id=None, token_secret=None, timeout=900):
+        dep_calls["worker_path"] = worker_path
+        dep_calls["timeout"] = timeout
+        return True, "App mineru-pdf-markdown deployed."
+
+    monkeypatch.setattr("mineru_md.cli.deploy_modal_worker", _fake_deploy)
+    fake_worker = tmp_path / "worker.py"
+    fake_worker.write_text("# dummy", encoding="utf-8")
+    assert main(["--no-color", "modal", "deploy", "--worker", str(fake_worker)]) == 0
+    assert dep_calls["worker_path"] == fake_worker.resolve()
+
+    # 3. modal run (mocked -> rc=0 + JSON report)
+    pdf_dir = tmp_path / "modal_pdfs"
+    p1 = _make_outlined_book_pdf(pdf_dir / "ch01.pdf")
+    p2 = _make_outlined_book_pdf(pdf_dir / "ch02.pdf")
+    out_dir = tmp_path / "modal_out"
+    captured = {}
+
+    def _fake_modal_run(pdf_paths, dest_dir, opts=None, *, progress_cb=None):
+        captured["pdf_paths"] = list(pdf_paths)
+        captured["opts"] = opts
+        items = []
+        for p in pdf_paths:
+            d = dest_dir / p.stem
+            d.mkdir(parents=True, exist_ok=True)
+            md = d / f"{p.stem}.md"
+            md.write_text(f"# {p.stem}\n", encoding="utf-8")
+            items.append((
+                p,
+                ConsolidateResult(
+                    output_dir=d,
+                    markdown_files=[md],
+                    merged_markdown=md,
+                    images_dir=d / "images",
+                    parts_count=1,
+                    images_total=1,
+                    images_unique=1,
+                    images_deduplicated=0,
+                ),
+            ))
+        return ModalRemoteResult(
+            app_name=opts.app_name,
+            function_name=opts.function_name,
+            tier=opts.tier,
+            items=items,
+            elapsed_seconds=1.1,
+        )
+
+    monkeypatch.setattr("mineru_md.cli.run_mineru_on_modal", _fake_modal_run)
+    run_report = tmp_path / "modal_run.json"
+    rc_run = main([
+        "--no-color", "modal", "run", str(pdf_dir), "-o", str(out_dir),
+        "--tier", "standard", "--lang", "en", "--pages-per-split", "25",
+        "--max-parallel", "3", "--modal-app", "custom-modal", "--json-report", str(run_report),
+    ])
+    assert rc_run == 0
+    assert captured["pdf_paths"] == [p1.resolve(), p2.resolve()]
+    assert captured["opts"].max_parallel == 3
+    assert captured["opts"].app_name == "custom-modal"
+    assert len(json.loads(run_report.read_text(encoding="utf-8"))["items"]) == 2
+
+    # 4. ModalRunnerError caught cleanly by main() -> exit code 1
+    def _boom_modal(*args, **kwargs):
+        raise ModalRunnerError("Simulated Modal auth failure")
+
+    monkeypatch.setattr("mineru_md.cli.run_mineru_on_modal", _boom_modal)
+    assert main(["--no-color", "modal", "run", str(p1), "-o", str(out_dir)]) == 1
+
+
+def test_book_run_modal_dry_run_parallel_and_partial_salvage(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    book_pdf = _make_outlined_book_pdf(tmp_path / "ddca_modal.pdf")
+
+    # 1. Dry-run must NOT create output dir or call Modal
+    dry_out = tmp_path / "dry_modal_book"
+    dry_json = tmp_path / "dry_modal.json"
+    rc_dry = main([
+        "--no-color", "book", "run", str(book_pdf), "-o", str(dry_out),
+        "--chapters", "1-2", "--no-appendix",
+        "--backend", "modal", "--tier", "standard",
+        "--modal-app", "my-l4-app", "--modal-max-parallel", "4",
+        "--dry-run", "--json-report", str(dry_json),
+    ])
+    assert rc_dry == 0
+    assert not dry_out.exists()
+    dry_data = json.loads(dry_json.read_text(encoding="utf-8"))
+    assert dry_data["dry_run"] is True
+    assert "modal (L4/standard, app=my-l4-app, max_parallel=4)" in dry_data["chapters"][0]["message"]
+
+    # 2. Live mocked parallel Modal run across 2 chapters
+    live_out = tmp_path / "live_modal_book"
+    modal_calls = []
+
+    def _fake_batch_modal(pdf_paths, dest_dir, opts=None, *, progress_cb=None):
+        modal_calls.append((list(pdf_paths), opts.app_name, opts.max_parallel, opts.tier))
+        items = []
+        for p in pdf_paths:
+            d = dest_dir / p.stem
+            d.mkdir(parents=True, exist_ok=True)
+            _make_png(d / "images" / "fig_1_1.png", size=(480, 300))
+            md = d / f"{p.stem}.md"
+            md.write_text(
+                f"# {p.stem}\n\n"
+                "Giới thiệu mạch logic CMOS với $V_{DD} = 1.2\\text{ V}$.\n\n"
+                "![](images/fig_1_1.png)\n\n"
+                "Hình 1.1: Sơ đồ minh họa.\n",
+                encoding="utf-8",
+            )
+            items.append((
+                p,
+                ConsolidateResult(
+                    output_dir=d,
+                    markdown_files=[md],
+                    merged_markdown=md,
+                    images_dir=d / "images",
+                    parts_count=1,
+                    images_total=1,
+                    images_unique=1,
+                    images_deduplicated=0,
+                ),
+            ))
+        return ModalRemoteResult(
+            app_name=opts.app_name,
+            function_name=opts.function_name,
+            tier=opts.tier,
+            items=items,
+            elapsed_seconds=1.5,
+        )
+
+    monkeypatch.setattr("mineru_md.pipeline.run_mineru_on_modal", _fake_batch_modal)
+
+    res = run_book_pipeline(
+        BookPipelineOptions(
+            pdf_path=book_pdf,
+            output_dir=live_out,
+            chapters_spec="1-2",
+            include_appendix=False,
+            backend="modal",
+            modal_app="my-l4-app",
+            modal_max_parallel=4,
+            tier="standard",
+            from_stage="convert",
+            to_stage="polish",
+            skip_stages=["translate"],
+        )
+    )
+    assert res.ok is True
+    assert len(modal_calls) == 1
+    assert len(modal_calls[0][0]) == 2
+    assert modal_calls[0][1] == "my-l4-app"
+    assert modal_calls[0][2] == 4
+    assert res.modal_app_name == "my-l4-app"
+    assert all(ch.status == "done" for ch in res.chapters)
+
+    # 3. Partial mid-batch ModalRunnerError salvages chapter 1 (.done) and writes JSON report
+    salvage_out = tmp_path / "salvage_modal_book"
+    salvage_report = tmp_path / "salvage_modal.json"
+
+    def _partial_fail_modal(pdf_paths, dest_dir, opts=None, *, progress_cb=None):
+        p_ok = pdf_paths[0]
+        p_bad = pdf_paths[1]
+        d_ok = dest_dir / p_ok.stem
+        d_ok.mkdir(parents=True, exist_ok=True)
+        md_ok = d_ok / f"{p_ok.stem}.md"
+        md_ok.write_text("# Chapter 1 Salvaged\n\nNội dung đã lưu.\n", encoding="utf-8")
+        (d_ok / ".done").write_text("{}", encoding="utf-8")
+        con_ok = ConsolidateResult(
+            output_dir=d_ok,
+            markdown_files=[md_ok],
+            merged_markdown=md_ok,
+            images_dir=d_ok / "images",
+            parts_count=1,
+            images_total=0,
+            images_unique=0,
+            images_deduplicated=0,
+        )
+        partial = ModalRemoteResult(
+            app_name=opts.app_name,
+            function_name=opts.function_name,
+            tier=opts.tier,
+            items=[(p_ok, con_ok)],
+            failed_items=[(p_bad, "RuntimeError: L4 container timeout")],
+            elapsed_seconds=2.0,
+        )
+        raise ModalRunnerError("1/2 failed", partial_result=partial)
+
+    monkeypatch.setattr("mineru_md.pipeline.run_mineru_on_modal", _partial_fail_modal)
+    res_partial = run_book_pipeline(
+        BookPipelineOptions(
+            pdf_path=book_pdf,
+            output_dir=salvage_out,
+            chapters_spec="1-2",
+            include_appendix=False,
+            backend="modal",
+            from_stage="convert",
+            to_stage="convert",
+            json_report=salvage_report,
+        )
+    )
+    assert res_partial.ok is False
+    assert salvage_report.is_file()
+    assert res_partial.chapters[0].status == "done"
+    assert res_partial.chapters[1].status == "failed"
+    assert "L4 container timeout" in res_partial.chapters[1].errors[0]
+
 

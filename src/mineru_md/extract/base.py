@@ -140,8 +140,13 @@ class ExtractionBackend(ABC):
         """Extract ``pdf_path`` into ``out_dir`` and return an :class:`ExtractResult`."""
 
 
-def get_backend(name: str, config: Optional[AppConfig] = None) -> ExtractionBackend:
-    """Instantiate an extraction backend by name (``cloud``, ``local``, or ``colab``)."""
+def get_backend(
+    name: str,
+    config: Optional[AppConfig] = None,
+    *,
+    modal_opts: Optional[Any] = None,
+) -> ExtractionBackend:
+    """Instantiate an extraction backend by name (``cloud``, ``local``, ``colab``, or ``modal``)."""
     cfg = config or AppConfig.load()
     key = (name or cfg.mineru.backend or "cloud").strip().lower()
 
@@ -157,9 +162,13 @@ def get_backend(name: str, config: Optional[AppConfig] = None) -> ExtractionBack
         from mineru_md.extract.colab import ColabExtractionBackend
 
         return ColabExtractionBackend(cfg)
+    if key in ("modal", "modal-l4", "serverless"):
+        from mineru_md.extract.modal_backend import ModalExtractionBackend
+
+        return ModalExtractionBackend(cfg, modal_opts=modal_opts)
 
     raise ValueError(
-        f"Unknown extraction backend {name!r}. Expected one of: 'cloud', 'local', 'colab'."
+        f"Unknown extraction backend {name!r}. Expected one of: 'cloud', 'local', 'colab', 'modal'."
     )
 
 

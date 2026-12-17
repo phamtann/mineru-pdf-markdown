@@ -3,12 +3,12 @@ name: book-autopilot
 description: >-
   Full-lifecycle single-input orchestrator for mineru-pdf-markdown on Antigravity.
   Use when the user gives a textbook PDF path, book folder, chapter Markdown, or
-  failing HTML/MD file and asks to plan/split chapters, run Colab GPU extraction
-  and DeepSeek translation, polish chapters into Obsidian + offline MathML HTML
-  (delegating Stage 3-4 chapter polish to sibling skill textbook-polish-html),
-  rebuild book index.html, publish clean deliverables to an Obsidian vault,
-  repair failed verification gates, process a single paper PDF, or recover the
-  environment after a Windows reinstall.
+  failing HTML/MD file and asks to plan/split chapters, run Modal Serverless L4
+  or Colab GPU extraction and DeepSeek translation, polish chapters into Obsidian
+  + offline MathML HTML (delegating Stage 3-4 chapter polish to sibling skill
+  textbook-polish-html), rebuild book index.html, publish clean deliverables to an
+  Obsidian vault, repair failed verification gates, process a single paper PDF, or
+  recover the environment after a Windows reinstall.
 ---
 
 # Book Autopilot Orchestrator (`mineru-pdf-markdown`)
@@ -27,12 +27,17 @@ $CLI = if (Test-Path ".\.venv\Scripts\mineru-md.exe") { ".\.venv\Scripts\mineru-
 ## Hard Safety & Reliability Guardrails (NEVER Violate)
 
 1. **Secrets Hygiene**: NEVER read, print, or commit `.env` or any API key/token.
-2. **Approval Before Spend**: ALWAYS present the `book plan` table (and `--dry-run` estimate) and **STOP for explicit user confirmation** before running `book split`, launching any Google Colab GPU VM, or calling paid LLM APIs (`translate`, `--llm-toc`).
-3. **Zero Leaked Colab Compute Units**:
-   - Run `& $CLI colab status` **before** and **after** every Colab run and confirm `Active VMs: 0`.
-   - NEVER pass `--keep-session` unless the user explicitly asks for it.
-   - **Strict GPU Provisioning Policy**: **ALWAYS use `--gpu L4`**; NEVER downgrade to `--gpu T4`. On transient HTTP 503 / capacity unavailable errors, `mineru-md` automatically waits 60s (`--provision-retry-interval 60`) and retries indefinitely until L4 is allocated (or pass `--fallback-gpu A100` to allow A100 fallback).
-   - Keep resume enabled by default (only pass `--no-resume` when the user explicitly asks to re-run from scratch).
+2. **Approval Before Spend**: ALWAYS present the `book plan` table (and `--dry-run` estimate) and **STOP for explicit user confirmation** before running `book split`, deploying/invoking Modal Serverless L4 (`--backend modal`), launching any Google Colab GPU VM (`--backend colab`), or calling paid LLM APIs (`translate`, `--llm-toc`).
+3. **Zero Leaked GPU Spend (Modal & Colab)**:
+   - **Modal Serverless L4 (Recommended Fast Parallel Stage 1)**:
+     - Pre-flight: `& $CLI modal status --check-deployed` (verify SDK installed, auth configured via `MODAL_TOKEN_ID`/`MODAL_TOKEN_SECRET` in `.env` or `~/.modal.toml`, and `mineru-pdf-markdown` deployed; 1-time setup is `uv sync --extra modal` + `& $CLI modal deploy`).
+     - **$30/mo Starter Credit & 3 Mandatory Cost Rules**: (1) ALWAYS use `@app.function` (`mineru_worker.py`) — NEVER Modal Sandbox; (2) NEVER pass `region=` (avoids regional surcharge); (3) advise the user to set a monthly Spend Limit in the Modal Dashboard. Containers auto-scale to 0 (`scaledown_window=90s`), so idle cost is `$0`.
+     - Use `--modal-max-parallel 4` (Starter-safe) and keep `.done` resume enabled (compatible with Colab `.done` markers).
+   - **Google Colab GPU (Fallback / Alternative)**:
+     - Run `& $CLI colab status` **before** and **after** every Colab run and confirm `Active VMs: 0`.
+     - NEVER pass `--keep-session` unless the user explicitly asks for it.
+     - **Strict GPU Provisioning Policy**: **ALWAYS use `--gpu L4`**; NEVER downgrade to `--gpu T4`. On transient HTTP 503 / capacity unavailable errors, `mineru-md` automatically waits 60s (`--provision-retry-interval 60`) and retries indefinitely until L4 is allocated (or pass `--fallback-gpu A100` to allow A100 fallback).
+     - Keep resume enabled by default (only pass `--no-resume` when the user explicitly asks to re-run from scratch).
 4. **Zero Obsidian Vault Pollution**:
    - NEVER write `node_modules/`, `*.json` reports, `.ipynb`, or `.pipeline_state.json` inside an Obsidian vault. Always write `--json-report` to `$env:TEMP` (or scratch outside the vault), keep KaTeX in `%LOCALAPPDATA%\mineru-pdf-markdown\katex`, and pass `--state-dir "$env:TEMP\mineru_state"` if needed.
 5. **No Redundant LLM Polish**: NEVER pass `--llm` to `polish` during interactive Stage 3 edits — edit directly with `edit_file`.
@@ -68,7 +73,20 @@ Never ask the user to repeat paths or metadata that already exist on disk:
    & $CLI book split --manifest "<work_dir>\book_manifest.json" -o "<work_dir>\pdfs" --chapters <spec> --no-appendix
    ```
 
-### B. Extract on Colab GPU & Translate with DeepSeek (Stages 1–2)
+### B. Extract on Modal Serverless L4 (Recommended) or Colab GPU + Translate with DeepSeek (Stages 1–2)
+
+**Option 1 — Modal Serverless L4 (Recommended: fast parallel L4, no Colab 503 queue, $30/mo Starter credit):**
+1. Pre-flight: `& $CLI modal status --check-deployed` (if not deployed yet, ask user and run 1-time `& $CLI modal deploy` after `uv sync --extra modal` and setting `MODAL_TOKEN_ID`/`MODAL_TOKEN_SECRET` in `.env`).
+2. Preview without side effects and confirm with user:
+   ```powershell
+   & $CLI book run --manifest "<work_dir>\book_manifest.json" -o "<work_dir>" `
+     --chapters <spec> --no-appendix `
+     --backend modal --tier standard --modal-max-parallel 4 `
+     --provider deepseek --workers 8 --domain <domain> --to translate --dry-run
+   ```
+3. Execute live run (remove `--dry-run`). Modal fans out up to 4 L4 containers in parallel, writes `.done` per chapter immediately (compatible with Colab `.done` markers), and auto-scales containers to 0 after 90s idle.
+
+**Option 2 — Google Colab GPU (Alternative: 1 shared L4 VM with 60s retry / A100 fallback):**
 1. Pre-flight: `& $CLI colab status` (verify `Authenticated: YES`, sufficient CU, `Active VMs: 0`).
 2. Preview without side effects and confirm with user:
    ```powershell
@@ -104,25 +122,31 @@ Never ask the user to repeat paths or metadata that already exist on disk:
 2. Inspect every `passed: false` check, fix root causes in `<chapter.md>` with `edit_file` (never summarize/drop content), rebuild HTML via `build-html --offline-strict` if needed, and re-run until both gates exit `0`.
 
 ### F. Single PDF / Technical Paper End-to-End
-1. Pre-flight (`& $CLI colab status` if using Colab).
+1. Pre-flight (`& $CLI modal status --check-deployed` for Modal, or `& $CLI colab status` for Colab).
 2. Run Stages 1–2:
    ```powershell
+   # Recommended (Modal Serverless L4):
+   & $CLI pipeline "<paper.pdf>" -o ".\work\<slug>" `
+     --backend modal --tier standard --modal-max-parallel 4 `
+     --provider deepseek --workers 8 --domain <domain> --to translate --fail-fast
+
+   # Alternative (Colab L4 or MinerU Cloud):
    & $CLI pipeline "<paper.pdf>" -o ".\work\<slug>" `
      --backend colab --colab-remote --gpu L4 --tier standard `
      --provider deepseek --workers 8 --domain <domain> --to translate --fail-fast
    ```
    *(Or `--backend cloud` if the user prefers MinerU Cloud API.)*
-3. Post-flight `& $CLI colab status` (`Active VMs: 0`), then finish Stage 3–4 with Playbook C.
+3. Post-flight `& $CLI colab status` (`Active VMs: 0` if Colab was used), then finish Stage 3–4 with Playbook C.
 
 ### G. Post-Windows-Reinstall Environment Recovery
-1. Run automated checks/installs (NO `.env` reads, NO Colab VM launches):
+1. Run automated checks/installs (NO `.env` reads, NO Modal deploy / Colab VM launches):
    ```powershell
-   uv sync --extra dev --extra colab
+   uv sync --extra dev --extra colab --extra modal
    uv lock --check --offline --no-cache
    & $CLI doctor --install-katex
    .\.venv\Scripts\pytest.exe -v
    ```
-2. Report results concisely plus the 3 manual steps for the user: (1) restore `.env`, (2) run `.\.venv\Scripts\colab.exe usage` for OAuth2 login, and (3) copy `assets\obsidian\textbook-layout.css` to `<vault>\.obsidian\snippets\textbook-layout.css`.
+2. Report results concisely plus the manual steps for the user: (1) restore `.env` (including `DEEPSEEK_API_KEY` and `MODAL_TOKEN_ID`/`MODAL_TOKEN_SECRET`), (2) run `& $CLI modal deploy` once if Modal app isn't deployed yet (and optionally `.\.venv\Scripts\colab.exe usage` for Colab OAuth2), and (3) copy `assets\obsidian\textbook-layout.css` to `<vault>\.obsidian\snippets\textbook-layout.css`.
 
 ### H. Clean Publish to Obsidian Vault (`<vault-dir>\Sách\<Category>\<Book Title>\`)
 1. **Precondition**: ONLY run after ALL selected chapters in `.\work\<slug>` have passed **both** `verify-md` (exit `0`) AND `verify-html --md --offline-strict` (exit `0`).

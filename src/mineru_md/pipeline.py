@@ -31,10 +31,12 @@ from mineru_md.extract import (
     ColabRunOptions,
     ConsolidateOptions,
     ExtractOptions,
+    ModalRunOptions,
     get_backend,
     ingest_colab_output,
     plan_book_chapters,
     run_mineru_on_colab,
+    run_mineru_on_modal,
     split_book_from_manifest,
 )
 from mineru_md.html import HtmlBuildOptions, KaTeXBatchRenderer, build_html
@@ -158,6 +160,13 @@ def _make_colab_run_options(**kwargs: Any) -> ColabRunOptions:
     return ColabRunOptions(**filtered)
 
 
+def _make_modal_run_options(**kwargs: Any) -> ModalRunOptions:
+    """Construct :class:`ModalRunOptions` forwarding only supported fields."""
+    valid_names = {f.name for f in dataclass_fields(ModalRunOptions)}
+    filtered = {k: v for k, v in kwargs.items() if k in valid_names}
+    return ModalRunOptions(**filtered)
+
+
 def _call_verify_html(
     html_path: Path,
     *,
@@ -277,6 +286,10 @@ class PipelineOptions:
     colab_tier: Optional[str] = None
     colab_session: Optional[str] = None
     colab_keep_session: bool = False
+    modal_app: Optional[str] = None
+    modal_function: Optional[str] = None
+    modal_tier: Optional[str] = None
+    modal_max_parallel: Optional[int] = None
 
     # Stage 2: translate
     provider: Optional[str] = None
@@ -641,8 +654,21 @@ def run_pipeline(
                 if opts.from_colab_zip:
                     msg = f"Would ingest Colab output from {opts.from_colab_zip}"
                 else:
-                    backend_name = opts.backend or cfg.mineru.backend
-                    msg = f"Would extract PDF via '{backend_name}' backend"
+                    backend_name = (opts.backend or cfg.mineru.backend or "cloud").strip().lower()
+                    if backend_name == "modal":
+                        eff_app = opts.modal_app or cfg.modal.app_name
+                        eff_tier = opts.modal_tier or opts.colab_tier or cfg.modal.tier
+                        eff_par = (
+                            opts.modal_max_parallel
+                            if opts.modal_max_parallel is not None
+                            else cfg.modal.max_parallel
+                        )
+                        msg = (
+                            f"Would extract PDF via 'modal' backend "
+                            f"(L4/{eff_tier}, app={eff_app}, max_parallel={eff_par})"
+                        )
+                    else:
+                        msg = f"Would extract PDF via '{backend_name}' backend"
             elif stage == "translate":
                 active_md = Path(artifacts["active_md"]) if artifacts["active_md"] else None
                 eff_target_lang = opts.target_lang or cfg.llm.target_lang or "Vietnamese"
@@ -860,7 +886,7 @@ def _execute_stage(
         if input_path is None or not input_path.is_file():
             raise FileNotFoundError(f"Input PDF not found: {input_path}")
 
-        backend_name = opts.backend or cfg.mineru.backend or "cloud"
+        backend_name = (opts.backend or cfg.mineru.backend or "cloud").strip().lower()
         cli_overrides: Dict[str, Any] = {"backend": backend_name}
         if opts.mineru_api_key:
             cli_overrides["api_key"] = opts.mineru_api_key
@@ -870,6 +896,14 @@ def _execute_stage(
             cli_overrides["local_url"] = opts.local_url
         if opts.local_mode:
             cli_overrides["local_mode"] = opts.local_mode
+        if opts.modal_app:
+            cli_overrides["modal_app"] = opts.modal_app
+        if opts.modal_function:
+            cli_overrides["modal_function_name"] = opts.modal_function
+        if opts.modal_max_parallel is not None:
+            cli_overrides["modal_max_parallel"] = opts.modal_max_parallel
+        if opts.modal_tier:
+            cli_overrides["modal_tier"] = opts.modal_tier
         eff_config_file = opts.config_file or cfg.config_path
         eff_cfg = (
             AppConfig.load(config_file=eff_config_file, cli_overrides=cli_overrides)
@@ -878,6 +912,7 @@ def _execute_stage(
         )
         backend = get_backend(backend_name, eff_cfg)
         is_colab_remote = backend_name == "colab" and opts.colab_remote
+        is_modal = backend_name == "modal"
         ex_extra: Dict[str, Any] = {}
         if is_colab_remote:
             ex_extra.update(
@@ -893,10 +928,28 @@ def _execute_stage(
                     "resume": not opts.no_resume,
                 }
             )
+        elif is_modal:
+            ex_extra.update(
+                {
+                    "app_name": opts.modal_app or eff_cfg.modal.app_name,
+                    "function_name": opts.modal_function or eff_cfg.modal.function_name,
+                    "tier": opts.modal_tier or opts.colab_tier or opts.local_mode or eff_cfg.modal.tier or "standard",
+                    "max_parallel": opts.modal_max_parallel
+                    if opts.modal_max_parallel is not None
+                    else eff_cfg.modal.max_parallel,
+                    "resume": not opts.no_resume,
+                    "token_id": eff_cfg.modal.token_id or None,
+                    "token_secret": eff_cfg.modal.token_secret or None,
+                }
+            )
         eff_pages_per_split = (
             opts.pages_per_split
             if opts.pages_per_split is not None
-            else (25 if is_colab_remote else eff_cfg.mineru.pages_per_split)
+            else (
+                25
+                if is_colab_remote
+                else (eff_cfg.modal.pages_per_split if is_modal else eff_cfg.mineru.pages_per_split)
+            )
         )
         eff_timeout = (
             opts.timeout
@@ -1226,6 +1279,9 @@ class BookPipelineOptions:
     tier: str = "standard"
     session_name: Optional[str] = None
     keep_session: bool = False
+    modal_app: Optional[str] = None
+    modal_function: Optional[str] = None
+    modal_max_parallel: Optional[int] = None
     pages_per_split: Optional[int] = None
     merge: bool = True
     mineru_model: Optional[str] = None
@@ -1335,6 +1391,7 @@ class BookPipelineResult:
     index_html_path: Optional[Path] = None
     colab_session_name: Optional[str] = None
     colab_session_stopped: Optional[bool] = None
+    modal_app_name: Optional[str] = None
     total_duration_seconds: float = 0.0
     warnings: List[str] = field(default_factory=list)
     json_report_path: Optional[Path] = None
@@ -1353,6 +1410,7 @@ class BookPipelineResult:
             "index_html_path": str(self.index_html_path) if self.index_html_path else None,
             "colab_session_name": self.colab_session_name,
             "colab_session_stopped": self.colab_session_stopped,
+            "modal_app_name": self.modal_app_name,
             "total_duration_seconds": round(self.total_duration_seconds, 3),
             "warnings": list(self.warnings),
             "json_report_path": str(self.json_report_path) if self.json_report_path else None,
@@ -1427,6 +1485,8 @@ def render_book_pipeline_summary(
     if result.colab_session_name:
         stopped_txt = "stopped" if result.colab_session_stopped else "kept-alive"
         extra_bits.append(f"Colab: {rich_escape(result.colab_session_name)} ({stopped_txt})")
+    if result.modal_app_name:
+        extra_bits.append(f"Modal: {rich_escape(result.modal_app_name)} (L4)")
     if result.index_html_path:
         extra_bits.append(f"Index: {rich_escape(str(result.index_html_path))}")
     c.print(" | ".join(extra_bits))
@@ -2070,6 +2130,10 @@ def _build_chapter_pipeline_options(
         colab_tier=opts.tier,
         colab_session=opts.session_name,
         colab_keep_session=opts.keep_session,
+        modal_app=opts.modal_app,
+        modal_function=opts.modal_function,
+        modal_tier=opts.tier,
+        modal_max_parallel=opts.modal_max_parallel,
         provider=opts.provider,
         model=opts.model,
         target_lang=opts.target_lang,
@@ -2218,6 +2282,11 @@ def run_book_pipeline(
         and backend_name == "colab"
         and opts.colab_remote
     )
+    use_batch_modal = (
+        from_idx <= PIPELINE_STAGES.index("convert") <= to_idx
+        and "convert" not in skips
+        and backend_name == "modal"
+    )
 
     warnings: List[str] = list(manifest.warnings)
 
@@ -2227,11 +2296,18 @@ def run_book_pipeline(
             s for i, s in enumerate(PIPELINE_STAGES) if from_idx <= i <= to_idx and s not in skips
         ]
         gpu_desc = f"{opts.gpu}->{opts.fallback_gpu}" if opts.fallback_gpu else opts.gpu
-        backend_desc = (
-            f"colab-remote ({gpu_desc}/{opts.tier}, 1 shared VM)"
-            if use_shared_colab
-            else backend_name
-        )
+        if use_shared_colab:
+            backend_desc = f"colab-remote ({gpu_desc}/{opts.tier}, 1 shared VM)"
+        elif use_batch_modal:
+            eff_modal_app = opts.modal_app or cfg.modal.app_name
+            eff_modal_par = (
+                opts.modal_max_parallel
+                if opts.modal_max_parallel is not None
+                else cfg.modal.max_parallel
+            )
+            backend_desc = f"modal (L4/{opts.tier}, app={eff_modal_app}, max_parallel={eff_modal_par})"
+        else:
+            backend_desc = backend_name
         dry_outcomes: List[ChapterPipelineOutcome] = []
         for ch in selected:
             ch_dir = chapters_root / ch.slug
@@ -2285,12 +2361,14 @@ def run_book_pipeline(
             )
             chapter_pdf_map = {ch.slug: pdf_p for ch, pdf_p in split_pairs}
 
-    # Optional single shared Colab GPU session for ALL selected chapters
-    colab_raw_by_slug: Dict[str, Path] = {}
+    # Optional batch Stage 1 extraction (shared Colab GPU VM OR parallel Modal Serverless L4)
+    batch_raw_by_slug: Dict[str, Path] = {}
     colab_session_name: Optional[str] = None
     colab_session_stopped: Optional[bool] = None
     colab_gpu_actual: str = opts.gpu
-    colab_batch_error: Optional[str] = None
+    modal_app_actual: Optional[str] = None
+    batch_error: Optional[str] = None
+    batch_errors_by_slug: Dict[str, str] = {}
     overall_ok = True
 
     if use_shared_colab:
@@ -2322,11 +2400,11 @@ def run_book_pipeline(
                     con_res.markdown_files[0] if con_res.markdown_files else None
                 )
                 if raw_md is not None:
-                    colab_raw_by_slug[src_pdf.stem] = raw_md
+                    batch_raw_by_slug[src_pdf.stem] = raw_md
         except Exception as exc:
-            colab_batch_error = f"{type(exc).__name__}: {exc}"
+            batch_error = f"{type(exc).__name__}: {exc}"
             overall_ok = False
-            warnings.append(f"Shared Colab extraction aborted mid-batch: {colab_batch_error}")
+            warnings.append(f"Shared Colab extraction aborted mid-batch: {batch_error}")
             log_error(f"Shared Colab batch extraction failed: {exc}")
             # Salvage any chapters that already finished with a `.done` marker & Markdown on disk
             for ch in selected:
@@ -2334,21 +2412,99 @@ def run_book_pipeline(
                 if (ch_dir / ".done").is_file():
                     cand_md = ch_dir / f"{ch.slug}.md"
                     if cand_md.is_file():
-                        colab_raw_by_slug[ch.slug] = cand_md
+                        batch_raw_by_slug[ch.slug] = cand_md
+    elif use_batch_modal:
+        chapters_root.mkdir(parents=True, exist_ok=True)
+        ordered_pdfs = [chapter_pdf_map[ch.slug] for ch in selected if ch.slug in chapter_pdf_map]
+        eff_modal_app = opts.modal_app or cfg.modal.app_name
+        eff_modal_fn = opts.modal_function or cfg.modal.function_name
+        eff_modal_par = (
+            opts.modal_max_parallel
+            if opts.modal_max_parallel is not None
+            else cfg.modal.max_parallel
+        )
+        modal_opts = _make_modal_run_options(
+            app_name=eff_modal_app,
+            function_name=eff_modal_fn,
+            tier=opts.tier,
+            language=opts.lang,
+            pages_per_split=opts.pages_per_split
+            if opts.pages_per_split is not None
+            else cfg.modal.pages_per_split,
+            max_parallel=eff_modal_par,
+            resume=not opts.no_resume,
+            merge=opts.merge,
+            legacy_img_names=opts.legacy_img_names,
+            flat_output=False,
+            token_id=cfg.modal.token_id or None,
+            token_secret=cfg.modal.token_secret or None,
+        )
+        try:
+            modal_res = run_mineru_on_modal(ordered_pdfs, chapters_root, opts=modal_opts)
+            modal_app_actual = getattr(modal_res, "app_name", None) or eff_modal_app
+            warnings.extend(getattr(modal_res, "warnings", []))
+            for src_pdf, con_res in modal_res.items:
+                raw_md = con_res.merged_markdown or (
+                    con_res.markdown_files[0] if con_res.markdown_files else None
+                )
+                if raw_md is not None:
+                    batch_raw_by_slug[src_pdf.stem] = raw_md
+            failed_list = getattr(modal_res, "failed_items", None) or getattr(modal_res, "failed", None)
+            if isinstance(failed_list, dict) and failed_list:
+                overall_ok = False
+                for fp, msg in failed_list.items():
+                    batch_errors_by_slug[Path(fp).stem] = str(msg)
+            elif isinstance(failed_list, (list, tuple)) and failed_list:
+                overall_ok = False
+                for entry in failed_list:
+                    if isinstance(entry, tuple) and len(entry) >= 2:
+                        batch_errors_by_slug[Path(entry[0]).stem] = str(entry[1])
+        except Exception as exc:
+            modal_app_actual = eff_modal_app
+            batch_error = f"{type(exc).__name__}: {exc}"
+            overall_ok = False
+            warnings.append(f"Modal parallel extraction aborted mid-batch: {batch_error}")
+            log_error(f"Modal parallel batch extraction failed: {exc}")
+            partial = getattr(exc, "partial_result", None)
+            if partial is not None:
+                warnings.extend(getattr(partial, "warnings", []))
+                for src_pdf, con_res in getattr(partial, "items", []):
+                    raw_md = con_res.merged_markdown or (
+                        con_res.markdown_files[0] if con_res.markdown_files else None
+                    )
+                    if raw_md is not None:
+                        batch_raw_by_slug[src_pdf.stem] = raw_md
+                for fp, msg in getattr(partial, "failed_items", []):
+                    batch_errors_by_slug[Path(fp).stem] = str(msg)
+            # Salvage any chapters that already finished with a `.done` marker & Markdown on disk
+            for ch in selected:
+                if ch.slug in batch_raw_by_slug:
+                    continue
+                ch_dir = chapters_root / ch.slug
+                if (ch_dir / ".done").is_file():
+                    cand_md = ch_dir / f"{ch.slug}.md"
+                    if cand_md.is_file():
+                        batch_raw_by_slug[ch.slug] = cand_md
 
     chapter_outcomes: List[ChapterPipelineOutcome] = []
     eff_target_lang = opts.target_lang or cfg.llm.target_lang or "Vietnamese"
+    use_batch_extract = use_shared_colab or use_batch_modal
 
     for ch in selected:
         t_ch = time.monotonic()
         ch_dir = chapters_root / ch.slug
         ch_pdf = chapter_pdf_map.get(ch.slug)
 
-        if use_shared_colab:
-            raw_md = colab_raw_by_slug.get(ch.slug)
+        if use_batch_extract:
+            raw_md = batch_raw_by_slug.get(ch.slug)
             if raw_md is None or not raw_md.is_file():
                 overall_ok = False
-                err_msg = colab_batch_error or f"Missing extracted Markdown for {ch.slug}"
+                err_msg = (
+                    batch_errors_by_slug.get(ch.slug)
+                    or batch_error
+                    or f"Missing extracted Markdown for {ch.slug}"
+                )
+                batch_name = "Modal Serverless L4" if use_batch_modal else "Shared Colab"
                 chapter_outcomes.append(
                     ChapterPipelineOutcome(
                         chapter=ch,
@@ -2356,9 +2512,9 @@ def run_book_pipeline(
                         output_dir=ch_dir,
                         pdf_path=ch_pdf,
                         duration_seconds=time.monotonic() - t_ch,
-                        message="Shared Colab run failed before extracting chapter"
-                        if colab_batch_error
-                        else "Shared Colab run produced no Markdown for chapter",
+                        message=f"{batch_name} run failed before extracting chapter"
+                        if (batch_error or ch.slug in batch_errors_by_slug)
+                        else f"{batch_name} run produced no Markdown for chapter",
                         errors=[err_msg],
                     )
                 )
@@ -2367,6 +2523,11 @@ def run_book_pipeline(
                 continue
 
             if to_idx == PIPELINE_STAGES.index("convert"):
+                extract_msg = (
+                    f"Extracted via Modal Serverless L4 ({modal_app_actual}/{opts.tier})"
+                    if use_batch_modal
+                    else f"Extracted via shared Colab GPU ({colab_gpu_actual}/{opts.tier})"
+                )
                 chapter_outcomes.append(
                     ChapterPipelineOutcome(
                         chapter=ch,
@@ -2375,7 +2536,7 @@ def run_book_pipeline(
                         pdf_path=ch_pdf,
                         raw_md=raw_md,
                         duration_seconds=time.monotonic() - t_ch,
-                        message=f"Extracted via shared Colab GPU ({colab_gpu_actual}/{opts.tier})",
+                        message=extract_msg,
                     )
                 )
                 continue
@@ -2448,7 +2609,7 @@ def run_book_pipeline(
         if not p_res.ok:
             overall_ok = False
 
-        raw_md_out = Path(p_res.artifacts["raw_md"]) if p_res.artifacts.get("raw_md") else colab_raw_by_slug.get(ch.slug)
+        raw_md_out = Path(p_res.artifacts["raw_md"]) if p_res.artifacts.get("raw_md") else batch_raw_by_slug.get(ch.slug)
         tr_md_out = Path(p_res.artifacts["translated_md"]) if p_res.artifacts.get("translated_md") else None
         pol_md_out = Path(p_res.artifacts["polished_md"]) if p_res.artifacts.get("polished_md") else None
         html_out = Path(p_res.artifacts["html"]) if p_res.artifacts.get("html") else None
@@ -2508,6 +2669,7 @@ def run_book_pipeline(
         index_html_path=index_html_path,
         colab_session_name=colab_session_name,
         colab_session_stopped=colab_session_stopped,
+        modal_app_name=modal_app_actual,
         total_duration_seconds=time.monotonic() - t_total,
         warnings=warnings,
     )

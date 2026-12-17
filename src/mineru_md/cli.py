@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import json
 import subprocess
 from dataclasses import asdict
 from pathlib import Path
@@ -15,6 +16,8 @@ from mineru_md import __version__
 from mineru_md.config import AppConfig
 from mineru_md.doctor import run_doctor
 from mineru_md.extract import (
+    DEFAULT_MODAL_APP_NAME,
+    DEFAULT_MODAL_WORKER_PATH,
     VALID_COLAB_GPUS,
     VALID_COLAB_TIERS,
     VALID_LOCAL_MODES,
@@ -28,13 +31,18 @@ from mineru_md.extract import (
     InvalidPageRangeError,
     LocalMinerUError,
     MinerUApiError,
+    ModalRunnerError,
+    ModalRunOptions,
     check_colab_auth,
+    check_modal_status,
+    deploy_modal_worker,
     generate_colab_notebook,
     get_backend,
     ingest_colab_output,
     merge_pdf,
     plan_book_chapters,
     run_mineru_on_colab,
+    run_mineru_on_modal,
     split_book_from_manifest,
     split_pdf,
 )
@@ -64,6 +72,7 @@ from mineru_md.pipeline import (
     _ensure_images_available,
     _lang_suffix,
     _make_colab_run_options,
+    _make_modal_run_options,
     run_book_pipeline,
     run_pipeline,
 )
@@ -284,7 +293,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_conv = sub.add_parser("convert", help="Stage 1: Extract PDF to Markdown + deduplicated images/.")
     p_conv.add_argument("input", help="Input PDF path.")
     p_conv.add_argument("-o", "--output-dir", default=None, help="Output directory (default: <stem>_mineru).")
-    p_conv.add_argument("--backend", choices=("cloud", "local", "colab"), default=None, help="Extraction backend.")
+    p_conv.add_argument("--backend", choices=("cloud", "local", "colab", "modal"), default=None, help="Extraction backend.")
     p_conv.add_argument("--pages-per-split", type=int, default=None, help="Max pages per PDF part (default: 100).")
     p_conv.add_argument("--pages", default=None, help="Page range spec, e.g. '1-50,100-120'.")
     p_conv.add_argument("--by-chapters", action="store_true", help="Split PDF by top-level outline bookmarks.")
@@ -311,9 +320,11 @@ def build_parser() -> argparse.ArgumentParser:
     p_conv.add_argument("--gpu", choices=VALID_REMOTE_COLAB_GPUS, default="L4", help="Colab GPU for --backend colab --remote (default: L4).")
     p_conv.add_argument("--fallback-gpu", type=_parse_gpu_choice, choices=FALLBACK_COLAB_GPU_CHOICES, default=None, help="Optional fallback Colab GPU on HTTP 503 (e.g. A100; default: None — retry primary GPU, never downgrade to T4).")
     p_conv.add_argument("--provision-retry-interval", type=int, default=60, help="Seconds between Colab GPU HTTP 503 provisioning retries (default: 60).")
-    p_conv.add_argument("--tier", choices=VALID_COLAB_TIERS, default=None, help="MinerU 4.4+ tier for remote Colab (standard|advanced|basic|flash).")
+    p_conv.add_argument("--tier", choices=VALID_COLAB_TIERS, default=None, help="MinerU 4.4+ tier for remote Colab or Modal (standard|advanced|basic|flash).")
     p_conv.add_argument("--session", dest="colab_session", default=None, help="Optional Colab session name to create/reuse.")
     p_conv.add_argument("--keep-session", action="store_true", help="Keep Colab VM running after extraction finishes.")
+    p_conv.add_argument("--modal-app", default=None, help="Modal app name for --backend modal (default from config: mineru-pdf-markdown).")
+    p_conv.add_argument("--modal-max-parallel", type=int, default=None, help="Max concurrent Modal L4 containers (default: 4).")
     p_conv.add_argument("--json-report", default=None, help="Write extraction summary JSON report.")
     p_conv.set_defaults(func=_cmd_convert)
 
@@ -382,6 +393,38 @@ def build_parser() -> argparse.ArgumentParser:
     p_cst.add_argument("--json-report", default=None, help="Write Colab status JSON report.")
     p_cst.set_defaults(func=_cmd_colab_status)
 
+    # 5a. modal (status | deploy | run)
+    p_modal = sub.add_parser("modal", help="Modal Serverless L4 GPU helpers (status / deploy worker / parallel run).")
+    modal_sub = p_modal.add_subparsers(dest="modal_command", required=True)
+
+    p_mst = modal_sub.add_parser("status", help="Check Modal SDK installation, token/config auth, and optional deployed worker.")
+    p_mst.add_argument("--check-deployed", action="store_true", help="Probe Modal remotely to verify the deployed worker function exists.")
+    p_mst.add_argument("--modal-app", default=None, help=f"Modal app name to inspect (default from config: {DEFAULT_MODAL_APP_NAME}).")
+    p_mst.add_argument("--json", dest="json_stdout", action="store_true", help="Print status as JSON to stdout (tokens always redacted).")
+    p_mst.add_argument("--json-report", default=None, help="Write Modal status JSON report to path.")
+    p_mst.set_defaults(func=_cmd_modal_status)
+
+    p_mdep = modal_sub.add_parser("deploy", help="Deploy the Modal Serverless L4 MinerU worker app (1-time setup).")
+    p_mdep.add_argument("--worker", default=None, help=f"Path to Modal worker script (default: {DEFAULT_MODAL_WORKER_PATH.name}).")
+    p_mdep.add_argument("--timeout", type=int, default=900, help="Deployment timeout in seconds (default: 900).")
+    p_mdep.set_defaults(func=_cmd_modal_deploy)
+
+    p_mrun = modal_sub.add_parser("run", help="Run MinerU 4.4+ in parallel on Modal Serverless L4 GPUs.")
+    p_mrun.add_argument("inputs", nargs="+", help="One or more PDF files or directories containing PDFs.")
+    p_mrun.add_argument("-o", "--output-dir", required=True, help="Output directory for consolidated per-PDF Markdown + images/.")
+    p_mrun.add_argument("--tier", choices=VALID_COLAB_TIERS, default="standard", help="MinerU 4.4+ parsing tier (default: standard).")
+    p_mrun.add_argument("--lang", default="en", help="Document language hint (default: en).")
+    p_mrun.add_argument("--pages-per-split", type=int, default=25, help="Max pages per remote MinerU split (default: 25).")
+    p_mrun.add_argument("--max-parallel", type=int, default=4, help="Max concurrent Modal L4 containers (default: 4).")
+    p_mrun.add_argument("--modal-app", default=None, help=f"Modal app name (default from config: {DEFAULT_MODAL_APP_NAME}).")
+    mrmg = p_mrun.add_mutually_exclusive_group()
+    mrmg.add_argument("--merge", dest="merge", action="store_true", default=True, help="Merge parts into one .md (default).")
+    mrmg.add_argument("--no-merge", dest="merge", action="store_false", help="Keep per-part .md files separate.")
+    p_mrun.add_argument("--legacy-img-names", action="store_true", help="Use legacy pNNN_<name> image naming.")
+    p_mrun.add_argument("--no-resume", action="store_true", help="Ignore existing .done markers and re-extract all PDFs.")
+    p_mrun.add_argument("--json-report", default=None, help="Write Modal parallel run JSON report.")
+    p_mrun.set_defaults(func=_cmd_modal_run)
+
     # 5b. book (plan | split | run)
     p_book = sub.add_parser("book", help="Smart textbook chapter planner, manifest splitter, and multi-chapter pipeline.")
     book_sub = p_book.add_subparsers(dest="book_command", required=True)
@@ -420,7 +463,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_bsplit.add_argument("--json-report", default=None, help="Write split summary JSON report.")
     p_bsplit.set_defaults(func=_cmd_book_split)
 
-    p_brun = book_sub.add_parser("run", help="Orchestrate chapter-by-chapter textbook pipeline (shared Colab GPU -> DeepSeek -> Polish -> HTML + index).")
+    p_brun = book_sub.add_parser("run", help="Orchestrate chapter-by-chapter textbook pipeline (Modal Serverless L4 / Colab GPU -> DeepSeek -> Polish -> HTML + index).")
     p_brun.add_argument("pdf", nargs="?", default=None, help="Input textbook PDF path (optional when --manifest is provided).")
     p_brun.add_argument("-o", "--output-dir", required=True, help="Output directory for manifest, split PDFs, chapters/, and optional index.html.")
     p_brun.add_argument("--manifest", default=None, help="Existing book_manifest.json to reuse.")
@@ -432,7 +475,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_brun.add_argument("--include-back-matter", action="store_true", help="Include back matter.")
     p_brun.add_argument("--llm-toc", action="store_true", help="Enable LLM TOC fallback when outline/TOC detection fails.")
     p_brun.add_argument("--fallback-pages-per-split", type=int, default=100, help="Fallback chunk size when no TOC exists.")
-    p_brun.add_argument("--backend", choices=("colab", "cloud", "local"), default=None, help="Stage 1 extraction backend.")
+    p_brun.add_argument("--backend", choices=("colab", "modal", "cloud", "local"), default=None, help="Stage 1 extraction backend.")
     p_brun.add_argument("--colab-remote", action="store_true", help="With --backend colab, reuse ONE remote Colab GPU VM for all chapters.")
     p_brun.add_argument("--gpu", choices=VALID_REMOTE_COLAB_GPUS, default="L4", help="Colab GPU for --colab-remote (default: L4).")
     p_brun.add_argument("--fallback-gpu", type=_parse_gpu_choice, choices=FALLBACK_COLAB_GPU_CHOICES, default=None, help="Optional fallback Colab GPU on HTTP 503 (e.g. A100; default: None — retry primary GPU, never downgrade to T4).")
@@ -440,7 +483,9 @@ def build_parser() -> argparse.ArgumentParser:
     p_brun.add_argument("--tier", choices=VALID_COLAB_TIERS, default="standard", help="MinerU 4.4+ parsing tier (default: standard).")
     p_brun.add_argument("--session", dest="session_name", default=None, help="Optional Colab session name to create or reuse.")
     p_brun.add_argument("--keep-session", action="store_true", help="Keep Colab VM running after extraction finishes.")
-    p_brun.add_argument("--pages-per-split", type=int, default=None, help="Max pages per split part (default: 25 for Colab remote, 100 otherwise).")
+    p_brun.add_argument("--modal-app", default=None, help=f"Modal app name for --backend modal (default from config: {DEFAULT_MODAL_APP_NAME}).")
+    p_brun.add_argument("--modal-max-parallel", type=int, default=None, help="Max concurrent Modal L4 containers for --backend modal (default: 4).")
+    p_brun.add_argument("--pages-per-split", type=int, default=None, help="Max pages per split part (default: 25 for Colab remote / Modal, 100 otherwise).")
     p_brun.add_argument("--lang", default="en", help="MinerU document language hint (default: en).")
     p_brun.add_argument("--mineru-model", default=None, help="MinerU model version (vlm|pipeline).")
     p_brun.add_argument("--ocr", action="store_true", help="Enable OCR in MinerU.")
@@ -622,8 +667,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_pipe.add_argument("--from-colab-zip", default=None, help="Ingest Colab output ZIP/dir as Stage 1 convert input.")
 
     # Stage 1 pipeline args
-    p_pipe.add_argument("--backend", choices=("cloud", "local", "colab"), default=None, help="Extraction backend.")
-    p_pipe.add_argument("--pages-per-split", type=int, default=None, help="Pages per split for PDF extraction (default: 25 for Colab remote, 100 otherwise).")
+    p_pipe.add_argument("--backend", choices=("cloud", "local", "colab", "modal"), default=None, help="Extraction backend.")
+    p_pipe.add_argument("--pages-per-split", type=int, default=None, help="Pages per split for PDF extraction (default: 25 for Colab remote / Modal, 100 otherwise).")
     p_pipe.add_argument("--pages", default=None, help="Page range spec for PDF extraction.")
     p_pipe.add_argument("--by-chapters", action="store_true", help="Split PDF by chapter bookmarks.")
     pmg = p_pipe.add_mutually_exclusive_group()
@@ -648,9 +693,11 @@ def build_parser() -> argparse.ArgumentParser:
     p_pipe.add_argument("--gpu", choices=VALID_REMOTE_COLAB_GPUS, default="L4", help="Colab GPU for --colab-remote (default: L4).")
     p_pipe.add_argument("--fallback-gpu", type=_parse_gpu_choice, choices=FALLBACK_COLAB_GPU_CHOICES, default=None, help="Optional fallback Colab GPU on HTTP 503 (e.g. A100; default: None — retry primary GPU, never downgrade to T4).")
     p_pipe.add_argument("--provision-retry-interval", type=int, default=60, help="Seconds between Colab GPU HTTP 503 provisioning retries (default: 60).")
-    p_pipe.add_argument("--tier", choices=VALID_COLAB_TIERS, default=None, help="MinerU 4.4+ tier for remote Colab.")
+    p_pipe.add_argument("--tier", choices=VALID_COLAB_TIERS, default=None, help="MinerU 4.4+ tier for remote Colab or Modal.")
     p_pipe.add_argument("--session", dest="colab_session", default=None, help="Optional Colab session name to create/reuse.")
     p_pipe.add_argument("--keep-session", action="store_true", help="Keep Colab VM alive after extraction finishes.")
+    p_pipe.add_argument("--modal-app", default=None, help=f"Modal app name for --backend modal (default from config: {DEFAULT_MODAL_APP_NAME}).")
+    p_pipe.add_argument("--modal-max-parallel", type=int, default=None, help="Max concurrent Modal L4 containers for --backend modal (default: 4).")
 
     # Stage 2 pipeline args
     _add_llm_common_args(p_pipe, include_translate_args=True)
@@ -725,6 +772,10 @@ def _cmd_convert(args: argparse.Namespace) -> int:
         overrides["local_mode"] = args.local_mode
     if args.local_url:
         overrides["local_url"] = args.local_url
+    if getattr(args, "modal_app", None):
+        overrides["modal_app"] = args.modal_app
+    if getattr(args, "modal_max_parallel", None) is not None:
+        overrides["modal_max_parallel"] = args.modal_max_parallel
     cfg = _load_cfg(args, overrides=overrides)
 
     pdf_path = nfc_path(args.input).expanduser().resolve()
@@ -753,11 +804,26 @@ def _cmd_convert(args: argparse.Namespace) -> int:
         )
     elif cfg.mineru.backend == "colab":
         extra["gpu"] = getattr(args, "gpu", "L4")
+    elif cfg.mineru.backend == "modal":
+        extra.update(
+            {
+                "app_name": getattr(args, "modal_app", None) or cfg.modal.app_name,
+                "function_name": cfg.modal.function_name,
+                "tier": getattr(args, "tier", None) or args.local_mode or cfg.modal.tier or "standard",
+                "max_parallel": getattr(args, "modal_max_parallel", None)
+                if getattr(args, "modal_max_parallel", None) is not None
+                else cfg.modal.max_parallel,
+                "resume": not args.no_resume,
+                "token_id": cfg.modal.token_id or None,
+                "token_secret": cfg.modal.token_secret or None,
+            }
+        )
 
     is_colab_remote = cfg.mineru.backend == "colab" and getattr(args, "remote", False)
+    is_modal = cfg.mineru.backend == "modal"
     opts = ExtractOptions(
         pages_per_split=args.pages_per_split
-        or (25 if is_colab_remote else cfg.mineru.pages_per_split),
+        or (25 if is_colab_remote else (cfg.modal.pages_per_split if is_modal else cfg.mineru.pages_per_split)),
         pages=args.pages,
         by_chapters=args.by_chapters,
         merge=args.merge,
@@ -974,6 +1040,180 @@ def _cmd_colab_status(args: argparse.Namespace) -> int:
             },
         )
     return 0 if (st.installed and st.logged_in) else 1
+
+
+def _cmd_modal_status(args: argparse.Namespace) -> int:
+    cfg = _load_cfg(args)
+    app_name = args.modal_app or cfg.modal.app_name
+    st = check_modal_status(
+        token_id=cfg.modal.token_id or None,
+        token_secret=cfg.modal.token_secret or None,
+        app_name=app_name,
+        function_name=cfg.modal.function_name,
+        check_deployed=bool(args.check_deployed),
+    )
+    auth_ok = bool(st.has_token_id and st.has_token_secret)
+    payload: Dict[str, Any] = {
+        "sdk_installed": bool(st.sdk_installed),
+        "sdk_version": st.sdk_version,
+        "auth_source": st.auth_source,
+        "has_token_id": bool(st.has_token_id),
+        "has_token_secret": bool(st.has_token_secret),
+        "authenticated": auth_ok,
+        "app_name": app_name,
+        "function_name": cfg.modal.function_name,
+        "deployed": getattr(st, "deployed", None),
+        "detail": getattr(st, "detail", ""),
+    }
+
+    if args.json_stdout:
+        print(json.dumps(payload, ensure_ascii=False, indent=2))
+    else:
+        console = get_console()
+        table = Table(title="Modal Serverless L4 Status")
+        table.add_column("Field", style="bold cyan", no_wrap=True)
+        table.add_column("Value")
+        table.add_row(
+            "SDK Installed",
+            f"[green]YES[/green] ({rich_escape(st.sdk_version or 'installed')})"
+            if st.sdk_installed
+            else "[red]NO[/red] (run: uv sync --extra modal)",
+        )
+        table.add_row(
+            "Auth Configured",
+            f"[green]YES[/green] ({rich_escape(st.auth_source)})"
+            if auth_ok
+            else "[yellow]NO[/yellow] (set MODAL_TOKEN_ID/MODAL_TOKEN_SECRET in .env)",
+        )
+        table.add_row("Token ID Present", "YES" if st.has_token_id else "NO")
+        table.add_row("Token Secret Present", "YES" if st.has_token_secret else "NO")
+        table.add_row("App / Function", f"{rich_escape(app_name)} :: {rich_escape(cfg.modal.function_name)}")
+        if args.check_deployed or payload["deployed"] is not None:
+            dep_val = payload["deployed"]
+            dep_str = (
+                "[green]YES[/green]"
+                if dep_val is True
+                else ("[red]NO[/red]" if dep_val is False else "-")
+            )
+            table.add_row("Worker Deployed", dep_str)
+        if payload["detail"]:
+            table.add_row("Details", rich_escape(str(payload["detail"])))
+        console.print(table)
+
+    if args.json_report:
+        write_json_report(args.json_report, payload)
+
+    ok = bool(st.sdk_installed and auth_ok)
+    if args.check_deployed:
+        ok = ok and (payload["deployed"] is True)
+    return 0 if ok else 1
+
+
+def _cmd_modal_deploy(args: argparse.Namespace) -> int:
+    cfg = _load_cfg(args)
+    worker_path = (
+        nfc_path(args.worker).expanduser().resolve()
+        if args.worker
+        else DEFAULT_MODAL_WORKER_PATH
+    )
+    ok, msg = deploy_modal_worker(
+        worker_path=worker_path,
+        token_id=cfg.modal.token_id or None,
+        token_secret=cfg.modal.token_secret or None,
+        timeout=args.timeout,
+    )
+    if ok:
+        log_success(f"Deployed Modal worker ({worker_path.name}): {msg}")
+        return 0
+    log_error(f"Modal deploy failed: {msg}")
+    return 1
+
+
+def _cmd_modal_run(args: argparse.Namespace) -> int:
+    cfg = _load_cfg(args)
+    pdf_paths = _expand_pdf_inputs(args.inputs)
+    out_dir = nfc_path(args.output_dir).expanduser().resolve()
+    app_name = args.modal_app or cfg.modal.app_name
+    opts = _make_modal_run_options(
+        app_name=app_name,
+        function_name=cfg.modal.function_name,
+        tier=args.tier,
+        language=args.lang,
+        pages_per_split=args.pages_per_split,
+        max_parallel=args.max_parallel,
+        resume=not getattr(args, "no_resume", False),
+        merge=args.merge,
+        legacy_img_names=args.legacy_img_names,
+        flat_output=False,
+        token_id=cfg.modal.token_id or None,
+        token_secret=cfg.modal.token_secret or None,
+    )
+
+    def _progress(idx: int, total: int, msg: str) -> None:
+        log_info(f"[modal {idx}/{total}] {msg}")
+
+    res = run_mineru_on_modal(pdf_paths, out_dir, opts=opts, progress_cb=_progress)
+    for w in getattr(res, "warnings", []):
+        log_warn(w)
+
+    console = get_console()
+    res_app = getattr(res, "app_name", app_name)
+    res_tier = getattr(res, "tier", args.tier)
+    table = Table(title=rich_escape(f"Modal Serverless L4 Run — {res_app} ({res_tier})"))
+    table.add_column("PDF", style="bold cyan")
+    table.add_column("Output Markdown")
+    table.add_column("Images", justify="right", no_wrap=True)
+    table.add_column("Dedup", justify="right", no_wrap=True)
+    for pdf_p, con_res in res.items:
+        md = con_res.merged_markdown or (con_res.markdown_files[0] if con_res.markdown_files else con_res.output_dir)
+        table.add_row(
+            rich_escape(pdf_p.name),
+            rich_escape(str(md)),
+            str(con_res.images_unique),
+            str(con_res.images_deduplicated),
+        )
+    console.print(table)
+    elapsed = getattr(res, "elapsed_seconds", 0.0)
+    failed_items = getattr(res, "failed_items", None) or getattr(res, "failed", None) or []
+    if failed_items:
+        log_warn(
+            f"Modal run finished with partial failures ({len(res.items)} ok, {len(failed_items)} failed, "
+            f"{elapsed:.1f}s) -> {out_dir}"
+        )
+    else:
+        log_success(
+            f"Modal run finished ({len(res.items)} PDF(s), {elapsed:.1f}s) -> {out_dir}"
+        )
+    if args.json_report:
+        if isinstance(failed_items, dict):
+            failed_payload: Any = {str(k): str(v) for k, v in failed_items.items()}
+        else:
+            failed_payload = [
+                {"pdf_path": str(item[0]), "error": str(item[1])}
+                if isinstance(item, tuple) and len(item) >= 2
+                else str(item)
+                for item in failed_items
+            ]
+        payload = {
+            "app_name": res_app,
+            "tier": res_tier,
+            "elapsed_seconds": round(elapsed, 3),
+            "warnings": list(getattr(res, "warnings", [])),
+            "failed_items": failed_payload,
+            "items": [
+                {
+                    "pdf_path": str(pdf_p),
+                    "output_dir": str(con_res.output_dir),
+                    "merged_markdown": str(con_res.merged_markdown) if con_res.merged_markdown else None,
+                    "markdown_files": [str(m) for m in con_res.markdown_files],
+                    "images_unique": con_res.images_unique,
+                    "images_deduplicated": con_res.images_deduplicated,
+                }
+                for pdf_p, con_res in res.items
+            ],
+        }
+        write_json_report(args.json_report, payload)
+    return 1 if failed_items else 0
 
 
 def _render_book_manifest_table(
@@ -1198,6 +1438,8 @@ def _cmd_book_run(args: argparse.Namespace) -> int:
         tier=args.tier,
         session_name=args.session_name,
         keep_session=args.keep_session,
+        modal_app=args.modal_app,
+        modal_max_parallel=args.modal_max_parallel,
         pages_per_split=args.pages_per_split,
         mineru_model=args.mineru_model,
         lang=args.lang,
@@ -1772,6 +2014,9 @@ def _cmd_pipeline(args: argparse.Namespace) -> int:
         colab_tier=args.tier,
         colab_session=args.colab_session,
         colab_keep_session=args.keep_session,
+        modal_app=args.modal_app,
+        modal_tier=args.tier,
+        modal_max_parallel=args.modal_max_parallel,
         # Stage 2
         provider=provider,
         model=model,
@@ -1839,6 +2084,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         MinerUApiError,
         LocalMinerUError,
         ColabRunnerError,
+        ModalRunnerError,
         LLMError,
         EncryptedPdfError,
         InvalidPageRangeError,

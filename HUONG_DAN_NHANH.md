@@ -1,6 +1,6 @@
 # Hướng Dẫn Nhanh Thực Chiến — `mineru-pdf-markdown`
 
-Tài liệu tra cứu nhanh (copy-paste PowerShell) cho quy trình 3 tầng: **Colab GPU (`book` / `colab`) → DeepSeek (`translate`) → Antigravity Neon Skill (`textbook-polish-html`) + Offline MathML HTML**.
+Tài liệu tra cứu nhanh (copy-paste PowerShell) cho quy trình 3 tầng: **Modal Serverless L4 / Colab GPU (`book` / `modal` / `colab`) → DeepSeek (`translate`) → Antigravity Neon Skill (`textbook-polish-html`) + Offline MathML HTML**.
 
 > Mở PowerShell tại `<repo-dir>` và đặt biến CLI một lần cho cả phiên:
 > ```powershell
@@ -17,15 +17,20 @@ Yêu cầu sẵn trên máy: `git`, `uv`, và `node` (qua `fnm`/PATH) hoặc `bu
    ```powershell
    git clone <repo-url> mineru-pdf-markdown
    cd mineru-pdf-markdown
-   uv sync --extra dev --extra colab
+   uv sync --extra dev --extra colab --extra modal
    ```
-2. **Khôi phục API key:** copy file `.env` đã sao lưu (hoặc tạo từ `.env.example` và điền `DEEPSEEK_API_KEY`, tùy chọn `MINERU_API_KEY` / `GEMINI_API_KEY`).
+2. **Khôi phục API key:** copy file `.env` đã sao lưu (hoặc tạo từ `.env.example` và điền `DEEPSEEK_API_KEY`, `MODAL_TOKEN_ID` + `MODAL_TOKEN_SECRET` cho Modal L4, tùy chọn `MINERU_API_KEY` / `GEMINI_API_KEY`).
 3. **Cài KaTeX ngoại tuyến (ngoài Obsidian Vault):**
    ```powershell
    .\.venv\Scripts\mineru-md.exe doctor --install-katex
    ```
-4. **Đăng nhập OAuth2 Google Colab CLI** *(dùng `usage`, KHÔNG dùng `login`)*:
+4. **Thiết lập GPU Stage 1 — Modal Serverless L4 (khuyến nghị, deploy 1 lần) &/hoặc Colab CLI:**
    ```powershell
+   # Modal Serverless L4 (Starter miễn phí $30/tháng — deploy 1 lần duy nhất):
+   .\.venv\Scripts\mineru-md.exe modal deploy
+   .\.venv\Scripts\mineru-md.exe modal status --check-deployed
+
+   # (Tùy chọn) Đăng nhập OAuth2 Google Colab CLI (dùng `usage`, KHÔNG dùng `login`):
    .\.venv\Scripts\colab.exe usage
    .\.venv\Scripts\mineru-md.exe colab status
    ```
@@ -35,12 +40,14 @@ Yêu cầu sẵn trên máy: `git`, `uv`, và `node` (qua `fnm`/PATH) hoặc `bu
 
 ## 2. Quy Trình Thực Chiến 5 Bước Cho 1 Cuốn Sách Mới
 
-### Bước 0 — Kiểm tra môi trường & Compute Units (CU)
+### Bước 0 — Kiểm tra môi trường & GPU Backend (Modal / Colab)
 ```powershell
 & $CLI doctor
+& $CLI modal status --check-deployed
+# (Nếu dùng Colab dự phòng:)
 & $CLI colab status
 ```
-Xác nhận `js-runtime: OK`, `katex-cache: OK`, `Authenticated: YES`, và `Active VMs: 0`.
+Xác nhận `js-runtime: OK`, `katex-cache: OK`, và `modal` đã `Auth Configured: YES` + `Worker Deployed: YES` (hoặc Colab `Authenticated: YES`, `Active VMs: 0`).
 
 ### Bước 1 — Lập kế hoạch chương & tách PDF (`book plan` → `book split`)
 *(Dùng thư mục chuẩn `.\work\<slug>` đã được `.gitignore` bỏ qua để không làm bẩn `git status`.)*
@@ -58,9 +65,26 @@ Xác nhận `js-runtime: OK`, `katex-cache: OK`, `Authenticated: YES`, và `Acti
   -o ".\work\<slug>\pdfs" --chapters 1-9 --no-appendix
 ```
 
-### Bước 2 — Trích xuất Colab GPU + Dịch song song DeepSeek (Tầng 1–2)
+### Bước 2 — Trích xuất Modal Serverless L4 (Khuyến nghị) / Colab GPU + Dịch song song DeepSeek (Tầng 1–2)
 Luôn chạy `--dry-run` trước và thử 1–2 chương đầu (`--chapters 1-2`) để kiểm soát chất lượng & chi phí:
 
+**Cách A — Modal Serverless L4 (Khuyến nghị: chạy song song tối đa 4 container L4, không bị hàng chờ HTTP 503, có $30/tháng tín dụng Starter):**
+```powershell
+# Preview kế hoạch (không gọi Modal, không tốn tiền):
+& $CLI book run --manifest ".\work\<slug>\book_manifest.json" -o ".\work\<slug>" `
+  --chapters 1-2 --no-appendix `
+  --backend modal --tier standard --modal-max-parallel 4 `
+  --provider deepseek --workers 8 --domain vlsi --to translate --dry-run
+
+# Chạy thật (tối đa 4 container L4 song song, tự về 0 sau 90s idle -> DeepSeek 8 luồng):
+& $CLI book run --manifest ".\work\<slug>\book_manifest.json" -o ".\work\<slug>" `
+  --chapters 1-2 --no-appendix `
+  --backend modal --tier standard --modal-max-parallel 4 `
+  --provider deepseek --workers 8 --domain vlsi --to translate
+```
+- **3 quy tắc tiết kiệm chi phí Modal ($30/tháng Starter):** (1) Worker dùng `@app.function` (KHÔNG dùng Sandbox); (2) KHÔNG truyền `region=` (tránh phụ phí vùng); (3) đặt **Spend Limit** (ví dụ `$25–$30/tháng`) trên Modal Dashboard. Container tự tắt sau 90s (`scaledown_window=90`), không tốn tiền khi rảnh.
+
+**Cách B — Google Colab GPU (Dự phòng: 1 VM L4 dùng chung, tự retry 60s khi 503 hoặc fallback A100):**
 ```powershell
 # Preview kế hoạch (không mở VM, không tốn tiền):
 & $CLI book run --manifest ".\work\<slug>\book_manifest.json" -o ".\work\<slug>" `
@@ -74,9 +98,9 @@ Luôn chạy `--dry-run` trước và thử 1–2 chương đầu (`--chapters 1
   --backend colab --colab-remote --gpu L4 --tier standard `
   --provider deepseek --workers 8 --domain vlsi --to translate
 ```
-- **Tự động Resume:** mỗi chương có `.done` (Colab) và JSONL checkpoint (DeepSeek) — rớt mạng chỉ cần chạy lại đúng lệnh trên.
+- **Tự động Resume:** mỗi chương có `.done` (tương thích chéo 100% giữa Modal và Colab!) và JSONL checkpoint (DeepSeek) — rớt mạng chỉ cần chạy lại đúng lệnh trên.
 - **Chạy lại từ đầu (bỏ qua cache):** thêm `--no-resume`.
-- **Chính sách GPU khi gặp HTTP 503:** **LUÔN dùng `--gpu L4`** — khi bị HTTP 503 / thiếu capacity, `mineru-md` tự động chờ 60 giây (`--provision-retry-interval 60`) và thử lại liên tục cho đến khi cấp phát được L4 (hoặc thêm `--fallback-gpu A100` nếu muốn tự chuyển sang A100; **TUYỆT ĐỐI KHÔNG hạ xuống `--gpu T4`**).
+- **Chính sách GPU Colab khi gặp HTTP 503:** **LUÔN dùng `--gpu L4`** — khi bị HTTP 503 / thiếu capacity, `mineru-md` tự động chờ 60 giây (`--provision-retry-interval 60`) và thử lại liên tục cho đến khi cấp phát được L4 (hoặc thêm `--fallback-gpu A100` nếu muốn tự chuyển sang A100; **TUYỆT ĐỐI KHÔNG hạ xuống `--gpu T4`**).
 - **Domain có sẵn:** `vlsi` | `cs` | `general` (hoặc thêm `--glossary "<file>.yaml"`).
 
 ### Bước 3 — Làm sạch trực quan & đổi tên với Antigravity Neon (Tầng 3)
@@ -98,6 +122,9 @@ Sau khi Neon chỉnh sửa/đổi tên từng chương, chạy lệnh sau để 
 
 | Mục đích | Lệnh PowerShell |
 |---|---|
+| **Kiểm tra & Deploy Modal L4 (1 lần)** | `& $CLI modal status --check-deployed` · `& $CLI modal deploy` |
+| **Chạy Modal L4 song song cho 1 PDF / thư mục** | `& $CLI modal run ".\pdfs" -o ".\chapters" --tier standard --lang en --max-parallel 4` |
+| **Convert 1 PDF lẻ trên Modal L4** | `& $CLI convert "ch01.pdf" -o ".\ch01" --backend modal --tier standard --lang en` |
 | **Chạy Colab GPU cho 1 PDF / thư mục** | `& $CLI colab run ".\pdfs" -o ".\chapters" --gpu L4 --tier standard --lang en` |
 | **Convert 1 PDF lẻ trên Colab GPU** | `& $CLI convert "ch01.pdf" -o ".\ch01" --backend colab --colab-remote --gpu L4 --tier standard --lang en` |
 | **Ước lượng chi phí dịch (0 API call)** | `& $CLI translate "ch01.md" --provider deepseek --domain vlsi --dry-run` |
@@ -143,12 +170,12 @@ Dùng skill book-autopilot lập kế hoạch (book plan) cho file: "<books-dir>
 Tự suy luận thư mục làm việc & domain, kiểm tra bẫy bookmark/phụ lục và cho tôi duyệt bảng chương trước khi tách PDF.
 ```
 
-### 2. Trích xuất Colab GPU + Dịch DeepSeek an toàn CU (Tầng 1–2)
+### 2. Trích xuất Modal L4 (hoặc Colab GPU) + Dịch DeepSeek (Tầng 1–2)
 ```text
-Dùng skill book-autopilot chạy Stage 1 (Colab L4) + Stage 2 (DeepSeek) cho thư mục ".\work\<slug>", chương 1-2 (bỏ phụ lục).
-Kiểm tra colab status trước/sau (đảm bảo Active VMs: 0) và chạy --dry-run cho tôi xác nhận trước khi mở VM.
+Dùng skill book-autopilot chạy Stage 1 (Modal Serverless L4, --modal-max-parallel 4) + Stage 2 (DeepSeek) cho thư mục ".\work\<slug>", chương 1-2 (bỏ phụ lục).
+Kiểm tra modal status --check-deployed và chạy --dry-run cho tôi xác nhận trước khi chạy thật.
 ```
-*(Chạy tiếp chỉ cần đổi `chương 1-2` → `chương 3-9` — tự resume; bỏ cụm `(bỏ phụ lục)` nếu muốn xử lý cả phụ lục.)*
+*(Muốn dùng Colab dự phòng chỉ cần đổi `Modal Serverless L4` → `Colab L4` — marker `.done` dùng chung hoàn toàn; chạy tiếp đổi `chương 1-2` → `chương 3-9` — tự resume.)*
 
 ### 3. Hoàn thiện trực quan & xuất HTML cho 1 chương (Tầng 3)
 ```text

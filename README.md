@@ -2,9 +2,10 @@
 
 Hệ thống CLI end-to-end (v2.0) chuyển đổi **nguyên cuốn sách giáo khoa / tài liệu kỹ thuật PDF** thành bộ ghi chú **Obsidian (`textbook-layout.css`)** và **thư viện trình đọc HTML 100% MathML ngoại tuyến** theo **kiến trúc 3 tầng tối ưu chi phí & chất lượng**:
 
-1. **Tầng 1 — Tách chương thông minh & Google Colab GPU tự động (`book` + `colab run`)**:
+1. **Tầng 1 — Tách chương thông minh & GPU Serverless Modal L4 / Google Colab (`book` + `modal` / `colab`)**:
    - Tự động phát hiện mục lục chương vượt qua mọi bẫy PDF thực tế (bẫy 1-page stub `9`/`e9`, `Appendix A`/`eA`, lồng mục lục L1 dưới `Part`, mục lục giả 1-trang-1-bookmark, hoặc PDF không có bookmark) → sinh `book_manifest.json`.
-   - Chạy **MinerU 4.4+ trực tiếp trên GPU L4/T4/A100 của Google Colab** qua `google-colab-cli` (`mineru-md colab run` / `mineru-md book run --backend colab --colab-remote`), **tái sử dụng đúng 1 VM Colab cho toàn bộ các chương** và **luôn tự động tắt VM (`colab stop`)** trong khối `finally` để không rò rỉ Compute Units.
+   - **Modal Serverless L4 (Khuyến nghị — nhanh & song song):** chạy **MinerU 4.4+ song song tối đa 4 container L4** (`mineru-md modal run` / `mineru-md book run --backend modal --tier standard --modal-max-parallel 4`), dùng `@app.function` (KHÔNG Sandbox, KHÔNG `region=`), cache model trên `modal.Volume`, tự tắt về 0 sau 90s idle, tận dụng **$30/tháng tín dụng Starter miễn phí**, marker `.done` tương thích chéo với Colab.
+   - **Google Colab GPU (Dự phòng / thay thế):** chạy **MinerU 4.4+ trên GPU L4** (tự retry mỗi 60s khi gặp HTTP 503 hoặc `--fallback-gpu A100`) qua `google-colab-cli`, tái sử dụng 1 VM cho toàn bộ chương và luôn tự động `colab stop` trong khối `finally`.
 2. **Tầng 2 — Dịch thuật kỹ thuật đa luồng tốc độ cao (`translate`)**:
    - Mặc định **DeepSeek (`deepseek-flash`)** song song 6–8 luồng với từ điển chuyên ngành (`vlsi | cs | general`), JSONL checkpoint/resume và cơ chế tự chia nhỏ chunk khi phát hiện cắt cụt.
 3. **Tầng 3 — Antigravity Skill + Kiểm định độc lập (`textbook-polish-html`, `polish`, `verify-md`, `build-html`, `verify-html`)**:
@@ -19,12 +20,12 @@ Hệ thống CLI end-to-end (v2.0) chuyển đổi **nguyên cuốn sách giáo 
 
 1. [Kiến trúc 3 tầng & 4 giai đoạn](#1-kiến-trúc-3-tầng--4-giai-đoạn)
 2. [Cài đặt nhanh (`uv` & `pip`)](#2-cài-đặt-nhanh-uv--pip)
-3. [Kiểm tra môi trường với `doctor` & `colab status`](#3-kiểm-tra-môi-trường-với-doctor--colab-status)
+3. [Kiểm tra môi trường với `doctor`, `modal status` & `colab status`](#3-kiểm-tra-môi-trường-với-doctor-modal-status--colab-status)
 4. [Cấu hình `.env` & `mineru-md.toml`](#4-cấu-hình-env--mineru-mdtoml)
 5. [Quy trình nguyên cuốn sách (`book plan` / `book split` / `book run`)](#5-quy-trình-nguyên-cuốn-sách-book-plan--book-split--book-run)
-6. [Quy trình Google Colab GPU tự động (`colab status` / `colab run`) & thủ công (`generate` / `ingest`)](#6-quy-trình-google-colab-gpu-tự-động-colab-status--colab-run--thủ-công-generate--ingest)
+6. [Quy trình Modal Serverless L4 (`modal deploy`/`run`) & Google Colab GPU (`colab run`/`generate`/`ingest`)](#6-quy-trình-modal-serverless-l4-modal-deployrun--google-colab-gpu-colab-rungenerateingest)
 7. [Antigravity Skill tái sử dụng cho Gemini 4 Neon (Stage 3–4)](#7-antigravity-skill-tái-sử-dụng-cho-gemini-4-neon-stage-34)
-8. [Tham chiếu đầy đủ 17 nhóm lệnh CLI](#8-tham-chiếu-đầy-đủ-17-nhóm-lệnh-cli)
+8. [Tham chiếu đầy đủ 18 nhóm lệnh CLI](#8-tham-chiếu-đầy-đủ-18-nhóm-lệnh-cli)
 9. [Tích hợp Obsidian, HTML Offline MathML & Cổng kiểm định](#9-tích-hợp-obsidian-html-offline-mathml--cổng-kiểm-định)
 10. [Tương thích ngược & Xử lý lỗi thường gặp](#10-tương-thích-ngược--xử-lý-lỗi-thường-gặp)
 
@@ -40,11 +41,12 @@ Sách giáo khoa PDF (700+ trang)
   │       → TOC text-layer tự căn offset PDF → tùy chọn --llm-toc → fixed_chunks fallback
   │     • Sinh book_manifest.json + tách gọn từng chương PDF (pdfs/ch01_*.pdf ... ch09_*.pdf)
   ▼
-  ├─► [Tầng 1 / Stage 1] Google Colab GPU tự động (colab run / book run --backend colab --colab-remote)
-  │     • Dùng google-colab-cli tạo ĐÚNG 1 VM L4/T4/A100 cho toàn bộ các chương đã chọn
-  │     • Cài mineru>=4.4 1 lần → upload/parse/zip/download từng chương (có marker .done resume)
-  │     • ALWAYS gọi `colab stop` trong khối finally (trừ khi truyền --keep-session)
-  │     • Ngoài ra vẫn hỗ trợ Cloud API v4 (302.AI / mineru.net) & Local MinerU 4.4+
+  ├─► [Tầng 1 / Stage 1] Modal Serverless L4 (khuyến nghị) hoặc Google Colab GPU
+  │     • Modal (--backend modal): chạy song song tối đa 4 container L4 (@app.function, không region=),
+  │       cache model trên modal.Volume, tự scale-to-0 sau 90s, $30/tháng Starter credit
+  │     • Colab (--backend colab --colab-remote): 1 VM L4 dùng chung (tự retry 60s khi 503 / --fallback-gpu A100),
+  │       ALWAYS gọi `colab stop` trong khối finally
+  │     • Marker .done tương thích chéo giữa Modal & Colab; vẫn hỗ trợ Cloud API v4 & Local MinerU 4.4+
   ▼
 raw.md + images/ (chống trùng SHA-256)
   │
@@ -73,20 +75,26 @@ chapter.polished.md
 
 ## 2. Cài đặt nhanh (`uv` & `pip`)
 
-### Cách 1: Dùng `uv` (khuyến nghị — kèm đầy đủ `dev` + `colab`)
+### Cách 1: Dùng `uv` (khuyến nghị — kèm đầy đủ `dev` + `modal` + `colab`)
 
 ```powershell
 cd <repo-dir>
-uv sync --extra dev --extra colab
+uv sync --extra dev --extra modal --extra colab
 ```
 
 *(Hoặc nếu dùng `uv venv` + `uv pip`:)*
 ```powershell
 uv venv .venv --python 3.13
-uv pip install --python .venv\Scripts\python.exe -e ".[dev,colab]"
+uv pip install --python .venv\Scripts\python.exe -e ".[dev,modal,colab]"
 ```
 
-Đăng nhập Google Colab CLI một lần (OAuth2 tự động mở trình duyệt khi chạy `colab usage`):
+Thiết lập 1 lần cho Modal Serverless L4 (khuyến nghị — điền `MODAL_TOKEN_ID` và `MODAL_TOKEN_SECRET` vào `.env` trước):
+```powershell
+.\.venv\Scripts\mineru-md.exe modal deploy
+.\.venv\Scripts\mineru-md.exe modal status --check-deployed
+```
+
+*(Tùy chọn)* Đăng nhập Google Colab CLI một lần (OAuth2 tự động mở trình duyệt khi chạy `colab usage`):
 ```powershell
 .\.venv\Scripts\colab.exe usage
 .\.venv\Scripts\mineru-md.exe colab status
@@ -97,10 +105,11 @@ uv pip install --python .venv\Scripts\python.exe -e ".[dev,colab]"
 ```powershell
 python -m venv .venv
 .\.venv\Scripts\activate
-pip install -e ".[dev,colab]"
+pip install -e ".[dev,modal,colab]"
 ```
 
 ### Extras tùy chọn (`pyproject.toml`)
+- `modal` — cài `modal>=0.73` để chạy Stage 1 song song trên Modal Serverless L4 (`modal status`, `modal deploy`, `modal run`, `--backend modal`).
 - `colab` — cài `google-colab-cli` (Python `>=3.12`) để chạy `colab status`, `colab run`, `book run --backend colab --colab-remote`.
 - `dev` — cài `pytest`, `pytest-mock` để chạy bộ kiểm thử.
 - `local-mineru` — cài gói `mineru` nếu muốn chạy Stage 1 local (yêu cầu GPU `>= 8 GB VRAM`).
@@ -108,14 +117,17 @@ pip install -e ".[dev,colab]"
 
 ---
 
-## 3. Kiểm tra môi trường với `doctor` & `colab status`
+## 3. Kiểm tra môi trường với `doctor`, `modal status` & `colab status`
 
 ```powershell
-# Kiểm tra toàn diện (Python, deps, Node/fnm/Bun, KaTeX cache, GPU VRAM, API keys, Colab auth)
+# Kiểm tra toàn diện (Python, deps, Node/fnm/Bun, KaTeX cache, GPU VRAM, API keys, Modal & Colab auth)
 mineru-md doctor
 
 # Tự động cài KaTeX vào cache ngoài vault (%LOCALAPPDATA%\mineru-pdf-markdown\katex)
 mineru-md doctor --install-katex
+
+# Kiểm tra trạng thái Modal SDK, token auth & worker đã deploy hay chưa
+mineru-md modal status --check-deployed
 
 # Kiểm tra riêng trạng thái Google Colab CLI (Compute Units còn lại & số VM đang chạy)
 mineru-md colab status
@@ -133,7 +145,13 @@ Thứ tự ưu tiên cấu hình:
 Sao chép `.env.example` thành `.env` tại thư mục gốc dự án và điền API key:
 
 ```dotenv
-# Stage 1: MinerU Cloud API (nếu không dùng Colab GPU)
+# Stage 1: Modal Serverless L4 (khuyến nghị — Starter $30/tháng miễn phí)
+MODAL_TOKEN_ID=
+MODAL_TOKEN_SECRET=
+# MODAL_APP_NAME=mineru-pdf-markdown
+# MODAL_MAX_PARALLEL=4
+
+# Stage 1: MinerU Cloud API (nếu không dùng Modal / Colab GPU)
 MINERU_API_KEY=sk-xxxxxxxxxxxxxxxxxxxxxxxx
 MINERU_BASE_URL=https://api.302.ai/mineru/api/v4
 MINERU_BACKEND=cloud
@@ -189,12 +207,19 @@ mineru-md book split "book.pdf" -o ".\ddca_riscv\pdfs" `
 
 ### Bước 3 — Chạy trọn gói nguyên cuốn sách (`book run`)
 ```powershell
-# 1. Xem trước kế hoạch không tốn tiền / không mở VM Colab (--dry-run):
+# 1. Xem trước kế hoạch không tốn tiền (--dry-run):
 mineru-md book run "book.pdf" -o ".\ddca_riscv" `
-  --chapters 1-9 --backend colab --colab-remote --gpu L4 --tier standard `
+  --chapters 1-9 --backend modal --tier standard --modal-max-parallel 4 `
   --provider deepseek --workers 8 --domain vlsi --offline-strict --build-index --dry-run
 
-# 2. Chạy thật: 1 VM Colab L4 duy nhất cho cả 9 chương -> DeepSeek 8 luồng -> Polish -> HTML + index.html:
+# 2. Chạy thật (Khuyến nghị — Modal Serverless L4 song song 4 container -> DeepSeek 8 luồng -> Polish -> HTML + index.html):
+mineru-md book run "book.pdf" -o ".\ddca_riscv" `
+  --chapters 1-9 `
+  --backend modal --tier standard --modal-max-parallel 4 `
+  --provider deepseek --workers 8 --domain vlsi `
+  --offline-strict --build-index
+
+# Hoặc dùng Google Colab GPU (1 VM L4 dùng chung, tự retry 60s khi gặp 503 hoặc --fallback-gpu A100):
 mineru-md book run "book.pdf" -o ".\ddca_riscv" `
   --chapters 1-9 `
   --backend colab --colab-remote --gpu L4 --tier standard `
@@ -222,9 +247,31 @@ ddca_riscv/
 
 ---
 
-## 6. Quy trình Google Colab GPU tự động (`colab status` / `colab run`) & thủ công (`generate` / `ingest`)
+## 6. Quy trình Modal Serverless L4 (`modal deploy`/`run`) & Google Colab GPU (`colab run`/`generate`/`ingest`)
 
-### Tự động hoàn toàn qua `google-colab-cli` (Khuyến nghị)
+### Modal Serverless L4 (Khuyến nghị — song song nhanh, không kẹt 503)
+```powershell
+# 1. Cài SDK & cấu hình MODAL_TOKEN_ID / MODAL_TOKEN_SECRET trong .env
+uv sync --extra modal
+
+# 2. Deploy worker 1 lần duy nhất (GPU L4, cache model trên modal.Volume, scale-to-0 sau 90s)
+mineru-md modal deploy
+mineru-md modal status --check-deployed
+
+# 3. Chạy song song tối đa 4 container L4 cho 1 PDF hoặc cả thư mục PDF:
+mineru-md modal run ".\ddca_riscv\pdfs" -o ".\ddca_riscv\chapters" `
+  --tier standard --lang en --pages-per-split 25 --max-parallel 4
+
+# 4. Hoặc dùng trực tiếp qua lệnh convert / pipeline / book run:
+mineru-md convert "chapter_01.pdf" -o ".\ch01_out" --backend modal --tier standard --lang en
+```
+- **Gói Starter ($30/tháng miễn phí) & 3 quy tắc kiểm soát chi phí:**
+  1. **Dùng `@app.function`, KHÔNG dùng Modal Sandbox** (tự động scale-to-0 sau 90s, chi phí idle = `$0`).
+  2. **KHÔNG dùng `region=`** trong decorator (tránh phụ phí chọn vùng).
+  3. **Đặt Spend Limit** (ví dụ `$25–$30/tháng`) trên Modal Dashboard để tránh vượt tín dụng miễn phí.
+- **Tự động Resume tương thích chéo:** mỗi PDF hoàn tất ghi marker `.done` giống hệt Colab — bạn có thể chuyển giữa `--backend modal` và `--backend colab` trên cùng thư mục sách mà không mất chương đã trích xuất.
+
+### Google Colab GPU tự động qua `google-colab-cli` (Dự phòng / thay thế)
 ```powershell
 # 1. Kiểm tra đăng nhập & số Compute Units còn lại
 mineru-md colab status
@@ -232,6 +279,7 @@ mineru-md colab status
 # 2. Chạy MinerU 4.4+ trực tiếp trên Colab L4 cho 1 file, nhiều file, hoặc cả thư mục PDF:
 mineru-md colab run ".\ddca_riscv\pdfs" -o ".\ddca_riscv\chapters" `
   --gpu L4 --tier standard --lang en
+# (Khi gặp HTTP 503, tự chờ 60s retry liên tục; có thể thêm --fallback-gpu A100; không hạ xuống T4)
 
 # 3. Hoặc dùng trực tiếp qua lệnh convert:
 mineru-md convert "chapter_01.pdf" -o ".\ch01_out" --backend colab --remote --gpu L4 --tier standard --lang en
@@ -265,27 +313,28 @@ Quy trình phối hợp 3 tầng chuẩn mực:
 
 ---
 
-## 8. Tham chiếu đầy đủ 17 nhóm lệnh CLI
+## 8. Tham chiếu đầy đủ 18 nhóm lệnh CLI
 
 | # | Lệnh | Vai trò | Tùy chọn nổi bật |
 |---|---|---|---|
-| 1 | `doctor` | Chẩn đoán môi trường & Colab auth | `--check-network`, `--install-katex`, `--json-report` |
-| 2 | `book` | **Mới:** Quản lý nguyên cuốn sách | `book plan` (`-o`, `--chapters`, `--llm-toc`) · `book split` (`-o`, `--manifest`, `--chapters`, `--dry-run`) · `book run` (`--backend colab --colab-remote`, `--gpu`, `--tier`, `--workers`, `--domain`, `--build-index`, `--dry-run`) |
-| 3 | `colab` | Google Colab GPU tự động & thủ công | `colab status` · `colab run (<pdfs/dirs> -o --gpu --tier --lang --session --keep-session --no-resume)` · `colab generate` · `colab ingest` |
-| 4 | `convert` | Stage 1: PDF → Markdown + `images/` | `--backend cloud\|local\|colab`, `--remote`/`--colab-remote` (với `colab`), `--gpu`, `--tier`, `--pages-per-split`, `--pages`, `--by-chapters`, `--merge/--no-merge`, `--lang`, `--ocr` |
-| 5 | `split` | Tách PDF theo trang hoặc bookmark | `--pages-per-split`, `--pages "1-50,100-120"`, `--by-chapters`, `-o` |
-| 6 | `merge` | Ghép nhiều file PDF theo thứ tự | `inputs...`, `-o` |
-| 7 | `translate` | Stage 2: Dịch đa luồng + checkpoint | `--provider`, `--model`, `--target-lang`, `--workers`, `--rpm`, `--thinking-level`, `--domain vlsi\|cs\|general`, `--glossary`, `--dry-run`, `--no-resume` |
-| 8 | `clean` | Cắt phần mở đầu trước Mục lục | `--wrap-callout`, `--head-chars`, `--no-llm`, `--provider` |
-| 9 | `fix` | Sửa trình bày & block Mermaid lỗi bằng LLM | `--provider`, `--model`, `--max-chars`, `--no-resume`, `--json-report` |
-| 10 | `polish` | Stage 3: Chuẩn hóa giáo trình Obsidian | `--title`, `--book`, `--authors`, `--chapter`, `--source-pages`, `--tags`, `--grid-4 2x2\|1x4`, `--llm`, `--no-frontmatter`, `--json-report` |
-| 11 | `audit-images` | Kiểm toán ảnh bằng Pillow (dry-run mặc định) | `--vault-root`, `--apply`, `--delete-junk`, `--json-report` |
-| 12 | `rename` | Đổi tên chương & cập nhật `[[wikilinks]]` vault | `md_path new_name`, `--vault-root`, `--apply` *(dry-run mặc định!)* |
-| 13 | `verify-md` | Cổng kiểm định Markdown độc lập | `--source`, `--vault-root`, `--json-report` *(exit code `!= 0` nếu FAIL)* |
-| 14 | `build-html` | Stage 4: Xuất trình đọc HTML offline MathML | `-o`, `--theme dark\|light`, `--offline-strict`, `--katex-dir`, `--no-auto-katex` |
-| 15 | `verify-html` | Cổng kiểm định HTML & parity độc lập | `--md`, `--offline-strict`, `--json-report` *(exit code `!= 0` nếu FAIL)* |
-| 16 | `process` | Luồng cũ `clean → fix → translate` | `--no-clean`, `--no-fix`, `--no-translate`, `--polish`, `--build-html` |
-| 17 | `pipeline` | Chạy trọn gói 7 bước cho 1 file/chương | `--from`, `--to`, `--skip`, `--from-colab-zip`, `--colab-remote`, `--gpu`, `--tier`, `--timeout`, `--poll-interval`, `--convert-workers`, `--offline-strict`, `--fail-fast`, `--dry-run` |
+| 1 | `doctor` | Chẩn đoán môi trường, Modal & Colab auth | `--check-network`, `--install-katex`, `--json-report` |
+| 2 | `book` | Quản lý nguyên cuốn sách | `book plan` (`-o`, `--chapters`, `--llm-toc`) · `book split` (`-o`, `--manifest`, `--chapters`, `--dry-run`) · `book run` (`--backend modal\|colab\|cloud\|local`, `--modal-app`, `--modal-max-parallel`, `--colab-remote`, `--gpu`, `--fallback-gpu`, `--tier`, `--workers`, `--domain`, `--build-index`, `--dry-run`) |
+| 3 | `modal` | **Mới:** Modal Serverless L4 song song | `modal status` (`--check-deployed`, `--json`) · `modal deploy` (`--worker`) · `modal run` (`<pdfs/dirs> -o --tier --lang --pages-per-split --max-parallel --modal-app --no-resume`) |
+| 4 | `colab` | Google Colab GPU tự động & thủ công | `colab status` · `colab run (<pdfs/dirs> -o --gpu --fallback-gpu --provision-retry-interval --tier --lang --session --keep-session --no-resume)` · `colab generate` · `colab ingest` |
+| 5 | `convert` | Stage 1: PDF → Markdown + `images/` | `--backend cloud\|local\|colab\|modal`, `--modal-app`, `--modal-max-parallel`, `--remote`/`--colab-remote` (với `colab`), `--gpu`, `--tier`, `--pages-per-split`, `--pages`, `--by-chapters`, `--merge/--no-merge`, `--lang`, `--ocr` |
+| 6 | `split` | Tách PDF theo trang hoặc bookmark | `--pages-per-split`, `--pages "1-50,100-120"`, `--by-chapters`, `-o` |
+| 7 | `merge` | Ghép nhiều file PDF theo thứ tự | `inputs...`, `-o` |
+| 8 | `translate` | Stage 2: Dịch đa luồng + checkpoint | `--provider`, `--model`, `--target-lang`, `--workers`, `--rpm`, `--thinking-level`, `--domain vlsi\|cs\|general`, `--glossary`, `--dry-run`, `--no-resume` |
+| 9 | `clean` | Cắt phần mở đầu trước Mục lục | `--wrap-callout`, `--head-chars`, `--no-llm`, `--provider` |
+| 10 | `fix` | Sửa trình bày & block Mermaid lỗi bằng LLM | `--provider`, `--model`, `--max-chars`, `--no-resume`, `--json-report` |
+| 11 | `polish` | Stage 3: Chuẩn hóa giáo trình Obsidian | `--title`, `--book`, `--authors`, `--chapter`, `--source-pages`, `--tags`, `--grid-4 2x2\|1x4`, `--llm`, `--no-frontmatter`, `--json-report` |
+| 12 | `audit-images` | Kiểm toán ảnh bằng Pillow (dry-run mặc định) | `--vault-root`, `--apply`, `--delete-junk`, `--json-report` |
+| 13 | `rename` | Đổi tên chương & cập nhật `[[wikilinks]]` vault | `md_path new_name`, `--vault-root`, `--apply` *(dry-run mặc định!)* |
+| 14 | `verify-md` | Cổng kiểm định Markdown độc lập | `--source`, `--vault-root`, `--json-report` *(exit code `!= 0` nếu FAIL)* |
+| 15 | `build-html` | Stage 4: Xuất trình đọc HTML offline MathML | `-o`, `--theme dark\|light`, `--offline-strict`, `--katex-dir`, `--no-auto-katex` |
+| 16 | `verify-html` | Cổng kiểm định HTML & parity độc lập | `--md`, `--offline-strict`, `--json-report` *(exit code `!= 0` nếu FAIL)* |
+| 17 | `process` | Luồng cũ `clean → fix → translate` | `--no-clean`, `--no-fix`, `--no-translate`, `--polish`, `--build-html` |
+| 18 | `pipeline` | Chạy trọn gói 7 bước cho 1 file/chương | `--from`, `--to`, `--skip`, `--backend cloud\|local\|colab\|modal`, `--modal-app`, `--modal-max-parallel`, `--from-colab-zip`, `--colab-remote`, `--gpu`, `--tier`, `--timeout`, `--poll-interval`, `--convert-workers`, `--offline-strict`, `--fail-fast`, `--dry-run` |
 
 ---
 

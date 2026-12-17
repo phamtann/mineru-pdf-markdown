@@ -20,6 +20,7 @@ except ImportError:  # pragma: no cover - Python 3.10 fallback
 DEFAULT_MINERU_BASE_URL = "https://api.302.ai/mineru/api/v4"
 MINERU_NET_BASE_URL = "https://mineru.net/api/v4"
 DEFAULT_CONFIG_FILENAME = "mineru-md.toml"
+VALID_BACKENDS: Tuple[str, ...] = ("cloud", "local", "colab", "modal")
 
 
 def _repo_root() -> Optional[Path]:
@@ -141,10 +142,22 @@ class HtmlConfig:
 
 
 @dataclass
+class ModalConfig:
+    token_id: str = field(default="", repr=False)
+    token_secret: str = field(default="", repr=False)
+    app_name: str = "mineru-pdf-markdown"
+    function_name: str = "parse_pdf_part"
+    tier: str = "standard"
+    pages_per_split: int = 25
+    max_parallel: int = 4
+
+
+@dataclass
 class AppConfig:
     mineru: MinerUConfig = field(default_factory=MinerUConfig)
     llm: LLMConfig = field(default_factory=LLMConfig)
     html: HtmlConfig = field(default_factory=HtmlConfig)
+    modal: ModalConfig = field(default_factory=ModalConfig)
     config_path: Optional[Path] = None
     env_files: List[Path] = field(default_factory=list)
     _cli_llm_api_key: Optional[str] = field(default=None, repr=False, compare=False)
@@ -211,6 +224,7 @@ class AppConfig:
         mineru_cfg = MinerUConfig()
         llm_cfg = LLMConfig()
         html_cfg = HtmlConfig()
+        modal_cfg = ModalConfig()
 
         # 3) Apply TOML layer
         t_mineru = toml_data.get("mineru", {})
@@ -225,20 +239,25 @@ class AppConfig:
         if isinstance(t_html, dict):
             cls._apply_html_mapping(html_cfg, t_html)
 
+        t_modal = toml_data.get("modal", {})
+        if isinstance(t_modal, dict):
+            cls._apply_modal_mapping(modal_cfg, t_modal)
+
         # 4) Apply Environment layer (overrides TOML)
-        cls._apply_env(mineru_cfg, llm_cfg, html_cfg, merged_env)
+        cls._apply_env(mineru_cfg, llm_cfg, html_cfg, merged_env, modal_cfg)
 
         # 5) Apply CLI overrides (highest priority)
         cli_llm_api_key: Optional[str] = None
         if cli_overrides:
             cli_llm_api_key = cls._apply_cli_overrides(
-                mineru_cfg, llm_cfg, html_cfg, cli_overrides
+                mineru_cfg, llm_cfg, html_cfg, cli_overrides, modal_cfg
             )
 
         return cls(
             mineru=mineru_cfg,
             llm=llm_cfg,
             html=html_cfg,
+            modal=modal_cfg,
             config_path=toml_path,
             env_files=loaded_env_files,
             _cli_llm_api_key=cli_llm_api_key,
@@ -331,11 +350,33 @@ class AppConfig:
                 cfg.theme_default = norm_theme
 
     @staticmethod
+    def _apply_modal_mapping(cfg: ModalConfig, data: Mapping[str, Any]) -> None:
+        if data.get("token_id") is not None:
+            cfg.token_id = str(data["token_id"]).strip()
+        if data.get("token_secret") is not None:
+            cfg.token_secret = str(data["token_secret"]).strip()
+        if data.get("app_name"):
+            cfg.app_name = str(data["app_name"]).strip()
+        if data.get("function_name"):
+            cfg.function_name = str(data["function_name"]).strip()
+        if data.get("tier"):
+            cfg.tier = str(data["tier"]).strip().lower()
+        if data.get("pages_per_split") is not None:
+            v = _parse_int(data["pages_per_split"], cfg.pages_per_split)
+            if v is not None and v >= 1:
+                cfg.pages_per_split = v
+        if data.get("max_parallel") is not None:
+            v = _parse_int(data["max_parallel"], cfg.max_parallel)
+            if v is not None and v >= 1:
+                cfg.max_parallel = v
+
+    @staticmethod
     def _apply_env(
         mineru_cfg: MinerUConfig,
         llm_cfg: LLMConfig,
         html_cfg: HtmlConfig,
         env: Mapping[str, str],
+        modal_cfg: Optional[ModalConfig] = None,
     ) -> None:
         # MinerU env vars
         if env.get("MINERU_BACKEND"):
@@ -416,6 +457,27 @@ class AppConfig:
             if norm_theme in ("dark", "light"):
                 html_cfg.theme_default = norm_theme
 
+        # Modal Serverless L4 env vars (loaded without mutating global os.environ)
+        if modal_cfg is not None:
+            if env.get("MODAL_TOKEN_ID"):
+                modal_cfg.token_id = env["MODAL_TOKEN_ID"].strip()
+            if env.get("MODAL_TOKEN_SECRET"):
+                modal_cfg.token_secret = env["MODAL_TOKEN_SECRET"].strip()
+            if env.get("MODAL_APP_NAME"):
+                modal_cfg.app_name = env["MODAL_APP_NAME"].strip()
+            if env.get("MODAL_FUNCTION_NAME"):
+                modal_cfg.function_name = env["MODAL_FUNCTION_NAME"].strip()
+            if env.get("MODAL_TIER"):
+                modal_cfg.tier = env["MODAL_TIER"].strip().lower()
+            if env.get("MODAL_PAGES_PER_SPLIT"):
+                v = _parse_int(env["MODAL_PAGES_PER_SPLIT"], modal_cfg.pages_per_split)
+                if v is not None and v >= 1:
+                    modal_cfg.pages_per_split = v
+            if env.get("MODAL_MAX_PARALLEL"):
+                v = _parse_int(env["MODAL_MAX_PARALLEL"], modal_cfg.max_parallel)
+                if v is not None and v >= 1:
+                    modal_cfg.max_parallel = v
+
     @classmethod
     def _apply_cli_overrides(
         cls,
@@ -423,6 +485,7 @@ class AppConfig:
         llm_cfg: LLMConfig,
         html_cfg: HtmlConfig,
         overrides: Mapping[str, Any],
+        modal_cfg: Optional[ModalConfig] = None,
     ) -> Optional[str]:
         cli_llm_api_key: Optional[str] = None
         # Support nested section dicts
@@ -434,6 +497,8 @@ class AppConfig:
                 cli_llm_api_key = str(overrides["llm"]["api_key"])
         if isinstance(overrides.get("html"), Mapping):
             cls._apply_html_mapping(html_cfg, overrides["html"])
+        if modal_cfg is not None and isinstance(overrides.get("modal"), Mapping):
+            cls._apply_modal_mapping(modal_cfg, overrides["modal"])
 
         # Also support convenient flat CLI keys
         flat_mineru_keys = {
@@ -492,6 +557,27 @@ class AppConfig:
         flat_html = {k: v for k, v in overrides.items() if k in flat_html_keys and v is not None}
         if flat_html:
             cls._apply_html_mapping(html_cfg, flat_html)
+
+        if modal_cfg is not None:
+            flat_modal: Dict[str, Any] = {}
+            if overrides.get("modal_token_id") is not None:
+                flat_modal["token_id"] = overrides["modal_token_id"]
+            if overrides.get("modal_token_secret") is not None:
+                flat_modal["token_secret"] = overrides["modal_token_secret"]
+            if overrides.get("modal_app") is not None:
+                flat_modal["app_name"] = overrides["modal_app"]
+            if overrides.get("modal_app_name") is not None:
+                flat_modal["app_name"] = overrides["modal_app_name"]
+            if overrides.get("modal_function_name") is not None:
+                flat_modal["function_name"] = overrides["modal_function_name"]
+            if overrides.get("modal_tier") is not None:
+                flat_modal["tier"] = overrides["modal_tier"]
+            if overrides.get("modal_pages_per_split") is not None:
+                flat_modal["pages_per_split"] = overrides["modal_pages_per_split"]
+            if overrides.get("modal_max_parallel") is not None:
+                flat_modal["max_parallel"] = overrides["modal_max_parallel"]
+            if flat_modal:
+                cls._apply_modal_mapping(modal_cfg, flat_modal)
         return cli_llm_api_key
 
     def resolve_llm_api_key(self, provider: Optional[str] = None) -> str:
@@ -554,11 +640,14 @@ class AppConfig:
             "mineru": asdict(self.mineru),
             "llm": asdict(self.llm),
             "html": asdict(self.html),
+            "modal": asdict(self.modal),
             "config_path": str(self.config_path) if self.config_path else None,
             "env_files": [str(p) for p in self.env_files],
         }
         if redact_secrets:
             data["mineru"]["api_key"] = _redact(data["mineru"]["api_key"])
+            data["modal"]["token_id"] = _redact(data["modal"].get("token_id"))
+            data["modal"]["token_secret"] = _redact(data["modal"].get("token_secret"))
             for secret_field in (
                 "api_key",
                 "deepseek_api_key",
@@ -575,8 +664,10 @@ __all__ = [
     "DEFAULT_MINERU_BASE_URL",
     "MINERU_NET_BASE_URL",
     "DEFAULT_CONFIG_FILENAME",
+    "VALID_BACKENDS",
     "MinerUConfig",
     "LLMConfig",
     "HtmlConfig",
+    "ModalConfig",
     "AppConfig",
 ]

@@ -447,10 +447,62 @@ def _check_cloud_clis() -> DiagnosticCheck:
     )
 
 
+def _check_modal(config: AppConfig) -> DiagnosticCheck:
+    from mineru_md.extract.modal_backend import check_modal_status
+
+    st = check_modal_status(
+        token_id=config.modal.token_id or None,
+        token_secret=config.modal.token_secret or None,
+        app_name=config.modal.app_name,
+        function_name=config.modal.function_name,
+        check_deployed=False,
+    )
+    auth_ok = bool(st.has_token_id and st.has_token_secret)
+    sdk_ver = st.sdk_version or "installed"
+    details: Dict[str, Any] = {
+        "sdk_installed": bool(st.sdk_installed),
+        "sdk_version": st.sdk_version,
+        "auth_source": st.auth_source,
+        "has_token_id": bool(st.has_token_id),
+        "has_token_secret": bool(st.has_token_secret),
+        "authenticated": auth_ok,
+        "app_name": config.modal.app_name,
+        "function_name": config.modal.function_name,
+    }
+    if not st.sdk_installed:
+        auth_note = f"auth={st.auth_source}" if auth_ok else "auth=none"
+        return DiagnosticCheck(
+            name="modal",
+            category="Modal/GPU",
+            status="warn" if config.mineru.backend == "modal" else "info",
+            summary=f"modal Python SDK not installed ({auth_note}; optional fast parallel L4 GPU)",
+            details=details,
+            suggestion="Install Modal SDK: uv sync --extra modal (then run 'mineru-md modal deploy').",
+        )
+    if not auth_ok:
+        return DiagnosticCheck(
+            name="modal",
+            category="Modal/GPU",
+            status="warn" if config.mineru.backend == "modal" else "info",
+            summary=f"modal {sdk_ver} installed; auth not configured (no MODAL_TOKEN_ID/SECRET or ~/.modal.toml)",
+            details=details,
+            suggestion="Set MODAL_TOKEN_ID and MODAL_TOKEN_SECRET in .env (or run 'modal token set').",
+        )
+    return DiagnosticCheck(
+        name="modal",
+        category="Modal/GPU",
+        status="ok",
+        summary=f"modal {sdk_ver} installed; auth={st.auth_source} (app={config.modal.app_name})",
+        details=details,
+    )
+
+
 def _check_api_keys(config: AppConfig) -> DiagnosticCheck:
     # Report presence ONLY (boolean), never expose raw key values or prefixes.
     keys_status = {
         "MINERU_API_KEY": bool(config.mineru.api_key),
+        "MODAL_TOKEN_ID": bool(config.modal.token_id),
+        "MODAL_TOKEN_SECRET": bool(config.modal.token_secret),
         "DEEPSEEK_API_KEY": bool(config.llm.deepseek_api_key),
         "GEMINI_API_KEY": bool(config.llm.gemini_api_key),
         "QWEN_API_KEY": bool(config.llm.qwen_api_key),
@@ -462,6 +514,12 @@ def _check_api_keys(config: AppConfig) -> DiagnosticCheck:
     missing_core = []
     if not keys_status["MINERU_API_KEY"] and config.mineru.backend == "cloud":
         missing_core.append("MINERU_API_KEY")
+    if (
+        config.mineru.backend == "modal"
+        and not (keys_status["MODAL_TOKEN_ID"] and keys_status["MODAL_TOKEN_SECRET"])
+        and not (Path.home() / ".modal.toml").is_file()
+    ):
+        missing_core.append("MODAL_TOKEN_ID/MODAL_TOKEN_SECRET")
     if not any(
         keys_status[k]
         for k in (
@@ -557,6 +615,7 @@ def run_doctor(
             _check_gpu(),
             _check_local_mineru(),
             _check_cloud_clis(),
+            _check_modal(cfg),
             _check_api_keys(cfg),
         ]
     )
