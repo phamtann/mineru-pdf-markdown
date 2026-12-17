@@ -54,8 +54,8 @@ MODEL_VOLUME = modal.Volume.from_name(VOLUME_NAME, create_if_missing=True)
 
 IMAGE = (
     modal.Image.debian_slim(python_version="3.12")
-    .apt_install("libgl1", "libglib2.0-0", "libgomp1", "poppler-utils")
-    .pip_install("mineru>=4.4", "pypdf")
+    .apt_install("libgl1", "libglib2.0-0", "libgomp1", "libnuma1", "poppler-utils")
+    .uv_pip_install("mineru[full]>=4.4", "pypdf")
     .env(
         {
             "HF_HOME": "/cache/mineru/huggingface",

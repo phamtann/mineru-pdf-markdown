@@ -114,7 +114,7 @@ def test_modal_worker_ast_and_source_contract() -> None:
     assert 'python_version="3.12"' in source
     for pkg in ("libgl1", "libglib2.0-0", "libgomp1", "poppler-utils"):
         assert pkg in source
-    assert '"mineru>=4.4"' in source
+    assert '"mineru[full]>=4.4"' in source
     assert '"pypdf"' in source
     assert "modal.Volume.from_name" in source
     assert "MODEL_VOLUME.commit()" in source
@@ -560,6 +560,9 @@ def test_modal_worker_bisect_demotion_fallback_and_volume_commit(
             return self
 
         def pip_install(self, *_args: Any) -> "_FakeImage":
+            return self
+
+        def uv_pip_install(self, *_args: Any) -> "_FakeImage":
             return self
 
         def env(self, *_args: Any) -> "_FakeImage":
