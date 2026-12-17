@@ -56,6 +56,7 @@ IMAGE = (
     modal.Image.debian_slim(python_version="3.12")
     .apt_install("libgl1", "libglib2.0-0", "libgomp1", "libnuma1", "poppler-utils")
     .uv_pip_install("mineru[full]>=4.4", "pypdf")
+    .apt_install("gcc", "libc6-dev")
     .env(
         {
             "HF_HOME": "/cache/mineru/huggingface",
@@ -63,34 +64,40 @@ IMAGE = (
             "MODELSCOPE_CACHE": "/cache/mineru/modelscope",
             "MINERU_MODEL_SOURCE": "huggingface",
             "MINERU_UPDATE_CHECK_ENABLED": "false",
+            "VLLM_USE_FLASHINFER_SAMPLER": "0",
+            "VLLM_CACHE_ROOT": "/cache/mineru/vllm",
         }
     )
 )
 
 
 def _ensure_model_cache_links() -> None:
-    """Ensure cache subdirectories exist and /root/.cache/huggingface points to the volume."""
+    """Ensure cache subdirectories exist and /root/.cache/huggingface + /root/.mineru point to the volume."""
     hf_cache = Path("/cache/mineru/huggingface")
     hub_cache = hf_cache / "hub"
     ms_cache = Path("/cache/mineru/modelscope")
-    for directory in (hf_cache, hub_cache, ms_cache):
+    mineru_cache = Path("/cache/mineru/mineru_home")
+    vllm_cache = Path("/cache/mineru/vllm")
+    for directory in (hf_cache, hub_cache, ms_cache, mineru_cache, vllm_cache):
         directory.mkdir(parents=True, exist_ok=True)
 
-    root_hf = Path("/root/.cache/huggingface")
-    try:
-        root_hf.parent.mkdir(parents=True, exist_ok=True)
-        if root_hf.is_symlink():
-            if root_hf.resolve() != hf_cache.resolve():
-                root_hf.unlink()
-                root_hf.symlink_to(hf_cache)
-        elif not root_hf.exists():
-            root_hf.symlink_to(hf_cache)
-        elif root_hf.is_dir() and not any(root_hf.iterdir()):
-            root_hf.rmdir()
-            root_hf.symlink_to(hf_cache)
-    except OSError:
-        # HF_HOME already points directly to /cache/mineru/huggingface.
-        pass
+    for link_path, target_path in (
+        (Path("/root/.cache/huggingface"), hf_cache),
+        (Path("/root/.mineru"), mineru_cache),
+    ):
+        try:
+            link_path.parent.mkdir(parents=True, exist_ok=True)
+            if link_path.is_symlink():
+                if link_path.resolve() != target_path.resolve():
+                    link_path.unlink()
+                    link_path.symlink_to(target_path)
+            elif not link_path.exists():
+                link_path.symlink_to(target_path)
+            elif link_path.is_dir() and not any(link_path.iterdir()):
+                link_path.rmdir()
+                link_path.symlink_to(target_path)
+        except OSError:
+            pass
 
 
 def _snapshot_cache_state(cache_root: Path) -> Tuple[int, int]:
