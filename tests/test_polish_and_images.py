@@ -2005,7 +2005,14 @@ def test_raw_html_inline_tags_small_footnotes_and_thin_spaces_idempotent(tmp_pat
     md_file = tmp_path / "html_footnotes.md"
     md_file.write_text(t, encoding="utf-8")
     gate = verify_markdown(md_file)
-    assert gate.passed, f"verify_markdown failed: {gate.errors}"
+    # Only `no_raw_html_inline_tags` should fail (flagging preserved raw `<sub>`/`<sup>` tags);
+    # zero `<small>`/`<strong>`/`<em>`/`<u>` leaks and all other checks must pass.
+    failed_errs = {c.name: c for c in gate.checks if not c.passed and c.severity == "error"}
+    assert set(failed_errs.keys()) == {"no_raw_html_inline_tags"}
+    assert all(
+        any(tag in d.lower() for tag in ("<sub>", "</sub>", "<sup>", "</sup>"))
+        for d in failed_errs["no_raw_html_inline_tags"].details
+    )
 
 
 def test_gfm_bare_separator_auto_alignment_idempotent() -> None:
@@ -2334,5 +2341,181 @@ def test_callout_multiline_display_math_unmask_idempotency() -> None:
     assert "> >" not in run1.text
     assert "> $$\n> \\overline{Y}" in run1.text
     assert "> \\end{aligned} \\tag{2.5}\n> $$" in run1.text
+
+
+# --------------------------------------------------------------------------- #
+# 12. P0 / P1 Hardening Tests (2-Pass Idempotency, Stats, Pre-Image Captions,
+#     Appendix Headings, Top-30 H1, Unmasked Floating Figs, US $, Near-Dup)
+# --------------------------------------------------------------------------- #
+def test_p0_polish_2pass_idempotency_renamed_file_and_accurate_stats(tmp_path: Path) -> None:
+    from mineru_md.verify import verify_markdown
+
+    raw = (
+        "# Chương 1: Từ số không đến số một\n\n"
+        "## 1.1 Tổng quan\n\n"
+        "<table>\n"
+        '<tr><td colspan="2">Chi phí linh kiện (US $)</td></tr>\n'
+        "<tr><td>Chip A</td><td>US $0.10</td></tr>\n"
+        "</table>\n"
+    )
+    opts_pass1 = PolishOptions(
+        base_dir=tmp_path,
+        frontmatter=FrontmatterOptions(source_stem="ch01_from_zero.vi"),
+    )
+    run1 = polish_markdown(raw, opts_pass1)
+    assert run1.stats["frontmatter_injected"] == 1
+    # `html_tables_preserved` must NOT inflate polish fix counts
+    assert "html_tables_preserved" not in run1.stats
+    # `US $` and `US $0.10` inside preserved raw HTML table escaped cleanly
+    assert r"(US \$)" in run1.text
+    assert r"US \$0.10" in run1.text
+
+    # Verify verify-md balanced_math_delimiters passes on the preserved HTML table
+    md_path = tmp_path / "Chương 01 - Từ số không đến số một.md"
+    md_path.write_text(run1.text, encoding="utf-8")
+    gate = verify_markdown(md_path)
+    assert gate.passed, f"verify_markdown failed: {gate.errors}"
+
+    # Pass 2 on renamed Vietnamese chapter file: 100% 0-byte identical & 0 deterministic fixes!
+    opts_pass2 = PolishOptions(
+        base_dir=tmp_path,
+        frontmatter=FrontmatterOptions(source_stem="Chương 01 - Từ số không đến số một"),
+    )
+    run2 = polish_markdown(run1.text, opts_pass2)
+    assert run2.text == run1.text
+    assert run2.stats["frontmatter_injected"] == 0
+    assert sum(v for v in run2.stats.values() if isinstance(v, int)) == 0
+    assert "Chương 01 - Từ số không đến số một" not in run2.frontmatter["aliases"]
+
+    # Zero-padded alias deduplication even when overwrite=True / explicit opts.aliases
+    out_dedupe, meta_dedupe = ensure_frontmatter(
+        "# Chương 1: Từ số không đến số một\n\nNội dung.\n",
+        FrontmatterOptions(
+            aliases=["Chương 01 - Từ số không đến số một"],
+            overwrite=True,
+        ),
+    )
+    assert len(meta_dedupe["aliases"]) == 1
+    assert meta_dedupe["aliases"][0] == "Chương 01 - Từ số không đến số một"
+
+
+def test_p0_pre_image_captions_appendix_headings_top_h1_and_unmasked_floating_fig(
+    tmp_path: Path,
+) -> None:
+    imgs = tmp_path / "images"
+    _make_diagram_png(imgs / "fig3_2.png", (520, 320), seed=31)
+    _make_diagram_png(imgs / "fig3_3.png", (520, 320), seed=32)
+    _make_diagram_png(imgs / "fig3_4.png", (520, 320), seed=33)
+    _make_diagram_png(imgs / "fig3_5.png", (520, 320), seed=34)
+
+    # 1. Pre-image `Hình X.Y` / `Figure X.Y` captions moved below image & italicized,
+    #    while prose references (`Hình 3.4 trình bày...`, `Hình 3.5 đã liệt kê...`) stay untouched!
+    raw_caps = (
+        "# Chương 3: Mạch tuần tự\n\n"
+        "Đoạn văn mở đầu cho sơ đồ mạch.\n\n"
+        "Hình 3.2 Sơ đồ cổng AND hai ngõ vào\n"
+        "![](images/fig3_2.png)\n\n"
+        "Figure 3.3 Control unit block diagram\n\n"
+        "![](images/fig3_3.png)\n\n"
+        "Hình 3.4 trình bày sơ đồ khối tổng quát của mạch điều khiển.\n\n"
+        "![](images/fig3_4.png)\n\n"
+        "Hình 3.5 đã liệt kê tất cả các trạng thái chuyển tiếp.\n\n"
+        "![](images/fig3_5.png)\n"
+    )
+    p1 = polish_markdown(raw_caps, PolishOptions(base_dir=tmp_path, inject_frontmatter=False))
+    p2 = polish_markdown(p1.text, PolishOptions(base_dir=tmp_path, inject_frontmatter=False))
+    assert p1.text == p2.text
+
+    # Pre-image captions moved BELOW their images and italicized
+    assert p1.text.index("images/fig3_2.png") < p1.text.index("*Hình 3.2: Sơ đồ cổng AND hai ngõ vào*")
+    assert p1.text.index("images/fig3_3.png") < p1.text.index("*Hình 3.3: Control unit block diagram*")
+    # Prose references MUST stay plain prose above their images (NOT moved or italicized)
+    assert "Hình 3.4 trình bày sơ đồ khối tổng quát của mạch điều khiển." in p1.text
+    assert "*Hình 3.4:" not in p1.text
+    assert p1.text.index("Hình 3.4 trình bày") < p1.text.index("images/fig3_4.png")
+    assert "Hình 3.5 đã liệt kê tất cả các trạng thái chuyển tiếp." in p1.text
+    assert "*Hình 3.5:" not in p1.text
+
+    # 2. Appendix spaced-dot headings & section continuity without ValueError
+    raw_app = (
+        "# Phụ lục A: Cài đặt công cụ\n\n"
+        "## A . 2 Tổng quan\n\n"
+        "## A . 2 . 1 Cài đặt ban đầu\n\n"
+        "## C . 1 . 2 Bảng mã lệnh\n\n"
+        "## A . 4 Mục bị bỏ qua A.3\n"
+    )
+    res_app = polish_markdown(raw_app, PolishOptions(inject_frontmatter=False))
+    assert "## A.2 Tổng quan" in res_app.text
+    assert "### A.2.1 Cài đặt ban đầu" in res_app.text
+    assert "### C.1.2 Bảng mã lệnh" in res_app.text
+    assert any("A.3" in w for w in res_app.warnings)
+
+    # 3. `has_h1` restricted to top 30 non-blank lines: mid-file `# comment` does NOT suppress H1 injection
+    filler_lines = [f"Đoạn văn thứ {k} cung cấp thông tin nền cho chương." for k in range(1, 36)]
+    raw_mid_h1 = "## 5.1 Giới thiệu\n\n" + "\n\n".join(filler_lines) + "\n\n# Ví dụ lạc chỗ ở cuối\n"
+    opts_h1 = PolishOptions(frontmatter=FrontmatterOptions(title="Chương 5: Thiết kế khối số"))
+    h1_run1 = polish_markdown(raw_mid_h1, opts_h1)
+    h1_run2 = polish_markdown(h1_run1.text, opts_h1)
+    assert "# Chương 5: Thiết kế khối số" in h1_run1.text
+    assert h1_run1.text == h1_run2.text
+
+    # 4. `detect_floating_figures` unmasks internal `\ue000MNRSP...\ue001` tokens in warnings
+    raw_float = (
+        "# Chương 6: Test\n\n"
+        "Mạch này <!-- ghi chú nội bộ --> hoạt động ổn định khi\n\n"
+        "![Hình 6.1|400](images/fig3_2.png)\n\n"
+        "*Hình 6.1: Sơ đồ mạch*\n\n"
+        "điện áp nguồn <!-- ghi chú sau --> đạt mức danh định.\n"
+    )
+    res_float = polish_markdown(raw_float, PolishOptions(base_dir=tmp_path, inject_frontmatter=False))
+    assert len(res_float.floating_figures) == 1
+    fw = res_float.floating_figures[0]
+    assert "\ue000" not in fw.before_excerpt and "MNRSP" not in fw.before_excerpt
+    assert "\ue000" not in fw.after_excerpt and "MNRSP" not in fw.after_excerpt
+    assert "\ue000" not in fw.message and "MNRSP" not in fw.message
+    assert "<!-- ghi chú nội bộ -->" in fw.before_excerpt
+    assert "<!-- ghi chú sau -->" in fw.after_excerpt
+
+
+def test_p1_audit_images_tight_near_dup_hamming_and_aspect_ratio_guard(tmp_path: Path) -> None:
+    assert ImageAuditOptions().near_dup_hamming == 2
+
+    imgs = tmp_path / "images"
+    imgs.mkdir(parents=True)
+
+    # Create a horizontal gradient schematic with deterministic dHash
+    base = Image.new("RGB", (600, 300), (255, 255, 255))
+    draw = ImageDraw.Draw(base)
+    for x in range(0, 600, 6):
+        shade = int(20 + (x / 600) * 200)
+        draw.line([(x, 0), (x, 299)], fill=(shade, shade, shade), width=6)
+    p_orig = imgs / "orig.png"
+    base.save(p_orig)
+
+    # 1. Near-duplicate with matching aspect ratio (within ±5%, 600x306 -> 2% diff, Hamming <= 2) -> FLAGGED
+    p_same_ar = imgs / "same_ar_near.png"
+    same_ar = base.resize((600, 306))
+    same_ar.putpixel((0, 0), (240, 240, 240))
+    same_ar.save(p_same_ar)
+
+    # 2. Stretched image with SAME dHash (Hamming == 0) but DIFFERENT aspect ratio (600x450 -> 33% diff) -> NOT flagged!
+    p_diff_ar = imgs / "diff_ar.png"
+    diff_ar = base.resize((600, 450))
+    diff_ar.save(p_diff_ar)
+
+    md = tmp_path / "ch_dup.md"
+    md.write_text(
+        "![](images/orig.png)\n\n"
+        "![](images/same_ar_near.png)\n\n"
+        "![](images/diff_ar.png)\n",
+        encoding="utf-8",
+    )
+
+    rep = audit_images(md, ImageAuditOptions(vault_root=tmp_path))
+    by_name = {Path(it.rel_path).name: it for it in rep.items}
+    assert "near_duplicate" not in by_name["orig.png"].flags
+    assert "near_duplicate" in by_name["same_ar_near.png"].flags
+    assert "near_duplicate" not in by_name["diff_ar.png"].flags
+
 
 

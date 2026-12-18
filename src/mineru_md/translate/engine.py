@@ -678,10 +678,15 @@ def estimate_translation(text: str, opts: Optional[TranslateOptions] = None) -> 
         pending_chunks = list(chunks)
 
     # Conservative token heuristic (~3.6 chars/token for technical English/Markdown).
+    # Vietnamese diacritics inflate output token counts sharply on DeepSeek BPE (~3.8x
+    # observed in E2E: 1,971k / 518k) and ~2.2x on Gemini/Qwen/GLM tokenizers.
     sys_tokens = max(1, int(math.ceil(len(system_prompt) / 3.6)))
     pending_chunk_tokens = sum(max(1, int(math.ceil(len(c) / 3.6))) for c in pending_chunks)
     est_input_tokens = pending_chunk_tokens + sys_tokens * len(pending_chunks)
-    output_multiplier = 1.25 if is_vietnamese_lang(o.target_lang) else 1.15
+    if is_vietnamese_lang(o.target_lang):
+        output_multiplier = 3.8 if cfg.provider == "deepseek" else 2.2
+    else:
+        output_multiplier = 1.15
     est_output_tokens = int(math.ceil(pending_chunk_tokens * output_multiplier))
     est_cost = cfg.preset.estimate_cost(est_input_tokens, est_output_tokens, model=cfg.model)
 

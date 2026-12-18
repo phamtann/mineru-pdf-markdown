@@ -1,6 +1,6 @@
 # Hướng Dẫn Nhanh Thực Chiến — `mineru-pdf-markdown`
 
-Tài liệu tra cứu nhanh (copy-paste PowerShell) cho quy trình 3 tầng: **Modal Serverless L4 / Colab GPU (`book` / `modal` / `colab`) → DeepSeek (`translate`) → Antigravity Neon Skill (`textbook-polish-html`) + Offline MathML HTML**.
+Tài liệu tra cứu nhanh (copy-paste PowerShell) cho quy trình 3 tầng: **Modal Serverless L4 / Colab GPU (`book` / `modal` / `colab`) → Dịch mô-đun Antigravity Hydrogen (`$0` API, an toàn 512k via `translate-agent`) hoặc API (`translate`) → Antigravity Neon Skill (`textbook-polish-html`) + Offline MathML HTML**.
 
 > Mở PowerShell tại `<repo-dir>` và đặt biến CLI một lần cho cả phiên:
 > ```powershell
@@ -67,23 +67,42 @@ Xác nhận `js-runtime: OK`, `katex-cache: OK`, và `modal` đã `Auth Configur
   -o ".\work\<slug>\pdfs" --chapters 1-9 --no-appendix
 ```
 
-### Bước 2 — Trích xuất Modal Serverless L4 (Khuyến nghị) / Colab GPU + Dịch song song DeepSeek (Tầng 1–2)
+### Bước 2 — Trích xuất Modal Serverless L4 (64p/split) + Dịch mô-đun Antigravity Hydrogen (`$0` API) hoặc API (Tầng 1–2)
 Luôn chạy `--dry-run` trước và thử 1–2 chương đầu (`--chapters 1-2`) để kiểm soát chất lượng & chi phí:
 
-**Cách A — Modal Serverless L4 (Khuyến nghị: chạy song song tối đa 4 container L4, không bị hàng chờ HTTP 503, có $30/tháng tín dụng Starter):**
+**Bước 2a — Trích xuất Stage 1 trên Modal Serverless L4 (mặc định `pages_per_split=64`, tự lưu `<slug>.layout.json`, nhận cả `--to convert` hoặc `--to extract`):**
 ```powershell
 # Preview kế hoạch (không gọi Modal, không tốn tiền):
 & $CLI book run --manifest ".\work\<slug>\book_manifest.json" -o ".\work\<slug>" `
   --chapters 1-2 --no-appendix `
   --backend modal --tier standard --modal-max-parallel 4 `
-  --provider deepseek --workers 8 --domain digital --to translate --dry-run
+  --to extract --dry-run
 
-# Chạy thật (tối đa 4 container L4 song song, tự về 0 sau 90s idle -> DeepSeek 8 luồng):
+# Chạy thật (tối đa 4 container L4 song song, tự về 0 sau 90s idle):
 & $CLI book run --manifest ".\work\<slug>\book_manifest.json" -o ".\work\<slug>" `
   --chapters 1-2 --no-appendix `
   --backend modal --tier standard --modal-max-parallel 4 `
-  --provider deepseek --workers 8 --domain digital --to translate
+  --to extract
 ```
+
+**Bước 2b — Dịch Stage 2 không tốn phí API với Antigravity Hydrogen (Mặc định, mô-đun hóa model, chống tràn 512k context):**
+```powershell
+# 1. Xem model dịch & giới hạn lát cắt 512k đang cấu hình (đổi model mới trong mineru-md.toml hoặc .env, KHÔNG cần sửa code):
+& $CLI models list
+& $CLI models show translate --json
+
+# 2. Cắt chương thành các lát cắt an toàn <= 60,000 ký tự nguồn (~1-3 chunk / worker 0%-context <25% ngưỡng 512k):
+& $CLI translate-agent prepare ".\work\<slug>\chapters\<ch>\<ch>.md" `
+  -o "$env:TEMP\mineru_tr_<ch>" --domain digital
+
+# 3. Mỗi lát cắt giao 1 worker Antigravity mới (pin đúng model từ `models show translate`), dịch & kiểm định từng chunk:
+& $CLI translate-agent validate "$env:TEMP\mineru_tr_<ch>\chunk_001.en.md" "$env:TEMP\mineru_tr_<ch>\chunk_001.vi.md"
+
+# 4. Gộp sạch vào <ch>.vi.md và cập nhật .pipeline_state.json ($0.00):
+& $CLI translate-agent merge "$env:TEMP\mineru_tr_<ch>" -o ".\work\<slug>\chapters\<ch>\<ch>.vi.md"
+```
+
+*(Hoặc nếu chạy CLI độc lập ngoài Antigravity bằng API trả phí `deepseek`/`gemini`/`qwen`/`glm`/`<custom-toml>`, chạy `--from translate --to translate --provider deepseek --workers 8 --domain digital --max-cost-usd 5.0 --dry-run` trước khi bỏ `--dry-run`.)*
 - **3 quy tắc tiết kiệm chi phí Modal ($30/tháng Starter):** (1) Worker dùng `@app.function` (KHÔNG dùng Sandbox); (2) KHÔNG truyền `region=` (tránh phụ phí vùng); (3) đặt **Spend Limit** (ví dụ `$25–$30/tháng`) trên Modal Dashboard. Container tự tắt sau 90s (`scaledown_window=90`), không tốn tiền khi rảnh.
 - **Xoay vòng nhiều tài khoản Modal (`--profile` / `--modal-profile` / `MODAL_PROFILE`):** không cần sửa/xóa token trong `.env` — thêm profile vào `~/.modal.toml` (`modal token set --profile <name>`), **deploy worker 1 lần cho mỗi tài khoản mới** (`& $CLI modal deploy --profile <name>`), rồi truyền `--profile <name>` (trên `modal status|deploy|run`) hoặc `--modal-profile <name>` (trên `convert|pipeline|book run`) hoặc đặt `MODAL_PROFILE=<name>` trong `.env` (dùng `--profile env` để ép quay lại token `.env`).
 

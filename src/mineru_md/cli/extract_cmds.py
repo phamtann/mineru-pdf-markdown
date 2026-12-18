@@ -4,8 +4,9 @@ from __future__ import annotations
 
 import argparse
 import json
+import re
 from dataclasses import asdict
-from typing import Any, Dict
+from typing import Any, Dict, Tuple
 
 from rich.markup import escape as rich_escape
 from rich.table import Table
@@ -24,6 +25,7 @@ from mineru_md.extract import (
     resolve_backend_spec,
     split_pdf,
 )
+from mineru_md.extract.pdf_ops import crop_pdf_region
 from mineru_md.logging_utils import (
     log_error,
     log_info,
@@ -184,6 +186,59 @@ def cmd_merge(args: argparse.Namespace) -> int:
     output = nfc_path(args.output).expanduser().resolve()
     total_pages = merge_pdf(inputs, output, password=args.password)
     log_success(f"Merged {len(inputs)} PDF(s) ({total_pages} pages) -> {output}")
+    return 0
+
+
+def _parse_bbox_arg(raw: Any) -> Tuple[float, float, float, float]:
+    if isinstance(raw, (list, tuple)):
+        tokens = list(raw)
+    elif isinstance(raw, str):
+        tokens = [tok for tok in re.split(r"[\s,]+", raw.strip()) if tok]
+    else:
+        raise ValueError(f"Unsupported bbox format: {raw!r}")
+    if len(tokens) != 4:
+        raise ValueError(
+            f"bbox must contain 4 numbers (x0,y0,x1,y1), got {len(tokens)}: {raw!r}"
+        )
+    try:
+        x0, y0, x1, y1 = (float(t) for t in tokens)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"Non-numeric coordinate in bbox {raw!r}") from exc
+    return (x0, y0, x1, y1)
+
+
+def cmd_crop_pdf(args: argparse.Namespace) -> int:
+    raw_pdf = getattr(args, "pdf", None) or getattr(args, "input", None)
+    if not raw_pdf:
+        raise ValueError("Input PDF path is required for crop-pdf.")
+    pdf_path = nfc_path(raw_pdf).expanduser().resolve()
+    output = nfc_path(args.output).expanduser().resolve()
+    page = int(args.page)
+    bbox = _parse_bbox_arg(args.bbox)
+    dpi = int(getattr(args, "dpi", 250) or 250)
+    normalized = bool(getattr(args, "normalized", False))
+
+    out_path = crop_pdf_region(
+        pdf_path,
+        page,
+        bbox,
+        output,
+        dpi=dpi,
+        normalized=normalized,
+    )
+    log_success(f"Cropped {pdf_path.name} page {page} (dpi={dpi}) -> {out_path}")
+    if getattr(args, "json_report", None):
+        write_json_report(
+            args.json_report,
+            {
+                "pdf_path": str(pdf_path),
+                "page": page,
+                "bbox": list(bbox),
+                "dpi": dpi,
+                "normalized": normalized,
+                "output_path": str(out_path),
+            },
+        )
     return 0
 
 

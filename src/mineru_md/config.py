@@ -152,8 +152,20 @@ class ModalConfig:
     app_name: str = "mineru-pdf-markdown"
     function_name: str = "parse_pdf_part"
     tier: str = "standard"
-    pages_per_split: int = 25
+    pages_per_split: int = 64
     max_parallel: int = 4
+
+
+@dataclass
+class ModelsConfig:
+    translate_backend: str = "antigravity"
+    antigravity_translate_model: str = "gemini-4-hydrogen-medium"
+    antigravity_polish_model: str = "gemini-4-neon-high"
+    antigravity_context_window_tokens: int = 512_000
+    antigravity_max_worker_chars: int = 60_000
+    antigravity_max_chunk_chars: int = 20_000
+    antigravity_max_parallel_workers: int = 4
+    custom_providers: Dict[str, Dict[str, Any]] = field(default_factory=dict)
 
 
 @dataclass
@@ -162,6 +174,7 @@ class AppConfig:
     llm: LLMConfig = field(default_factory=LLMConfig)
     html: HtmlConfig = field(default_factory=HtmlConfig)
     modal: ModalConfig = field(default_factory=ModalConfig)
+    models: ModelsConfig = field(default_factory=ModelsConfig)
     config_path: Optional[Path] = None
     env_files: List[Path] = field(default_factory=list)
     _cli_llm_api_key: Optional[str] = field(default=None, repr=False, compare=False)
@@ -231,6 +244,7 @@ class AppConfig:
         llm_cfg = LLMConfig()
         html_cfg = HtmlConfig()
         modal_cfg = ModalConfig()
+        models_cfg = ModelsConfig()
 
         # 3) Apply TOML layer
         t_mineru = toml_data.get("mineru", {})
@@ -249,8 +263,27 @@ class AppConfig:
         if isinstance(t_modal, dict):
             cls._apply_modal_mapping(modal_cfg, t_modal)
 
+        t_models = toml_data.get("models", {})
+        if isinstance(t_models, dict):
+            cls._apply_models_mapping(models_cfg, t_models)
+
+        # Register declarative [models.providers.<name>] entries BEFORE _apply_env
+        # so custom provider API key / base_url / model env vars are resolved automatically.
+        if models_cfg.custom_providers:
+            from mineru_md.llm.registry import register_custom_providers_from_config
+
+            register_custom_providers_from_config(
+                cls(
+                    mineru=mineru_cfg,
+                    llm=llm_cfg,
+                    html=html_cfg,
+                    modal=modal_cfg,
+                    models=models_cfg,
+                )
+            )
+
         # 4) Apply Environment layer (overrides TOML)
-        cls._apply_env(mineru_cfg, llm_cfg, html_cfg, merged_env, modal_cfg)
+        cls._apply_env(mineru_cfg, llm_cfg, html_cfg, merged_env, modal_cfg, models_cfg)
 
         # 5) Apply CLI overrides (highest priority)
         cli_llm_api_key: Optional[str] = None
@@ -258,20 +291,26 @@ class AppConfig:
         cli_llm_model: Optional[str] = None
         if cli_overrides:
             cli_llm_api_key, cli_llm_base_url, cli_llm_model = cls._apply_cli_overrides(
-                mineru_cfg, llm_cfg, html_cfg, cli_overrides, modal_cfg
+                mineru_cfg, llm_cfg, html_cfg, cli_overrides, modal_cfg, models_cfg
             )
 
-        return cls(
+        cfg_obj = cls(
             mineru=mineru_cfg,
             llm=llm_cfg,
             html=html_cfg,
             modal=modal_cfg,
+            models=models_cfg,
             config_path=toml_path,
             env_files=loaded_env_files,
             _cli_llm_api_key=cli_llm_api_key,
             _cli_llm_base_url=cli_llm_base_url,
             _cli_llm_model=cli_llm_model,
         )
+        if models_cfg.custom_providers:
+            from mineru_md.llm.registry import register_custom_providers_from_config
+
+            register_custom_providers_from_config(cfg_obj)
+        return cfg_obj
 
     @staticmethod
     def _apply_mineru_mapping(cfg: MinerUConfig, data: Mapping[str, Any]) -> None:
@@ -384,12 +423,84 @@ class AppConfig:
                 cfg.max_parallel = v
 
     @staticmethod
+    def _apply_models_mapping(cfg: ModelsConfig, data: Mapping[str, Any]) -> None:
+        if data.get("translate_backend"):
+            cfg.translate_backend = str(data["translate_backend"]).strip().lower()
+        if data.get("antigravity_translate_model"):
+            cfg.antigravity_translate_model = str(data["antigravity_translate_model"]).strip()
+        if data.get("antigravity_polish_model"):
+            cfg.antigravity_polish_model = str(data["antigravity_polish_model"]).strip()
+        if data.get("antigravity_context_window_tokens") is not None:
+            v = _parse_int(data["antigravity_context_window_tokens"], cfg.antigravity_context_window_tokens)
+            if v is not None and v >= 1:
+                cfg.antigravity_context_window_tokens = v
+        if data.get("antigravity_max_worker_chars") is not None:
+            v = _parse_int(data["antigravity_max_worker_chars"], cfg.antigravity_max_worker_chars)
+            if v is not None and v >= 1:
+                cfg.antigravity_max_worker_chars = v
+        if data.get("antigravity_max_chunk_chars") is not None:
+            v = _parse_int(data["antigravity_max_chunk_chars"], cfg.antigravity_max_chunk_chars)
+            if v is not None and v >= 1:
+                cfg.antigravity_max_chunk_chars = v
+        if data.get("antigravity_max_parallel_workers") is not None:
+            v = _parse_int(data["antigravity_max_parallel_workers"], cfg.antigravity_max_parallel_workers)
+            if v is not None and v >= 1:
+                cfg.antigravity_max_parallel_workers = v
+
+        # Nested [models.antigravity] section
+        t_ag = data.get("antigravity")
+        if isinstance(t_ag, Mapping):
+            t_mod = t_ag.get("translate_model") or t_ag.get("antigravity_translate_model")
+            if t_mod:
+                cfg.antigravity_translate_model = str(t_mod).strip()
+            p_mod = t_ag.get("polish_model") or t_ag.get("antigravity_polish_model")
+            if p_mod:
+                cfg.antigravity_polish_model = str(p_mod).strip()
+            ctx = (
+                t_ag.get("context_window_tokens")
+                if t_ag.get("context_window_tokens") is not None
+                else t_ag.get("context_tokens")
+            )
+            if ctx is not None:
+                v = _parse_int(ctx, cfg.antigravity_context_window_tokens)
+                if v is not None and v >= 1:
+                    cfg.antigravity_context_window_tokens = v
+            if t_ag.get("max_worker_chars") is not None:
+                v = _parse_int(t_ag["max_worker_chars"], cfg.antigravity_max_worker_chars)
+                if v is not None and v >= 1:
+                    cfg.antigravity_max_worker_chars = v
+            if t_ag.get("max_chunk_chars") is not None:
+                v = _parse_int(t_ag["max_chunk_chars"], cfg.antigravity_max_chunk_chars)
+                if v is not None and v >= 1:
+                    cfg.antigravity_max_chunk_chars = v
+            par = (
+                t_ag.get("max_parallel_workers")
+                if t_ag.get("max_parallel_workers") is not None
+                else t_ag.get("max_parallel")
+            )
+            if par is not None:
+                v = _parse_int(par, cfg.antigravity_max_parallel_workers)
+                if v is not None and v >= 1:
+                    cfg.antigravity_max_parallel_workers = v
+
+        # Nested [models.providers.<name>] or custom_providers mapping
+        for prov_container_key in ("providers", "custom_providers"):
+            t_provs = data.get(prov_container_key)
+            if isinstance(t_provs, Mapping):
+                for prov_name, prov_spec in t_provs.items():
+                    if isinstance(prov_spec, Mapping):
+                        norm = str(prov_name).strip().lower()
+                        if norm:
+                            cfg.custom_providers[norm] = dict(prov_spec)
+
+    @staticmethod
     def _apply_env(
         mineru_cfg: MinerUConfig,
         llm_cfg: LLMConfig,
         html_cfg: HtmlConfig,
         env: Mapping[str, str],
         modal_cfg: Optional[ModalConfig] = None,
+        models_cfg: Optional[ModelsConfig] = None,
     ) -> None:
         # MinerU env vars
         if env.get("MINERU_BACKEND"):
@@ -511,6 +622,47 @@ class AppConfig:
                 if v is not None and v >= 1:
                     modal_cfg.max_parallel = v
 
+        # Modular ModelsConfig env vars
+        if models_cfg is not None:
+            if env.get("MINERU_TRANSLATE_BACKEND"):
+                models_cfg.translate_backend = env["MINERU_TRANSLATE_BACKEND"].strip().lower()
+            if env.get("MINERU_ANTIGRAVITY_TRANSLATE_MODEL"):
+                models_cfg.antigravity_translate_model = env[
+                    "MINERU_ANTIGRAVITY_TRANSLATE_MODEL"
+                ].strip()
+            if env.get("MINERU_ANTIGRAVITY_POLISH_MODEL"):
+                models_cfg.antigravity_polish_model = env[
+                    "MINERU_ANTIGRAVITY_POLISH_MODEL"
+                ].strip()
+            if env.get("MINERU_ANTIGRAVITY_CONTEXT_TOKENS"):
+                v = _parse_int(
+                    env["MINERU_ANTIGRAVITY_CONTEXT_TOKENS"],
+                    models_cfg.antigravity_context_window_tokens,
+                )
+                if v is not None and v >= 1:
+                    models_cfg.antigravity_context_window_tokens = v
+            if env.get("MINERU_ANTIGRAVITY_MAX_WORKER_CHARS"):
+                v = _parse_int(
+                    env["MINERU_ANTIGRAVITY_MAX_WORKER_CHARS"],
+                    models_cfg.antigravity_max_worker_chars,
+                )
+                if v is not None and v >= 1:
+                    models_cfg.antigravity_max_worker_chars = v
+            if env.get("MINERU_ANTIGRAVITY_MAX_CHUNK_CHARS"):
+                v = _parse_int(
+                    env["MINERU_ANTIGRAVITY_MAX_CHUNK_CHARS"],
+                    models_cfg.antigravity_max_chunk_chars,
+                )
+                if v is not None and v >= 1:
+                    models_cfg.antigravity_max_chunk_chars = v
+            if env.get("MINERU_ANTIGRAVITY_MAX_PARALLEL"):
+                v = _parse_int(
+                    env["MINERU_ANTIGRAVITY_MAX_PARALLEL"],
+                    models_cfg.antigravity_max_parallel_workers,
+                )
+                if v is not None and v >= 1:
+                    models_cfg.antigravity_max_parallel_workers = v
+
     @classmethod
     def _apply_cli_overrides(
         cls,
@@ -519,6 +671,7 @@ class AppConfig:
         html_cfg: HtmlConfig,
         overrides: Mapping[str, Any],
         modal_cfg: Optional[ModalConfig] = None,
+        models_cfg: Optional[ModelsConfig] = None,
     ) -> Tuple[Optional[str], Optional[str], Optional[str]]:
         cli_llm_api_key: Optional[str] = None
         cli_llm_base_url: Optional[str] = None
@@ -538,6 +691,8 @@ class AppConfig:
             cls._apply_html_mapping(html_cfg, overrides["html"])
         if modal_cfg is not None and isinstance(overrides.get("modal"), Mapping):
             cls._apply_modal_mapping(modal_cfg, overrides["modal"])
+        if models_cfg is not None and isinstance(overrides.get("models"), Mapping):
+            cls._apply_models_mapping(models_cfg, overrides["models"])
 
         # Also support convenient flat CLI keys
         flat_mineru_keys = {
@@ -624,6 +779,22 @@ class AppConfig:
                 flat_modal["max_parallel"] = overrides["modal_max_parallel"]
             if flat_modal:
                 cls._apply_modal_mapping(modal_cfg, flat_modal)
+
+        if models_cfg is not None:
+            flat_models_keys = {
+                "translate_backend",
+                "antigravity_translate_model",
+                "antigravity_polish_model",
+                "antigravity_context_window_tokens",
+                "antigravity_max_worker_chars",
+                "antigravity_max_chunk_chars",
+                "antigravity_max_parallel_workers",
+            }
+            flat_models = {
+                k: v for k, v in overrides.items() if k in flat_models_keys and v is not None
+            }
+            if flat_models:
+                cls._apply_models_mapping(models_cfg, flat_models)
         return cli_llm_api_key, cli_llm_base_url, cli_llm_model
 
     @staticmethod
@@ -735,6 +906,7 @@ class AppConfig:
             "llm": asdict(self.llm),
             "html": asdict(self.html),
             "modal": asdict(self.modal),
+            "models": asdict(self.models),
             "config_path": str(self.config_path) if self.config_path else None,
             "env_files": [str(p) for p in self.env_files],
         }
@@ -742,6 +914,11 @@ class AppConfig:
             data["mineru"]["api_key"] = _redact(data["mineru"]["api_key"])
             data["modal"]["token_id"] = _redact(data["modal"].get("token_id"))
             data["modal"]["token_secret"] = _redact(data["modal"].get("token_secret"))
+            custom_provs = data["models"].get("custom_providers")
+            if isinstance(custom_provs, dict):
+                for _pname, pspec in custom_provs.items():
+                    if isinstance(pspec, dict) and pspec.get("api_key"):
+                        pspec["api_key"] = _redact(str(pspec["api_key"]))
             for secret_field in (
                 "api_key",
                 "deepseek_api_key",
@@ -768,5 +945,6 @@ __all__ = [
     "LLMConfig",
     "HtmlConfig",
     "ModalConfig",
+    "ModelsConfig",
     "AppConfig",
 ]

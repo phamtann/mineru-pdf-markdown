@@ -274,6 +274,29 @@ def _infer_chapter_and_title(body: str) -> Tuple[Optional[Union[int, str]], Opti
     return None, None
 
 
+_ALIAS_CH_PAD_RE = re.compile(r"\b(chương|chapter)\s+0*(\d+)\b", re.IGNORECASE)
+
+
+def _alias_dedupe_key(s: str) -> str:
+    """Normalize an alias key so zero-padded chapter prefixes compare equal (`Chương 01` == `Chương 1`)."""
+    norm = unicodedata.normalize("NFC", s).strip()
+    return _ALIAS_CH_PAD_RE.sub(lambda m: f"{m.group(1).lower()} {int(m.group(2))}", norm)
+
+
+def _dedupe_aliases(items: List[str]) -> List[str]:
+    seen: set[str] = set()
+    out: List[str] = []
+    for item in items:
+        s = str(item).strip()
+        if not s:
+            continue
+        key = _alias_dedupe_key(s)
+        if key not in seen:
+            seen.add(key)
+            out.append(s)
+    return out
+
+
 def _dedupe_str_list(items: List[str]) -> List[str]:
     seen: set[str] = set()
     out: List[str] = []
@@ -354,10 +377,15 @@ def ensure_frontmatter(
         meta.setdefault("source_pages", "")
 
     # aliases (retain existing list OR scalar string + old filename stem + opts.aliases)
-    aliases: List[str] = []
-    if not opts.overwrite and "aliases" in meta:
-        aliases.extend(_as_str_list(meta.get("aliases")))
-    if opts.source_stem:
+    # When frontmatter ALREADY exists with non-empty `aliases` (and not overwrite), do NOT
+    # append `opts.source_stem` so Pass 2 on a renamed chapter file is 100% 0-byte identical.
+    existing_aliases: List[str] = (
+        _as_str_list(meta.get("aliases"))
+        if (not opts.overwrite and "aliases" in meta)
+        else []
+    )
+    aliases: List[str] = list(existing_aliases)
+    if opts.source_stem and not (raw_block is not None and existing_aliases and not opts.overwrite):
         aliases.append(opts.source_stem)
     if opts.aliases:
         aliases.extend(opts.aliases)
@@ -365,7 +393,7 @@ def ensure_frontmatter(
         # Add clean dash-formatted alias (e.g. `Chương 10 - Thiết kế mạch tuần tự`)
         dash_title = re.sub(r":\s*", " - ", str(meta["title"]), count=1)
         aliases.append(dash_title)
-    meta["aliases"] = _dedupe_str_list(aliases)
+    meta["aliases"] = _dedupe_aliases(aliases)
 
     # tags (retain existing list OR scalar string)
     tags: List[str] = []

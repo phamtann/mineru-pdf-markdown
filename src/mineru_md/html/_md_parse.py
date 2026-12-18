@@ -30,7 +30,8 @@ CAPTION_NUM_PAT = r"e?(?:[A-Z][.\-]\d+|\d+)(?:[.\-]\d+)*[a-z]?"
 # Prose reference verbs that indicate a normal sentence mentioning a figure/table
 # rather than a figure/table caption (only applied when no `:` follows the number).
 _PROSE_REF_VERB_RE = re.compile(
-    r"^(?:\([a-z]\)\s+)?(?:trình\s+bày|cho\s+thấy|minh\s+họa|mô\s+tả|hiển\s+thị|chỉ\s+ra|"
+    r"^(?:\([a-z]\)\s+)?(?:đã\s+|và\s+(?:e?[A-Z][.\-]|e)?\d|"
+    r"trình\s+bày|cho\s+thấy|minh\s+họa|mô\s+tả|hiển\s+thị|chỉ\s+ra|"
     r"liệt\s+kê|biểu\s+diễn|so\s+sánh|cho\s+biết|nêu\s+rõ|tổng\s+hợp|"
     r"tóm\s+tắt|thêm\b|sửa\s+đổi|xem\b|"
     r"cung\s+cấp|đưa\s+ra|xem\s+xét|là\b|có\b|được\b|"

@@ -9,7 +9,7 @@ from __future__ import annotations
 import math
 import os
 from dataclasses import dataclass
-from typing import Dict, Mapping, Optional, Tuple
+from typing import Dict, List, Mapping, Optional, Tuple
 
 from mineru_md.logging_utils import log_warn
 
@@ -276,6 +276,22 @@ PROVIDER_PRESETS: Dict[str, ProviderPreset] = {
         notes="Generic OpenAI-compatible provider reading LLM_* (with legacy OPENAI_* fallback).",
     ),
 }
+
+
+def register_provider_preset(preset: ProviderPreset) -> ProviderPreset:
+    """Register or override a ``ProviderPreset`` dynamically in ``PROVIDER_PRESETS``."""
+    if not isinstance(preset, ProviderPreset):
+        raise TypeError(f"Expected ProviderPreset, got {type(preset).__name__}")
+    key = (preset.name or "").strip().lower()
+    if not key:
+        raise ValueError("ProviderPreset.name must be a non-empty string.")
+    PROVIDER_PRESETS[key] = preset
+    return preset
+
+
+def list_provider_presets() -> List[ProviderPreset]:
+    """Return all currently registered ``ProviderPreset`` definitions."""
+    return list(PROVIDER_PRESETS.values())
 
 
 def get_preset(name: Optional[str] = None) -> ProviderPreset:

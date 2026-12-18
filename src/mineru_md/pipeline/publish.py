@@ -102,7 +102,7 @@ class PublishResult:
     images_deduplicated_total: int = 0
     image_collisions_resolved: int = 0
     stale_files: List[Path] = field(default_factory=list)
-    snippet_status: str = "not-applicable"  # "ok" | "missing" | "outdated" | "not-applicable"
+    snippet_status: str = "not-applicable"  # "ok" | "missing" | "outdated" | "unreadable" | "not-applicable"
     warnings: List[str] = field(default_factory=list)
     errors: List[str] = field(default_factory=list)
     total_duration_seconds: float = 0.0
@@ -249,10 +249,16 @@ def _check_obsidian_snippet(
             "Copy 'assets/obsidian/textbook-layout.css' into "
             f"'{snippet}' and enable it under Settings -> Appearance -> CSS snippets.",
         )
+    cur_sha = file_fingerprint(snippet)
+    if cur_sha is None:
+        return (
+            "unreadable",
+            f"Unable to read Obsidian CSS snippet at {snippet}. "
+            "Check file permissions or ensure the snippet file is accessible.",
+        )
     if canonical is not None:
-        cur_sha = file_fingerprint(snippet)
         ref_sha = file_fingerprint(canonical)
-        if cur_sha and ref_sha and cur_sha != ref_sha:
+        if ref_sha and cur_sha != ref_sha:
             return (
                 "outdated",
                 f"Obsidian CSS snippet at {snippet} differs from repository "

@@ -112,7 +112,7 @@ class ModalRunOptions:
     function_name: str = DEFAULT_MODAL_FUNCTION_NAME
     tier: str = "standard"
     language: str = "en"
-    pages_per_split: int = 25
+    pages_per_split: int = 64
     max_parallel: int = 4
     resume: bool = True
     merge: bool = True
@@ -1084,7 +1084,7 @@ class ModalExtractionBackend(ExtractionBackend):
         out_dir: Path,
         opts: Optional[ExtractOptions] = None,
     ) -> ExtractResult:
-        options = opts or ExtractOptions(pages_per_split=25)
+        options = opts or ExtractOptions(pages_per_split=64)
         dest_dir = nfc_path(out_dir).expanduser().resolve()
         dest_dir.mkdir(parents=True, exist_ok=True)
         in_path = nfc_path(pdf_path).expanduser().resolve()
@@ -1140,10 +1140,10 @@ class ModalExtractionBackend(ExtractionBackend):
                     else (
                         base_opts.pages_per_split
                         if base_opts
-                        else getattr(modal_cfg, "pages_per_split", 25)
+                        else getattr(modal_cfg, "pages_per_split", 64)
                     )
                 )
-                or 25
+                or 64
             )
             raw_profile = (
                 options.extra.get("modal_profile")

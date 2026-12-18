@@ -968,3 +968,210 @@ def test_dead_make_progress_removed() -> None:
 
     assert not hasattr(lu, "make_progress")
 
+
+# --------------------------------------------------------------------------- #
+# Layout JSON Preservation & Deterministic PDF Crop Helper
+# --------------------------------------------------------------------------- #
+def test_consolidator_preserves_layout_json_and_skips_malformed(tmp_path: Path) -> None:
+    # 1) Directory consolidation with natural part order, content_list + middle JSON, and malformed JSON
+    src_dir = tmp_path / "layout_src"
+    p1 = src_dir / "part_1"
+    p2 = src_dir / "part_2"
+    p10 = src_dir / "part_10"
+    for p in (p1, p2, p10):
+        p.mkdir(parents=True)
+
+    (p1 / "full.md").write_text("# Part 1\n", encoding="utf-8")
+    (p1 / "doc_content_list.json").write_text(
+        json.dumps([{"type": "image", "bbox": [100, 200, 500, 600], "page_idx": 0}]),
+        encoding="utf-8",
+    )
+    (p1 / "doc_middle.json").write_text(
+        json.dumps({"pdf_info": [{"page_idx": 0}]}),
+        encoding="utf-8",
+    )
+
+    (p2 / "full.md").write_text("# Part 2\n", encoding="utf-8")
+    (p2 / "broken_content_list.json").write_text("{not valid json", encoding="utf-8")
+
+    (p10 / "full.md").write_text("# Part 10\n", encoding="utf-8")
+    (p10 / "nested").mkdir()
+    (p10 / "nested" / "ch_content_list_v2.json").write_text(
+        json.dumps([{"type": "table", "bbox": [50, 100, 950, 800], "page_idx": 1}]),
+        encoding="utf-8",
+    )
+
+    out_dir = tmp_path / "layout_out"
+    res = consolidate_directory(
+        src_dir,
+        out_dir,
+        opts=ConsolidateOptions(merge=True, output_stem="chapter_01"),
+    )
+    assert res.parts_count == 3
+    assert res.layout_json == out_dir / "chapter_01.layout.json"
+    assert res.layout_json.is_file()
+
+    payload = json.loads(res.layout_json.read_text(encoding="utf-8"))
+    assert "parts" in payload
+    assert len(payload["parts"]) == 3
+    assert [(e["part_index"], e["source_file"]) for e in payload["parts"]] == [
+        (1, "doc_content_list.json"),
+        (1, "doc_middle.json"),
+        (3, "nested/ch_content_list_v2.json"),
+    ]
+    assert payload["parts"][0]["items"] == [
+        {"type": "image", "bbox": [100, 200, 500, 600], "page_idx": 0}
+    ]
+    assert payload["parts"][1]["items"] == [{"pdf_info": [{"page_idx": 0}]}]
+    assert payload["parts"][2]["items"] == [
+        {"type": "table", "bbox": [50, 100, 950, 800], "page_idx": 1}
+    ]
+
+    # 2) ZIP ingestion (ingest_colab_output) preserves layout JSON too
+    zpath = tmp_path / "chapter_02.zip"
+    with zipfile.ZipFile(zpath, "w") as zf:
+        zf.writestr("p0001_0064/full.md", "# Chapter 2\n")
+        zf.writestr(
+            "p0001_0064/content_list.json",
+            json.dumps([{"type": "text", "text": "hello", "bbox": [10, 20, 300, 400]}]),
+        )
+    zip_out = tmp_path / "zip_layout_out"
+    res_zip = ingest_colab_output(zpath, zip_out)
+    assert res_zip.layout_json == zip_out / "chapter_02.layout.json"
+    assert res_zip.layout_json.is_file()
+    zip_payload = json.loads(res_zip.layout_json.read_text(encoding="utf-8"))
+    assert len(zip_payload["parts"]) == 1
+    assert zip_payload["parts"][0]["source_file"] == "content_list.json"
+
+    # 3) Missing layout JSON leaves layout_json=None and does not create a file
+    plain_dir = tmp_path / "plain_src"
+    (plain_dir / "part_1").mkdir(parents=True)
+    (plain_dir / "part_1" / "full.md").write_text("# Plain\n", encoding="utf-8")
+    plain_out = tmp_path / "plain_out"
+    res_plain = consolidate_directory(plain_dir, plain_out, opts=ConsolidateOptions(output_stem="plain"))
+    assert res_plain.layout_json is None
+    assert not (plain_out / "plain.layout.json").exists()
+
+
+def test_crop_pdf_region_missing_pypdfium2_and_crop_modes(
+    tmp_path: Path, make_pdf, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import argparse
+    import sys
+    import types
+    from PIL import Image
+    from mineru_md.cli.extract_cmds import cmd_crop_pdf
+    from mineru_md.extract.pdf_ops import crop_pdf_region
+
+    pdf = make_pdf("figures.pdf", num_pages=2)
+
+    # 1) Missing pypdfium2 raises exact actionable RuntimeError
+    monkeypatch.setitem(sys.modules, "pypdfium2", None)  # type: ignore[arg-type]
+    with pytest.raises(
+        RuntimeError,
+        match=r"pypdfium2 is required for crop-pdf\. Install with: uv sync --extra crop",
+    ):
+        crop_pdf_region(pdf, 1, (0.0, 0.0, 1.0, 1.0), tmp_path / "missing.png")
+
+    # 2) Mock pypdfium2 returning a 400x200 image with 4 distinct colored quadrants
+    quad_img = Image.new("RGB", (400, 200), color=(0, 0, 0))
+    for x in range(400):
+        for y in range(200):
+            if x < 200 and y < 100:
+                quad_img.putpixel((x, y), (255, 0, 0))  # Top-Left: Red
+            elif x >= 200 and y < 100:
+                quad_img.putpixel((x, y), (0, 255, 0))  # Top-Right: Green
+            elif x < 200 and y >= 100:
+                quad_img.putpixel((x, y), (0, 0, 255))  # Bottom-Left: Blue
+            else:
+                quad_img.putpixel((x, y), (255, 255, 0))  # Bottom-Right: Yellow
+
+    seen_scales: List[float] = []
+
+    class _FakeBitmap:
+        def to_pil(self) -> Image.Image:
+            return quad_img.copy()
+
+        def close(self) -> None:
+            pass
+
+    class _FakePage:
+        def render(self, *, scale: float = 1.0) -> _FakeBitmap:
+            seen_scales.append(scale)
+            return _FakeBitmap()
+
+        def close(self) -> None:
+            pass
+
+    class _FakeDoc:
+        def __init__(self, _path: str) -> None:
+            self._pages = [_FakePage(), _FakePage()]
+
+        def __len__(self) -> int:
+            return len(self._pages)
+
+        def __getitem__(self, idx: int) -> _FakePage:
+            return self._pages[idx]
+
+        def close(self) -> None:
+            pass
+
+    fake_pdfium = types.ModuleType("pypdfium2")
+    fake_pdfium.PdfDocument = _FakeDoc  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "pypdfium2", fake_pdfium)
+
+    # Auto-detected [0..1] normalized bbox -> Top-Right quadrant (Green) as PNG
+    out_png = crop_pdf_region(pdf, 1, (0.5, 0.0, 1.0, 0.5), tmp_path / "tr.png", dpi=250)
+    assert out_png.is_file()
+    with Image.open(out_png) as im:
+        assert im.size == (200, 100)
+        assert im.getpixel((50, 50)) == (0, 255, 0)
+    assert seen_scales[-1] == pytest.approx(250.0 / 72.0)
+
+    # Explicit normalized=True MinerU [0..1000] bbox -> Bottom-Left quadrant (Blue) as WebP
+    out_webp = crop_pdf_region(
+        pdf, 2, (0, 500, 500, 1000), tmp_path / "bl.webp", dpi=144, normalized=True
+    )
+    assert out_webp.is_file()
+    with Image.open(out_webp) as im:
+        assert im.size == (200, 100)
+        r, g, b = im.convert("RGB").getpixel((50, 50))
+        assert b > 200 and r < 40 and g < 40
+    assert seen_scales[-1] == pytest.approx(2.0)
+
+    # Pixel coordinates (normalized=False, > 1.0) -> Bottom-Right quadrant (Yellow)
+    out_px = crop_pdf_region(pdf, 1, (200, 100, 400, 200), tmp_path / "br.png")
+    with Image.open(out_px) as im:
+        assert im.size == (200, 100)
+        assert im.getpixel((50, 50)) == (255, 255, 0)
+
+    # CLI handler cmd_crop_pdf with comma-separated MinerU bbox & json_report
+    cli_out = tmp_path / "cli_crop.png"
+    cli_report = tmp_path / "cli_crop_report.json"
+    rc = cmd_crop_pdf(
+        argparse.Namespace(
+            pdf=str(pdf),
+            page=1,
+            bbox="0,0,500,500",
+            output=str(cli_out),
+            dpi=250,
+            normalized=True,
+            json_report=str(cli_report),
+        )
+    )
+    assert rc == 0
+    assert cli_out.is_file()
+    with Image.open(cli_out) as im:
+        assert im.size == (200, 100)
+        assert im.getpixel((50, 50)) == (255, 0, 0)
+    rep = json.loads(cli_report.read_text(encoding="utf-8"))
+    assert rep["page"] == 1
+    assert rep["bbox"] == [0.0, 0.0, 500.0, 500.0]
+    assert rep["normalized"] is True
+
+    # Invalid page & inverted bbox raise cleanly
+    with pytest.raises(InvalidPageRangeError):
+        crop_pdf_region(pdf, 5, (0.0, 0.0, 1.0, 1.0), tmp_path / "oob.png")
+    with pytest.raises(ValueError, match="Invalid bbox"):
+        crop_pdf_region(pdf, 1, (0.8, 0.0, 0.2, 1.0), tmp_path / "inv.png")
+

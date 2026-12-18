@@ -1310,6 +1310,22 @@ class _DocumentCompiler:
         prefix = "bang" if cls._is_table_kind(kind) else "hinh"
         return f"{prefix}-{num}"
 
+    def _starts_table_block(self, lines: list[str], idx: int) -> bool:
+        """Return True if ``lines[idx]`` starts a GFM table or closed raw HTML ``<table>``."""
+        n = len(lines)
+        if idx >= n:
+            return False
+        s = lines[idx].strip()
+        if not s:
+            return False
+        if "|" in s and idx + 1 < n and _is_gfm_separator(lines[idx + 1]) is not None:
+            return True
+        if re.match(r"^<table\b", s, flags=re.IGNORECASE) and any(
+            "</table>" in lines[k].lower() for k in range(idx, n)
+        ):
+            return True
+        return False
+
     def _starts_attachable_media(
         self,
         lines: list[str],
@@ -1347,6 +1363,7 @@ class _DocumentCompiler:
         *,
         has_top_caption: bool = False,
         allow_multi: bool = False,
+        allow_table_caption: bool = False,
     ) -> tuple[list[tuple[str, str, str]], int]:
         """Consume trailing figure caption(s) after a media block.
 
@@ -1356,6 +1373,11 @@ class _DocumentCompiler:
         raw HTML tables, code blocks), consumes at most ONE trailing caption so a
         misplaced 2nd caption is never swallowed and remains visible to
         ``no_orphan_p_captions``.
+
+        When ``allow_table_caption=True`` (image figures only, e.g. image-rendered
+        tables with ``*Bảng X.Y:*`` / ``**Bảng X.Y:**`` placed directly below), also
+        attaches a trailing table caption as ``<figcaption>`` provided the caption
+        is NOT immediately followed by another attachable table/image.
 
         Does not steal a caption that sits directly above the next media block
         (image/table/code) when the current block already has a caption (either
@@ -1370,6 +1392,13 @@ class _DocumentCompiler:
                 break
             cap = _parse_figure_caption(lines[peek])
             if cap is None:
+                if allow_table_caption and not caps and not has_top_caption:
+                    tbl_cap = _parse_table_caption(lines[peek])
+                    if tbl_cap is not None:
+                        after_peek = self._skip_blank(lines, peek + 1)
+                        if not (after_peek < n and self._starts_table_block(lines, after_peek)):
+                            caps.append(tbl_cap)
+                            i = peek + 1
                 break
             if caps or has_top_caption:
                 after_peek = self._skip_blank(lines, peek + 1)
@@ -1693,12 +1722,14 @@ class _DocumentCompiler:
                 break
             break
 
-        # Consume trailing *Hình X.y: ...* caption(s) (image grid allows merged 2nd caption)
+        # Consume trailing *Hình X.y: ...* caption(s) (image grid allows merged 2nd caption
+        # and trailing *Bảng X.y:* / **Bảng X.y:** captions for image-rendered tables)
         caps, i = self._consume_trailing_fig_captions(
             lines,
             i,
             has_top_caption=(pending_caption is not None),
             allow_multi=True,
+            allow_table_caption=True,
         )
 
         fig_id_attr = ""
@@ -1786,6 +1817,7 @@ class _DocumentCompiler:
             i,
             has_top_caption=(pending_caption is not None),
             allow_multi=True,
+            allow_table_caption=True,
         )
 
         fig_id_attr = ""
@@ -2245,6 +2277,36 @@ class _DocumentCompiler:
 # ---------------------------------------------------------------------------
 
 
+def _format_chapter_labels(chapter: Any) -> Optional[tuple[str, str]]:
+    """Return ``(pill_inner_html, toc_heading_label)`` for ``chapter`` metadata, or ``None``.
+
+    Labels appendix letters/identifiers (``'A'``, ``'B'``, ``'eC'``, ``'Phụ lục B'``,
+    ``'Appendix C'``) as ``Phụ lục <X>`` / ``Mục lục Phụ lục <X>`` instead of ``Chương <X>``.
+    """
+    if chapter is None or isinstance(chapter, bool):
+        return None
+    raw = str(chapter).strip()
+    if not raw:
+        return None
+    m_pref = re.fullmatch(r"(?:Phụ\s*lục|Appendix)\s+([A-Za-z0-9]+)", raw, flags=re.IGNORECASE)
+    if m_pref:
+        app_id = m_pref.group(1)
+        return (
+            f"<strong>Phụ lục {html_lib.escape(app_id)}</strong>",
+            f"Mục lục Phụ lục {app_id}",
+        )
+    if re.fullmatch(r"e?[A-Za-z]", raw):
+        app_id = raw[0] + raw[1].upper() if len(raw) == 2 else raw.upper()
+        return (
+            f"<strong>Phụ lục {html_lib.escape(app_id)}</strong>",
+            f"Mục lục Phụ lục {app_id}",
+        )
+    return (
+        f"<strong>Chương:</strong> {html_lib.escape(raw)}",
+        f"Mục lục Chương {raw}",
+    )
+
+
 def build_html(
     md_path: Path | str,
     out_path: Path | str | None = None,
@@ -2316,9 +2378,10 @@ def build_html(
         meta_pills.append(
             f'            <span class="meta-pill"><strong>Trang nguồn:</strong> {html_lib.escape(source_pages)}</span>'
         )
-    if chapter is not None and str(chapter).strip() != "":
+    chapter_labels = _format_chapter_labels(chapter)
+    if chapter_labels is not None:
         meta_pills.append(
-            f'            <span class="meta-pill"><strong>Chương:</strong> {html_lib.escape(str(chapter))}</span>'
+            f'            <span class="meta-pill">{chapter_labels[0]}</span>'
         )
 
     eyebrow_html = (
@@ -2345,7 +2408,7 @@ def build_html(
         f'<a class="toc-link" href="#{e.id}" data-target="{e.id}">{e.html}</a></li>'
         for e in compiler.toc
     ]
-    toc_heading_label = f"Mục lục Chương {chapter}" if chapter is not None else "Mục lục"
+    toc_heading_label = chapter_labels[1] if chapter_labels is not None else "Mục lục"
 
     # Build Footer
     footer_left = " — ".join(p for p in (book, authors_str) if p) or title

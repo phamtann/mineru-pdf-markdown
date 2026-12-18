@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import json
 import re
 import shutil
 import tempfile
@@ -11,7 +12,7 @@ import urllib.parse
 import zipfile
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 
 from mineru_md.logging_utils import log_warn, nfc_path, nfc_str
 
@@ -126,6 +127,7 @@ class ConsolidateResult:
     images_unique: int
     images_deduplicated: int
     missing_images: List[str] = field(default_factory=list)
+    layout_json: Optional[Path] = None
 
 
 def sha256_file(path: Path) -> str:
@@ -182,6 +184,49 @@ def find_markdown(part_dir: Path) -> Optional[Path]:
         if m.name.lower() == "full.md":
             return m
     return max(md_files, key=lambda p: p.stat().st_size)
+
+
+def _is_layout_json_name(filename: str) -> bool:
+    low = nfc_str(filename).lower()
+    return low.endswith(".json") and ("content_list" in low or low.endswith("_middle.json"))
+
+
+def find_layout_jsons(
+    part_dir: Path,
+    *,
+    md_stem: Optional[str] = None,
+    single_part: bool = True,
+) -> List[Path]:
+    """Locate MinerU layout JSON files (``*content_list*.json`` or ``*_middle.json``) in natural order."""
+    root = Path(part_dir)
+    if not root.is_dir():
+        return []
+
+    stem_prefix = f"{nfc_str(md_stem).lower()}_" if (md_stem and not single_part) else None
+    matched: List[Tuple[int, List[object], Path]] = []
+    for cand in root.rglob("*.json"):
+        if not cand.is_file():
+            continue
+        try:
+            rel = cand.relative_to(root)
+        except ValueError:
+            continue
+        if any(seg.startswith(".") or seg.lower() == "__macosx" for seg in rel.parts):
+            continue
+        if not _is_layout_json_name(cand.name):
+            continue
+        name_low = nfc_str(cand.name).lower()
+        if stem_prefix is not None and not name_low.startswith(stem_prefix):
+            continue
+        priority = 0 if "content_list" in name_low else 1
+        rel_key = [
+            int(tok) if tok.isdigit() else tok
+            for tok in _NATURAL_NUM_RE.split(nfc_str(rel.as_posix()).lower())
+        ]
+        matched.append((priority, rel_key, cand))
+
+    matched.sort(key=lambda item: (item[0], item[1]))
+    return [item[2] for item in matched]
 
 
 def _is_remote_ref(ref: str) -> bool:
@@ -281,6 +326,8 @@ def consolidate_parts(
     images_deduplicated = 0
     missing_images: List[str] = []
     part_markdowns: List[Tuple[int, str]] = []
+    layout_parts: List[Dict[str, Any]] = []
+    seen_layout_paths: set[Path] = set()
 
     for part_idx, item_path in sorted_entries:
         item_root = Path(item_path).resolve()
@@ -292,6 +339,47 @@ def consolidate_parts(
         md_dir = md_path.parent.resolve()
         search_root = item_root if item_root.is_dir() else md_dir
         text = nfc_str(md_path.read_text(encoding="utf-8", errors="replace"))
+
+        layout_files = find_layout_jsons(
+            search_root,
+            md_stem=None if item_root.is_dir() else md_path.stem,
+            single_part=(len(sorted_entries) == 1),
+        )
+        for lf in layout_files:
+            resolved_lf = lf.resolve()
+            if resolved_lf in seen_layout_paths:
+                continue
+            seen_layout_paths.add(resolved_lf)
+            try:
+                parsed_layout = json.loads(
+                    resolved_lf.read_text(encoding="utf-8", errors="replace")
+                )
+            except (OSError, ValueError) as exc:
+                log_warn(
+                    f"Part {part_idx:03d}: skipping malformed layout JSON {resolved_lf.name}: {exc}"
+                )
+                continue
+            if isinstance(parsed_layout, list):
+                items_val: List[Any] = parsed_layout
+            elif isinstance(parsed_layout, dict):
+                items_val = [parsed_layout]
+            else:
+                log_warn(
+                    f"Part {part_idx:03d}: skipping layout JSON {resolved_lf.name} "
+                    f"(unsupported root type {type(parsed_layout).__name__})"
+                )
+                continue
+            try:
+                rel_src = resolved_lf.relative_to(search_root).as_posix()
+            except ValueError:
+                rel_src = nfc_str(resolved_lf.name)
+            layout_parts.append(
+                {
+                    "part_index": part_idx,
+                    "source_file": nfc_str(rel_src),
+                    "items": items_val,
+                }
+            )
 
         def relocate(
             ref: str,
@@ -409,6 +497,18 @@ def consolidate_parts(
             out_md.write_text(txt.rstrip() + "\n", encoding="utf-8")
             markdown_files.append(out_md)
 
+    layout_json_path: Optional[Path] = None
+    if layout_parts:
+        candidate_layout = dest_dir / f"{stem}.layout.json"
+        try:
+            candidate_layout.write_text(
+                json.dumps({"parts": layout_parts}, ensure_ascii=False, indent=2) + "\n",
+                encoding="utf-8",
+            )
+            layout_json_path = candidate_layout
+        except OSError as exc:
+            log_warn(f"Failed to write consolidated layout JSON {candidate_layout}: {exc}")
+
     return ConsolidateResult(
         output_dir=dest_dir,
         markdown_files=markdown_files,
@@ -419,6 +519,7 @@ def consolidate_parts(
         images_unique=len(used_names),
         images_deduplicated=images_deduplicated,
         missing_images=missing_images,
+        layout_json=layout_json_path,
     )
 
 
@@ -533,6 +634,7 @@ __all__ = [
     "sha256_file",
     "extract_zip_safe",
     "find_markdown",
+    "find_layout_jsons",
     "consolidate_parts",
     "consolidate_directory",
     "ingest_colab_output",

@@ -31,6 +31,9 @@ colab = [
 modal = [
     "modal>=0.73",
 ]
+crop = [
+    "pypdfium2>=4.30",
+]
 dev = [
     "pytest>=8.0",
     "pytest-mock>=3.12",

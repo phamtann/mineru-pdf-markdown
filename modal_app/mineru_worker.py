@@ -11,9 +11,9 @@ Design constraints (Starter plan cost-safe):
 - Persists HuggingFace / ModelScope model weights on a dedicated ``modal.Volume``
   (``mineru-model-cache``) so warm & cold containers reuse downloaded weights, while
   keeping ephemeral vLLM JIT caches container-local in ``/tmp/vllm_cache``.
-- Reuses 25-page chunking, POSIX process-group termination, adaptive bisecting,
-  repeated-failure tier demotion (``--tier basic``), 1-page fallback chain
-  (``--tier basic`` -> ``--tier flash`` -> ``pypdf``), and a pypdf-fallback circuit breaker.
+- Reuses 64-page chunking (matching ``mineru-kit`` ``window_size=64``), POSIX process-group
+  termination, adaptive bisecting, repeated-failure tier demotion (``--tier basic``), 1-page
+  fallback chain (``--tier basic`` -> ``--tier flash`` -> ``pypdf``), and a pypdf-fallback circuit breaker.
 """
 
 from __future__ import annotations
@@ -41,16 +41,17 @@ CACHE_MOUNT_PATH = "/cache/mineru"
 LOCAL_VLLM_CACHE_PATH = "/tmp/vllm_cache"
 VALID_TIERS = ("standard", "advanced", "basic", "flash")
 
-# Kept synchronized with mineru_md.extract.bisect_core
+# Tuned for Modal L4 with 64-page mineru-kit windows and cold vLLM startup
 _TIMEOUT_BASE = 60.0
 _TIMEOUT_PER_PAGE = 8.0
-_TIMEOUT_MAX = 300.0
+_TIMEOUT_MAX = 600.0
 _BASIC_TIMEOUT_BASE = 45.0
 _BASIC_TIMEOUT_PER_PAGE = 6.0
-_BASIC_TIMEOUT_MAX = 240.0
+_BASIC_TIMEOUT_MAX = 420.0
+_COLD_INIT_ALLOWANCE = 180.0
 _FALLBACK_BASIC_TIMEOUT = 90.0
 _FALLBACK_FLASH_TIMEOUT = 60.0
-_VLM_HANG_THRESHOLD = 2
+_VLM_HANG_THRESHOLD = 4
 _PYPDF_FALLBACK_MAX_RATIO = 0.5
 _WEIGHT_FILE_SUFFIXES = (".safetensors", ".bin", ".pt", ".pth", ".onnx")
 _UNSAFE_FILENAME_RE = re.compile(r"[^A-Za-z0-9._-]+")
@@ -239,10 +240,23 @@ def _run_subprocess_bounded(
     return subprocess.CompletedProcess(cmd, returncode)
 
 
-def _calc_part_timeout(num_pages: int, cli_kind: str, tier_name: str) -> float:
+def _calc_part_timeout(
+    num_pages: int,
+    cli_kind: str,
+    tier_name: str,
+    *,
+    first_chunk: bool = False,
+) -> float:
     if cli_kind == "mineru-kit" and tier_name == "basic":
-        return min(_BASIC_TIMEOUT_MAX, _BASIC_TIMEOUT_BASE + num_pages * _BASIC_TIMEOUT_PER_PAGE)
-    return min(_TIMEOUT_MAX, _TIMEOUT_BASE + num_pages * _TIMEOUT_PER_PAGE)
+        timeout = min(
+            _BASIC_TIMEOUT_MAX,
+            _BASIC_TIMEOUT_BASE + num_pages * _BASIC_TIMEOUT_PER_PAGE,
+        )
+    else:
+        timeout = min(_TIMEOUT_MAX, _TIMEOUT_BASE + num_pages * _TIMEOUT_PER_PAGE)
+    if first_chunk and cli_kind == "mineru-kit":
+        timeout += _COLD_INIT_ALLOWANCE
+    return timeout
 
 
 def _should_trip_fallback_circuit_breaker(fallback_pages: int, total_pages: int) -> bool:
@@ -268,7 +282,7 @@ def parse_pdf_part(
     filename: str,
     tier: str = "standard",
     language: str = "en",
-    pages_per_split: int = 25,
+    pages_per_split: int = 64,
 ) -> dict:
     """Parse a PDF payload on a Modal L4 GPU and return consolidated ZIP bytes + metadata."""
     from pypdf import PdfReader, PdfWriter
@@ -317,6 +331,7 @@ def parse_pdf_part(
     active_tier = tier_norm
     vlm_hang_count = 0
     pypdf_fallback_pages = 0
+    first_mineru_call = True
 
     try:
         with tempfile.TemporaryDirectory(prefix="mineru_modal_") as tmp_str:
@@ -364,6 +379,7 @@ def parse_pdf_part(
                 tier_to_use: str,
                 part_timeout: float,
             ) -> Tuple[bool, str, bool]:
+                nonlocal first_mineru_call
                 if part_dir.exists():
                     shutil.rmtree(part_dir, ignore_errors=True)
                 part_dir.mkdir(parents=True, exist_ok=True)
@@ -383,7 +399,10 @@ def parse_pdf_part(
                         tier_to_use,
                     ]
                     try:
-                        proc = _run_subprocess_bounded(cmd, timeout=part_timeout)
+                        try:
+                            proc = _run_subprocess_bounded(cmd, timeout=part_timeout)
+                        finally:
+                            first_mineru_call = False
                         if proc.returncode != 0:
                             part_zip.unlink(missing_ok=True)
                             return False, f"exit code {proc.returncode}", False
@@ -431,7 +450,12 @@ def parse_pdf_part(
 
                 part_dir = out_dir / f"p{start + 1:04d}_{end:04d}"
                 tier_used = active_tier
-                part_timeout = _calc_part_timeout(n, cli_kind, tier_used)
+                part_timeout = _calc_part_timeout(
+                    n,
+                    cli_kind,
+                    tier_used,
+                    first_chunk=first_mineru_call,
+                )
                 part_pdf = _materialize_range_pdf(start, end)
                 t_part = time.monotonic()
 
@@ -473,8 +497,15 @@ def parse_pdf_part(
                     _parse_range(mid, end)
                     return
 
-                # Track isolated VLM timeouts AND OOM/exit-code crashes; demote remaining ranges to --tier basic
-                if cli_kind == "mineru-kit" and tier_used in ("standard", "advanced"):
+                # Track isolated interior VLM timeouts AND OOM/exit-code crashes;
+                # skip single boundary cover/end pages so they recover via --tier basic
+                # without downgrading an entire chapter.
+                is_boundary_page = (start == 0) or (start == total_pages - 1)
+                if (
+                    cli_kind == "mineru-kit"
+                    and tier_used in ("standard", "advanced")
+                    and not is_boundary_page
+                ):
                     vlm_hang_count += 1
                     if (
                         vlm_hang_count >= _VLM_HANG_THRESHOLD

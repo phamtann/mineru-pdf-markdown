@@ -11,8 +11,9 @@ from rich.table import Table
 
 from mineru_md.config import AppConfig
 from mineru_md.doctor import run_doctor
-from mineru_md.llm import PROVIDER_PRESETS, VALID_THINKING_LEVELS, LLMClient
+from mineru_md.llm import PROVIDER_PRESETS, VALID_THINKING_LEVELS, LLMClient, ModelRegistry
 from mineru_md.logging_utils import log_info, nfc_path, write_json_report
+from mineru_md.pipeline.models import STAGE_ALIASES
 from mineru_md.translate import BUILTIN_DOMAINS
 from mineru_md.verify import GateReport
 
@@ -22,6 +23,11 @@ FALLBACK_COLAB_GPU_CHOICES = ("L4", "A100", "H100", "T4")
 
 def parse_gpu_choice(value: str) -> str:
     return value.strip().upper()
+
+
+def parse_stage_choice(value: str) -> str:
+    norm = value.strip().lower()
+    return STAGE_ALIASES.get(norm, norm)
 
 
 def parse_csv_list(values: Optional[Sequence[str]]) -> Optional[List[str]]:
@@ -136,7 +142,9 @@ def add_llm_common_args(
 
 def load_cfg(args: argparse.Namespace, overrides: Optional[Dict[str, Any]] = None) -> AppConfig:
     cfg_file = Path(args.config_file) if getattr(args, "config_file", None) else None
-    return AppConfig.load(config_file=cfg_file, cli_overrides=overrides)
+    cfg = AppConfig.load(config_file=cfg_file, cli_overrides=overrides)
+    ModelRegistry.register_custom_providers_from_config(cfg)
+    return cfg
 
 
 def resolve_llm_args(

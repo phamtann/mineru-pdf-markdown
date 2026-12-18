@@ -23,6 +23,7 @@ from .common import (
     add_llm_common_args,
     cmd_doctor,
     parse_gpu_choice,
+    parse_stage_choice,
 )
 from .extract_cmds import (
     cmd_colab_generate,
@@ -30,6 +31,7 @@ from .extract_cmds import (
     cmd_colab_run,
     cmd_colab_status,
     cmd_convert,
+    cmd_crop_pdf,
     cmd_merge,
     cmd_modal_deploy,
     cmd_modal_run,
@@ -41,11 +43,16 @@ from .stage_cmds import (
     cmd_build_html,
     cmd_clean,
     cmd_fix,
+    cmd_models_list,
+    cmd_models_show,
     cmd_pipeline,
     cmd_polish,
     cmd_process,
     cmd_rename,
     cmd_translate,
+    cmd_translate_agent_merge,
+    cmd_translate_agent_prepare,
+    cmd_translate_agent_validate,
     cmd_verify_html,
     cmd_verify_md,
 )
@@ -112,6 +119,17 @@ def _add_extract_parsers(sub: argparse._SubParsersAction) -> None:  # type: igno
     p_merge.add_argument("-o", "--output", required=True, help="Output merged PDF path.")
     p_merge.add_argument("--password", default=None, help="Password for encrypted PDFs.")
     p_merge.set_defaults(func=cmd_merge)
+
+    # crop-pdf
+    p_crop = sub.add_parser("crop-pdf", help="Render and crop a PDF page bbox into a crisp WebP/PNG figure (requires pypdfium2).")
+    p_crop.add_argument("pdf", help="Input PDF file path.")
+    p_crop.add_argument("--page", type=int, required=True, help="1-based page number to crop.")
+    p_crop.add_argument("--bbox", required=True, help="Bounding box 'x0,y0,x1,y1' (pixels, normalized 0..1, or MinerU 0..1000).")
+    p_crop.add_argument("-o", "--output", required=True, help="Output image path (.webp/.png/.jpg).")
+    p_crop.add_argument("--dpi", type=int, default=250, help="Render DPI (default: 250).")
+    p_crop.add_argument("--normalized", action="store_true", help="Treat bbox explicitly as normalized [0..1] or MinerU [0..1000] coordinates.")
+    p_crop.add_argument("--json-report", default=None, help="Write crop summary JSON report.")
+    p_crop.set_defaults(func=cmd_crop_pdf)
 
     # colab (generate | ingest | run | status)
     p_colab = sub.add_parser("colab", help="Google Colab GPU helpers (generate notebook / ingest ZIP / automated remote run / status).")
@@ -188,7 +206,7 @@ def _add_extract_parsers(sub: argparse._SubParsersAction) -> None:  # type: igno
     p_mrun.add_argument("--profile", "--modal-profile", dest="modal_profile", default=None, help="Modal profile name from ~/.modal.toml (overrides .env tokens; use 'env' to force .env tokens).")
     p_mrun.add_argument("--tier", choices=VALID_COLAB_TIERS, default=None, help="MinerU 4.4+ parsing tier (default from config/env: standard).")
     p_mrun.add_argument("--lang", default="en", help="Document language hint (default: en).")
-    p_mrun.add_argument("--pages-per-split", type=int, default=None, help="Max pages per remote MinerU split (default from config/env: 25).")
+    p_mrun.add_argument("--pages-per-split", type=int, default=None, help="Max pages per remote MinerU split (default from config/env: 64).")
     p_mrun.add_argument("--max-parallel", type=int, default=None, help="Max concurrent Modal L4 containers (default from config/env: 4).")
     p_mrun.add_argument("--modal-app", default=None, help=f"Modal app name (default from config: {DEFAULT_MODAL_APP_NAME}).")
     p_mrun.add_argument("--modal-function", default=None, help="Modal worker function name (default from config: parse_pdf_part).")
@@ -267,7 +285,7 @@ def _add_book_parsers(sub: argparse._SubParsersAction) -> None:  # type: ignore[
     p_brun.add_argument("--modal-function", default=None, help="Modal worker function name (default from config: parse_pdf_part).")
     p_brun.add_argument("--modal-max-parallel", type=int, default=None, help="Max concurrent Modal L4 containers for --backend modal (default from config: 4).")
     p_brun.add_argument("--modal-profile", default=None, help="Modal profile name from ~/.modal.toml for --backend modal (overrides .env tokens; use 'env' to force .env tokens).")
-    p_brun.add_argument("--pages-per-split", type=int, default=None, help="Max pages per split part (default: 25 for Colab remote / Modal, 100 otherwise).")
+    p_brun.add_argument("--pages-per-split", type=int, default=None, help="Max pages per split part (default: 64 for Modal, 25 for Colab remote, 100 otherwise).")
     p_brun.add_argument("--lang", default="en", help="MinerU document language hint (default: en).")
     p_brun.add_argument("--mineru-model", default=None, help="MinerU model version (vlm|pipeline).")
     p_brun.add_argument("--ocr", action="store_true", help="Enable OCR in MinerU.")
@@ -284,9 +302,9 @@ def _add_book_parsers(sub: argparse._SubParsersAction) -> None:  # type: ignore[
     p_brun.add_argument("--keep-temp", action="store_true", help="Keep Stage 1 temp files.")
     p_brun.add_argument("--password", default=None, help="Password for encrypted PDFs.")
     add_llm_common_args(p_brun, include_translate_args=True)
-    p_brun.add_argument("--from", dest="from_stage", choices=PIPELINE_STAGES, default=None, help="Start stage (default: convert).")
-    p_brun.add_argument("--to", dest="to_stage", choices=PIPELINE_STAGES, default=None, help="End stage (default: verify-html).")
-    p_brun.add_argument("--skip", dest="skip_stages", action="append", choices=PIPELINE_STAGES, default=[], help="Stage to skip (repeatable).")
+    p_brun.add_argument("--from", dest="from_stage", type=parse_stage_choice, choices=PIPELINE_STAGES, default=None, help="Start stage (default: convert; alias: extract).")
+    p_brun.add_argument("--to", dest="to_stage", type=parse_stage_choice, choices=PIPELINE_STAGES, default=None, help="End stage (default: verify-html; alias: extract).")
+    p_brun.add_argument("--skip", dest="skip_stages", action="append", type=parse_stage_choice, choices=PIPELINE_STAGES, default=[], help="Stage to skip (repeatable; alias: extract).")
     p_brun.add_argument("--tags", action="append", default=None, help="YAML tags applied to chapters.")
     p_brun.add_argument("--grid-4", choices=("2x2", "1x4"), default="2x2", help="4-panel figure grid layout.")
     p_brun.add_argument("--llm-polish", action="store_true", help="Run optional LLM semantic polish in Stage 3.")
@@ -327,6 +345,59 @@ def _add_stage_parsers(sub: argparse._SubParsersAction) -> None:  # type: ignore
     p_tr.add_argument("--dry-run", action="store_true", help="Estimate chunks, tokens, and cost without calling any API.")
     p_tr.add_argument("--json-report", default=None, help="Write translation metrics/estimate JSON report.")
     p_tr.set_defaults(func=cmd_translate)
+
+    # translate-agent (prepare | validate | merge) — Zero-API-Cost 512k-Safe Antigravity Stage 2
+    p_ta = sub.add_parser("translate-agent", help="Stage 2 (Antigravity Zero-API-Cost): 512k-safe chunk prepare / validate / merge for Hydrogen or any configured model.")
+    ta_sub = p_ta.add_subparsers(dest="translate_agent_command", required=True)
+
+    p_tap = ta_sub.add_parser("prepare", help="Split Markdown into deterministic chunks and 512k-safe worker slices.")
+    p_tap.add_argument("input", help="Input raw Stage 1 Markdown file.")
+    p_tap.add_argument("-o", "--output-dir", required=True, help="Scratch directory for system_prompt.md, chunk_NNN.en.md, and manifest.json.")
+    p_tap.add_argument("--domain", default="digital", help="Built-in terminology domain glossary (digital|vlsi|cs|general; default: digital).")
+    p_tap.add_argument("--target-lang", default=None, help="Target language (default from config: Vietnamese).")
+    p_tap.add_argument("--glossary", default=None, help="Optional custom glossary path.")
+    p_tap.add_argument("--model", default=None, help="Override configured Antigravity translate model (alias or full ID).")
+    p_tap.add_argument("--max-chunk-chars", type=int, default=None, help="Max chars per chunk (default from registry: 20000).")
+    p_tap.add_argument("--max-worker-chars", type=int, default=None, help="Max source chars per 512k-safe worker slice (default from registry: 60000).")
+    p_tap.add_argument("--context-window-tokens", type=int, default=None, help="Model context window budget in tokens (default: 512000).")
+    p_tap.add_argument("--no-resume", action="store_true", help="Mark all chunks pending even if valid .vi.md chunk files exist.")
+    p_tap.add_argument("--json", dest="json_stdout", action="store_true", help="Print plan manifest JSON to stdout.")
+    p_tap.add_argument("--json-report", default=None, help="Write plan summary JSON report.")
+    p_tap.set_defaults(func=cmd_translate_agent_prepare)
+
+    p_tav = ta_sub.add_parser("validate", help="Validate a single translated chunk against its source chunk.")
+    p_tav.add_argument("en_chunk", help="Source chunk_NNN.en.md path.")
+    p_tav.add_argument("vi_chunk", help="Translated chunk_NNN.vi.md path.")
+    p_tav.add_argument("--target-lang", default="Vietnamese", help="Target language (default: Vietnamese).")
+    p_tav.add_argument("--json", dest="json_stdout", action="store_true", help="Print validation JSON to stdout.")
+    p_tav.add_argument("--json-report", default=None, help="Write validation JSON report.")
+    p_tav.set_defaults(func=cmd_translate_agent_validate)
+
+    p_tam = ta_sub.add_parser("merge", help="Validate and atomically merge translated chunks into <chapter>.vi.md + update .pipeline_state.json.")
+    p_tam.add_argument("plan_dir", help="Prepared chunk directory containing manifest.json and chunk_NNN.vi.md.")
+    p_tam.add_argument("-o", "--output", required=True, help="Output merged translated Markdown path (e.g. <slug>.vi.md).")
+    p_tam.add_argument("--allow-warnings", action="store_true", help="Merge chunks even if non-fatal validation warnings occur.")
+    p_tam.add_argument("--no-state-update", action="store_true", help="Do not update sibling .pipeline_state.json.")
+    p_tam.add_argument("--json", dest="json_stdout", action="store_true", help="Print merge summary JSON to stdout.")
+    p_tam.add_argument("--json-report", default=None, help="Write merge summary JSON report.")
+    p_tam.set_defaults(func=cmd_translate_agent_merge)
+
+    # models (list | show) — Modular Model Registry
+    p_mod = sub.add_parser("models", help="Inspect modular model registry (Antigravity Hydrogen/Neon roles & API provider presets).")
+    mod_sub = p_mod.add_subparsers(dest="models_command", required=True)
+
+    p_ml = mod_sub.add_parser("list", help="List configured pipeline role models and registered API presets.")
+    p_ml.add_argument("--json", dest="json_stdout", action="store_true", help="Print catalog JSON to stdout.")
+    p_ml.add_argument("--json-report", default=None, help="Write catalog JSON report.")
+    p_ml.set_defaults(func=cmd_models_list)
+
+    p_ms = mod_sub.add_parser("show", help="Resolve and show exact model + 512k context budget for a role (translate|polish|audit|api:<provider>).")
+    p_ms.add_argument("role", help="Role name: translate | polish | audit | api:<provider>.")
+    p_ms.add_argument("--model", default=None, help="Optional model override (alias or raw model ID).")
+    p_ms.add_argument("--backend", choices=("antigravity", "api"), default=None, help="Optional backend override.")
+    p_ms.add_argument("--json", dest="json_stdout", action="store_true", help="Print resolved spec JSON to stdout.")
+    p_ms.add_argument("--json-report", default=None, help="Write resolved spec JSON report.")
+    p_ms.set_defaults(func=cmd_models_show)
 
     # clean
     p_clean = sub.add_parser("clean", help="Trim front-matter before Table of Contents (or wrap in collapsible callout).")
@@ -455,21 +526,22 @@ def _add_pipeline_parser(sub: argparse._SubParsersAction) -> None:  # type: igno
     )
     p_pipe.add_argument("input", nargs="?", default=None, help="Input PDF, Markdown, or HTML file (optional with --from-colab-zip).")
     p_pipe.add_argument("-o", "--output-dir", default=None, help="Output directory.")
-    p_pipe.add_argument("--from", dest="from_stage", choices=PIPELINE_STAGES, default=None, help="Start pipeline at stage.")
-    p_pipe.add_argument("--to", dest="to_stage", choices=PIPELINE_STAGES, default=None, help="Stop pipeline after stage.")
+    p_pipe.add_argument("--from", dest="from_stage", type=parse_stage_choice, choices=PIPELINE_STAGES, default=None, help="Start pipeline at stage (alias: extract).")
+    p_pipe.add_argument("--to", dest="to_stage", type=parse_stage_choice, choices=PIPELINE_STAGES, default=None, help="Stop pipeline after stage (alias: extract).")
     p_pipe.add_argument(
         "--skip",
         dest="skip_stages",
         action="append",
+        type=parse_stage_choice,
         choices=PIPELINE_STAGES,
         default=[],
-        help="Stage to skip (repeatable).",
+        help="Stage to skip (repeatable; alias: extract).",
     )
     p_pipe.add_argument("--from-colab-zip", default=None, help="Ingest Colab output ZIP/dir as Stage 1 convert input.")
 
     # Stage 1 pipeline args
     p_pipe.add_argument("--backend", choices=backend_choices, default=None, help="Extraction backend.")
-    p_pipe.add_argument("--pages-per-split", type=int, default=None, help="Pages per split for PDF extraction (default: 25 for Colab remote / Modal, 100 otherwise).")
+    p_pipe.add_argument("--pages-per-split", type=int, default=None, help="Pages per split for PDF extraction (default: 64 for Modal, 25 for Colab remote, 100 otherwise).")
     p_pipe.add_argument("--pages", default=None, help="Page range spec for PDF extraction.")
     p_pipe.add_argument("--by-chapters", action="store_true", help="Split PDF by chapter bookmarks.")
     pmg = p_pipe.add_mutually_exclusive_group()

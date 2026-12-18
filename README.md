@@ -6,8 +6,9 @@ Hệ thống CLI end-to-end (v2.0) chuyển đổi **nguyên cuốn sách giáo 
    - Tự động phát hiện mục lục chương vượt qua mọi bẫy PDF thực tế (bẫy 1-page stub `9`/`e9`, `Appendix A`/`eA`, lồng mục lục L1 dưới `Part`, mục lục giả 1-trang-1-bookmark, hoặc PDF không có bookmark) → sinh `book_manifest.json`.
    - **Modal Serverless L4 (Khuyến nghị — nhanh & song song):** chạy **MinerU 4.4+ song song tối đa 4 container L4** (`mineru-md modal run` / `mineru-md book run --backend modal --tier standard --modal-max-parallel 4`), dùng `@app.function` (KHÔNG Sandbox, KHÔNG `region=`), cache model trên `modal.Volume`, tự tắt về 0 sau 90s idle, tận dụng **$30/tháng tín dụng Starter miễn phí**, marker `.done` tương thích chéo với Colab.
    - **Google Colab GPU (Dự phòng / thay thế):** chạy **MinerU 4.4+ trên GPU L4** (tự retry mỗi 60s khi gặp HTTP 503 hoặc `--fallback-gpu A100`) qua `google-colab-cli`, tái sử dụng 1 VM cho toàn bộ chương và luôn tự động `colab stop` trong khối `finally`.
-2. **Tầng 2 — Dịch thuật kỹ thuật đa luồng tốc độ cao (`translate`)**:
-   - Mặc định **DeepSeek (`deepseek-flash`)** song song 6–8 luồng với **từ điển chuyên ngành 3 tầng thuật ngữ** (`digital | vlsi | cs | general` — giữ nguyên thuật ngữ quốc tế Tier A như `minterm`, `pipeline`, `hazard`, `cache`, `latch`, `flip-flop`, `testbench`, chặn dịch máy gượng ép), JSONL checkpoint/resume và cơ chế tự chia nhỏ chunk khi phát hiện cắt cụt.
+2. **Tầng 2 — Dịch thuật kỹ thuật mô-đun (Mặc định Antigravity Hydrogen `$0` phí API | Dự phòng LLM API đa luồng)**:
+   - **Chế độ Antigravity gốc (Mặc định — `$0` phí API):** dùng **Model Registry mô-đun** (`mineru-md models list|show`, mặc định **Gemini 4 Hydrogen** `gemini-4-hydrogen-medium`, đổi sang bất kỳ model mới nhanh/mạnh nào sau này chỉ bằng 1 dòng trong `mineru-md.toml` hoặc `.env`, **0 sửa code/skill**). Tích hợp cầu nối **`mineru-md translate-agent prepare|validate|merge`** chia lát cắt `<= 60,000` ký tự nguồn (~1–3 chunk/worker 0%-context) để luôn an toàn tuyệt đối dưới giới hạn **512k context** của Antigravity, giữ nguyên thuật ngữ 3 tầng (`digital | vlsi | cs | general`, `PROMPT_VERSION v2.1`).
+   - **Chế độ API độc lập (Dự phòng CLI):** hỗ trợ `deepseek`, `gemini`, `gemini-lite`, `qwen`, `glm`, `custom`, và đăng ký thêm bất kỳ provider OpenAI-compatible mới nào ngay trong `mineru-md.toml` (`[models.providers.<name>]`) không cần sửa code; dự toán `--dry-run` tiếng Việt đã hiệu chuẩn theo thực tế.
 3. **Tầng 3 — Antigravity Skill + Kiểm định độc lập (`textbook-polish-html`, `polish`, `verify-md`, `build-html`, `verify-html`, `book publish`)**:
    - Chuẩn hóa tất định (YAML frontmatter, 1 H1 duy nhất, bảng GFM tự căn giữa cột số/chân trị + kẻ dọc sắc nét, lưới ảnh `.fig-row` / `.fig-group-grid` / `.fig-group-grid-4`, tách & định danh code song ngữ `SystemVerilog`/`VHDL` và `C`/`RISC-V` thành bố cục 2 cột `.code-pair` kèm tô màu cú pháp 100% ngoại tuyến, gắn cờ `code_box_screenshot` khi kiểm toán ảnh, đo kích thước ảnh Pillow, `\tag{...}`, callout, footnote, bài tập).
    - Kèm **Antigravity Skill tái sử dụng** ([`.agents/skills/textbook-polish-html/SKILL.md`](.agents/skills/textbook-polish-html/SKILL.md)) tối ưu cho **Gemini 4 Neon** thực hiện kiểm tra ảnh trực quan (multimodal), ghép câu bị hình nổi cắt ngang, đổi tên giữ backlink, xuất **HTML ngoại tuyến 100% MathML** (kèm trang mục lục `index.html`), và xác minh qua **2 cổng kiểm định độc lập** (`verify-md` & `verify-html`).
@@ -50,10 +51,11 @@ Sách giáo khoa PDF (700+ trang)
   ▼
 raw.md + images/ (chống trùng SHA-256)
   │
-  ├─► [Tầng 2 / Stage 2] DeepSeek Parallel Translation (translate)
-  │     • Mặc định deepseek-flash (DeepSeek V4.1-Flash) đa luồng 6–8 workers, per-thread httpx.Client
-  │     • Hỗ trợ Gemini 4 Hydrogen, Gemini 3.1 Flash-Lite, Qwen3.8-Flash, GLM-5.3-Flash, Custom
-  │     • Từ điển Digital/VLSI/CS/General (bảo toàn thuật ngữ 3 tầng) + JSONL checkpoint + tự chia nhỏ chunk nếu phát hiện cắt cụt
+  ├─► [Tầng 2 / Stage 2] Modular Translation — Antigravity Hydrogen ($0 API) hoặc API đa luồng
+  │     • Model Registry mô-đun (`mineru-md models list|show`, cấu hình tập trung tại `mineru-md.toml` / `.env`)
+  │     • Mặc định Antigravity Hydrogen (`translate-agent prepare|validate|merge`): cắt lát <=60k ký tự/worker an toàn dưới 512k context, $0 phí API, đổi model tương lai không cần sửa code
+  │     • Dự phòng API CLI (`translate`): DeepSeek, Gemini, Qwen, GLM, Custom hoặc `[models.providers.*]` trong TOML
+  │     • Từ điển Digital/VLSI/CS/General (bảo toàn thuật ngữ 3 tầng, v2.1) + checkpoint/resume + tự chia nhỏ chunk nếu phát hiện cắt cụt
   ▼
 chapter.vi.md
   │
@@ -112,7 +114,8 @@ pip install -e ".[dev,modal,colab]"
 ```
 
 ### Extras tùy chọn (`pyproject.toml`)
-- `modal` — cài `modal>=0.73` để chạy Stage 1 song song trên Modal Serverless L4 (`modal status`, `modal deploy`, `modal run`, `--backend modal`).
+- `modal` — cài `modal>=0.73` để chạy Stage 1 song song trên Modal Serverless L4 (`modal status`, `modal deploy`, `modal run`, `--backend modal`, mặc định `pages_per_split=64` kèm cold-init timeout & bảo toàn `<slug>.layout.json`).
+- `crop` — cài `pypdfium2>=4.30` để cắt hình PDF theo tọa độ bbox bằng lệnh `mineru-md crop-pdf`.
 - `colab` — cài `google-colab-cli` (Python `>=3.12`) để chạy `colab status`, `colab run`, `book run --backend colab --colab-remote`.
 - `dev` — cài `pytest`, `pytest-mock` để chạy bộ kiểm thử.
 - `local-mineru` — cài gói `mineru` nếu muốn chạy Stage 1 local (yêu cầu GPU `>= 8 GB VRAM`).

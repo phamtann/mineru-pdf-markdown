@@ -4,11 +4,13 @@ description: >-
   Full-lifecycle single-input orchestrator for mineru-pdf-markdown on Antigravity.
   Use when the user gives a textbook PDF path, book folder, chapter Markdown, or
   failing HTML/MD file and asks to plan/split chapters, run Modal Serverless L4
-  or Colab GPU extraction and DeepSeek translation, polish chapters into Obsidian
-  + offline MathML HTML (delegating Stage 3-4 chapter polish to sibling skill
-  textbook-polish-html), rebuild book index.html, publish clean deliverables to an
-  Obsidian vault, repair failed verification gates, process a single paper PDF, or
-  recover the environment after a Windows reinstall.
+  or Colab GPU extraction, run zero-API-cost Stage 2 translation via Antigravity
+  Hydrogen (or any configured modular model with 512k-safe chunk slicing) or
+  standalone LLM APIs, polish chapters into Obsidian + offline MathML HTML
+  (delegating Stage 3-4 chapter polish to sibling skill textbook-polish-html),
+  rebuild book index.html, publish clean deliverables to an Obsidian vault,
+  repair failed verification gates, process a single paper PDF, or recover the
+  environment after a Windows reinstall.
 ---
 
 # Book Autopilot Orchestrator (`mineru-pdf-markdown`)
@@ -27,13 +29,13 @@ $CLI = if (Test-Path ".\.venv\Scripts\mineru-md.exe") { ".\.venv\Scripts\mineru-
 ## Hard Safety & Reliability Guardrails (NEVER Violate)
 
 1. **Secrets Hygiene**: NEVER read, print, or commit `.env` or any API key/token.
-2. **Approval Before Spend**: ALWAYS present the `book plan` table (and `--dry-run` estimate) and **STOP for explicit user confirmation** before running `book split`, deploying/invoking Modal Serverless L4 (`--backend modal`), launching any Google Colab GPU VM (`--backend colab`), or calling paid LLM APIs (`translate`, `--llm-toc`). Use `--max-cost-usd <usd>` on LLM commands (`translate`, `fix`, `polish`, `pipeline`, `book run`) whenever the user wants a hard spend cap.
+2. **Approval Before Spend**: ALWAYS present the `book plan` table (and `--dry-run` estimate) and **STOP for explicit user confirmation** before running `book split`, deploying/invoking Modal Serverless L4 (`--backend modal`), launching any Google Colab GPU VM (`--backend colab`), or calling paid external LLM APIs (`translate`, `--llm-toc`). **Zero-API-Cost Antigravity Stage 2 (Default)** uses the user's configured Antigravity model (default: **Hydrogen**, `gemini-4-hydrogen-medium`) via `mineru-md translate-agent` with `$0` external API spend; still use `--max-cost-usd <usd>` whenever running paid API translation (`translate`, `fix`, `polish`, `pipeline`, `book run`).
 3. **Zero Leaked GPU Spend (Modal & Colab)**:
    - **Modal Serverless L4 (Recommended Fast Parallel Stage 1)**:
      - Pre-flight: `& $CLI modal status --check-deployed` (verify SDK installed, auth configured via `MODAL_TOKEN_ID`/`MODAL_TOKEN_SECRET` in `.env` or `~/.modal.toml`, and `mineru-pdf-markdown` deployed; 1-time setup is `uv sync --extra modal` + `& $CLI modal deploy`).
      - **Multi-Account Rotation (`--profile` / `--modal-profile` / `MODAL_PROFILE`)**: Pass `--profile <name>` on `modal status|deploy|run`, `--modal-profile <name>` on `convert|pipeline|book run`, or set `MODAL_PROFILE=<name>` to switch accounts from `~/.modal.toml` without editing `.env` tokens (pass `--profile env` to force `.env` tokens). **Reminder**: each new Modal account requires a one-time `& $CLI modal deploy --profile <name>` before running extraction.
      - **$30/mo Starter Credit & 3 Mandatory Cost Rules**: (1) ALWAYS use `@app.function` (`mineru_worker.py`) — NEVER Modal Sandbox; (2) NEVER pass `region=` (avoids regional surcharge); (3) advise the user to set a monthly Spend Limit in the Modal Dashboard. Containers auto-scale to 0 (`scaledown_window=90s`), so idle cost is `$0`.
-     - Use `--modal-max-parallel 4` (Starter-safe) and keep `.done` resume enabled (compatible with Colab `.done` markers).
+     - Uses `pages_per_split=64` (matching `mineru-kit` native `window_size=64` with cold-init timeout allowance), `--modal-max-parallel 4` (Starter-safe), preserves MinerU `<slug>.layout.json` bbox metadata when present, and keeps `.done` resume enabled (compatible with Colab `.done` markers).
    - **Google Colab GPU (Fallback / Alternative)**:
      - Run `& $CLI colab status` **before** and **after** every Colab run and confirm `Active VMs: 0`.
      - NEVER pass `--keep-session` unless the user explicitly asks for it.
@@ -43,9 +45,11 @@ $CLI = if (Test-Path ".\.venv\Scripts\mineru-md.exe") { ".\.venv\Scripts\mineru-
    - NEVER write `node_modules/`, `*.json` reports, `.ipynb`, `.*.jsonl`, or `.pipeline_state.json` inside an Obsidian vault. Always write `--json-report` and `--contact-sheet` to `$env:TEMP` (or scratch outside the vault), keep KaTeX in `%LOCALAPPDATA%\mineru-pdf-markdown\katex`, and pass `--state-dir "$env:TEMP\mineru_state"` if needed (`.pipeline_state.json` and `.translate.jsonl`/`.fix.jsonl`/`.llm_polish.jsonl` checkpoints automatically redirect outside detected Obsidian vaults).
 5. **No Redundant LLM Polish**: NEVER pass `--llm` to `polish` during interactive Stage 3 edits — edit directly with `edit_file`.
 6. **Mandatory Quality Gates**: Never declare Stage 3 or Stage 4 complete until `verify-md` exits `0` AND `verify-html --md --offline-strict` exits `0`.
-7. **512k Context-Budget Protection**:
-   - **Stage 1–2 (`book split` + `book run --to translate`)**: Run in a single CLI worker that NEVER reads chapter `.md` files or images into context.
-   - **Stage 3–4 with ≥3 chapters**: NEVER process all chapters sequentially inside one agent/worker. Spawn **1 fresh 0%-context worker/subagent per chapter** (in parallel batches of 3–4) and terminate/kill each worker immediately after it posts a concise 5-line completion summary. In single-agent mode (without `/swarm`), recommend `/compact` every 2–3 chapters.
+7. **512k Context-Budget Protection & Modular Model Selection**:
+   - **Query Configured Models Dynamically (NEVER Hardcode Model Names)**: Before spawning Stage 2 or Stage 3 workers, query `& $CLI models show translate --json` (default: `gemini-4-hydrogen-medium`, `$0` API cost) and `& $CLI models show polish --json` (default: `gemini-4-neon-high`). When newer/faster models launch, the user edits ONE line in `mineru-md.toml` (`[models.antigravity]`) or `MINERU_ANTIGRAVITY_TRANSLATE_MODEL` without changing code or skills.
+   - **Stage 1 (`book split` + `book run --to convert`)**: Run in a single CLI command that NEVER reads chapter `.md` files or images into context.
+   - **Stage 2 Antigravity Zero-API-Cost Mode (Default — 512k-Safe Chunk Slicing)**: NEVER let one Hydrogen/Antigravity agent translate an entire book or even a >60k-char chapter in one context window. Always run `& $CLI translate-agent prepare <raw.md> -o <scratch_dir> --domain <domain>` first — it splits via `split_markdown_chunks` (<=20k chars/chunk) and packs chunks into **512k-safe Worker Slices** (`<= 60,000` source chars / ~1–3 chunks per slice, staying <25% of 512k context even with 4x Vietnamese expansion + thinking). Spawn **1 fresh 0%-context worker per slice** (in parallel batches of 3–4, pinned to the model ID returned by `mineru-md models show translate --json`), validate each chunk via `& $CLI translate-agent validate`, kill the worker immediately on completion, and finalize via `& $CLI translate-agent merge <scratch_dir> -o <chapter.vi.md>`.
+   - **Stage 3–4 with ≥3 chapters**: NEVER process all chapters sequentially inside one agent/worker. Spawn **1 fresh 0%-context worker/subagent per chapter** (in parallel batches of 3–4, pinned to `mineru-md models show polish --json`) and terminate/kill each worker immediately after it posts a concise 5-line completion summary. In single-agent mode (without `/swarm`), recommend `/compact` every 2–3 chapters.
    - **Targeted Line-Window Reads**: Inside every Stage 3–4 chapter worker, NEVER read an entire multi-thousand-line `.md` file; read `polish` / `verify-md` JSON reports first and use `read_file` with targeted `StartLine`/`EndLine` windows (±25 lines around `floating_figures` or failing lines).
    - **Selective Vision Audit & CLI Contact Sheets**: Always run `mineru-md audit-images <md> --flagged-only --contact-sheet <out.jpg> --json-report <out.json>` (writing both outputs to `$env:TEMP` / scratch outside the vault) so `audit_report.json` stays compact (omitting 100+ unflagged image entries) and the CLI builds a labeled Pillow contact-sheet grid automatically. Restrict multimodal vision `read_file` ONLY to the generated contact sheet / flagged items (`junk_candidates`, `duplicates`, `near_duplicate`, `badge_icon`, `tiny_icon`, `blank`, `code_box_screenshot`), images adjacent to `floating_figures`, and targeted `pdfs/<chapter>.pdf` pages triggered by the **Neon PDF-Grounded Layout Audit** (Guardrail #10) — never reinvent ad-hoc Pillow scripts.
 8. **3-Tier Technical Terminology Rule (Stage 2 & Stage 3)**:
@@ -91,30 +95,50 @@ Never ask the user to repeat paths or metadata that already exist on disk:
    & $CLI book split --manifest "<work_dir>\book_manifest.json" -o "<work_dir>\pdfs" --chapters <spec> --no-appendix
    ```
 
-### B. Extract on Modal Serverless L4 (Recommended) or Colab GPU + Translate with DeepSeek (Stages 1–2)
+### B. Extract on Modal Serverless L4 (Recommended) or Colab GPU + Modular Stage 2 Translation (Stages 1–2)
 
-**Option 1 — Modal Serverless L4 (Recommended: fast parallel L4, no Colab 503 queue, $30/mo Starter credit):**
-1. Pre-flight: `& $CLI modal status --check-deployed` (append `--profile <name>` when rotating Modal accounts; if not deployed on that account yet, ask user and run 1-time `& $CLI modal deploy [--profile <name>]` after `uv sync --extra modal` and configuring credentials).
-2. Preview without side effects and confirm with user:
+**Step B1 — Stage 1 Extraction (Modal Serverless L4 Primary, or Colab L4 Fallback):**
+1. Pre-flight: `& $CLI modal status --check-deployed` (append `--profile <name>` when rotating Modal accounts; if not deployed on that account yet, ask user and run 1-time `& $CLI modal deploy [--profile <name>]`).
+2. Preview without side effects and confirm with user (`--to convert` or alias `--to extract`):
    ```powershell
    & $CLI book run --manifest "<work_dir>\book_manifest.json" -o "<work_dir>" `
-     --chapters <spec> --no-appendix `
-     --backend modal --tier standard --modal-max-parallel 4 `
-     --provider deepseek --workers 8 --domain <domain> --to translate --dry-run
+     --chapters <spec> --backend modal --tier standard --modal-max-parallel 4 `
+     --to convert --dry-run
    ```
-3. Execute live run (remove `--dry-run`). Modal fans out up to 4 L4 containers in parallel, writes `.done` per chapter immediately (compatible with Colab `.done` markers), and auto-scales containers to 0 after 90s idle. Pass `--max-cost-usd <usd>` to cap LLM translation spend, and `--password <pw>` for encrypted PDFs (also supported directly on `modal run` and `colab run`).
+3. Execute live Stage 1 extraction (remove `--dry-run`). Modal uses `pages_per_split=64` with cold-init timeout allowance, fans out up to 4 L4 containers, preserves `<slug>.layout.json` bbox metadata when emitted, writes `.done` per chapter, and auto-scales to 0 after 90s idle.
+   *(Colab L4 Alternative: pre-flight `& $CLI colab status` (`Active VMs: 0`), run with `--backend colab --colab-remote --gpu L4 --tier standard --to convert` — ALWAYS `--gpu L4`, NEVER `--gpu T4`, optional `--fallback-gpu A100` — and confirm `Active VMs: 0` afterward.)*
 
-**Option 2 — Google Colab GPU (Alternative: 1 shared L4 VM with 60s retry / A100 fallback):**
-1. Pre-flight: `& $CLI colab status` (verify `Authenticated: YES`, sufficient CU, `Active VMs: 0`).
-2. Preview without side effects and confirm with user (`--remote` is also accepted as an alias for `--colab-remote`):
-   ```powershell
-   & $CLI book run --manifest "<work_dir>\book_manifest.json" -o "<work_dir>" `
-     --chapters <spec> --no-appendix `
-     --backend colab --colab-remote --gpu L4 --tier standard `
-     --provider deepseek --workers 8 --domain <domain> --to translate --dry-run
-   ```
-3. Execute live run (remove `--dry-run`; optionally add `--max-cost-usd <usd>` or `--password <pw>`). **ALWAYS use `--gpu L4`** — on HTTP 503, `mineru-md` automatically waits 60s and retries indefinitely until L4 is allocated (or pass `--fallback-gpu A100` to allow A100 fallback; **NEVER downgrade to `--gpu T4`**).
-4. Post-flight: `& $CLI colab status` (confirm `Active VMs: 0`) and report produced `.vi.md` paths.
+**Step B2 — Stage 2 Translation (Default: Zero-API-Cost Antigravity Hydrogen | Fallback: Modular Paid APIs):**
+
+- **Option A — Antigravity Native Mode (DEFAULT — `$0` external API cost, 512k-context-safe, swappable model):**
+  1. Resolve the configured translation model & 512k budget dynamically (defaults to `gemini-4-hydrogen-medium`; swap anytime in `mineru-md.toml` `[models.antigravity]` or `MINERU_ANTIGRAVITY_TRANSLATE_MODEL` with zero code/skill edits):
+     ```powershell
+     & $CLI models show translate --json
+     ```
+  2. Prepare 512k-safe chunk slices for each chapter (writes `system_prompt.md`, `chunk_NNN.en.md`, and `manifest.json` outside any Obsidian vault):
+     ```powershell
+     & $CLI translate-agent prepare "<work_dir>\chapters\<slug>\<slug>.md" `
+       -o "$env:TEMP\mineru_tr_<slug>" --domain <domain>
+     ```
+  3. For each slice in `manifest.json` (`<= 60,000` source chars / 1–3 chunks per slice), spawn **1 fresh 0%-context worker** pinned to `role_spec.model_id` (batches of 3–4 workers in parallel):
+     - Worker reads `system_prompt.md` + its assigned `chunk_NNN.en.md` file(s), writes `chunk_NNN.vi.md` strictly following `PROMPT_VERSION v2.1` + 3-tier domain glossary, and validates EVERY chunk before finishing:
+       ```powershell
+       & $CLI translate-agent validate "$env:TEMP\mineru_tr_<slug>\chunk_001.en.md" "$env:TEMP\mineru_tr_<slug>\chunk_001.vi.md"
+       ```
+     - Kill each worker immediately once its slice passes validation.
+  4. Merge atomically into `<slug>.vi.md` and record `.pipeline_state.json` (`provider=antigravity`, `cost_usd=0.0`):
+     ```powershell
+     & $CLI translate-agent merge "$env:TEMP\mineru_tr_<slug>" -o "<work_dir>\chapters\<slug>\<slug>.vi.md"
+     ```
+
+- **Option B — Standalone External API Mode (Modular Fallback: DeepSeek / Gemini / Qwen / GLM / Custom TOML Provider):**
+  1. Preview calibrated Vietnamese token & USD cost estimate (`--dry-run` now aggregates per-chapter estimates automatically):
+     ```powershell
+     & $CLI book run --manifest "<work_dir>\book_manifest.json" -o "<work_dir>" `
+       --chapters <spec> --from translate --to translate `
+       --provider deepseek --workers 8 --domain <domain> --max-cost-usd 5.0 --dry-run
+     ```
+  2. After explicit user approval, remove `--dry-run` to execute live API translation. Any future OpenAI-compatible provider can be added purely via `[models.providers.<name>]` in `mineru-md.toml`.
 
 ### C. Polish & Build Offline MathML HTML for 1 Chapter (Stages 3–4)
 1. Auto-discover `book_manifest.json` metadata, Stage 1 `--source`, source chapter PDF (`pdfs/<chapter>.pdf`), and optional `vault_root`.

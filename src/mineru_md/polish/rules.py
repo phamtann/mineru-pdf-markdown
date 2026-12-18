@@ -1272,9 +1272,9 @@ def strip_page_artifacts(text: str) -> Tuple[str, int]:
 # --------------------------------------------------------------------------- #
 _HEADING_LINE_RE = re.compile(r"^(#{1,6})[ \t]+(.+?)[ \t]*#*[ \t]*$")
 _SPACED_SECTION_PREFIX_RE = re.compile(
-    r"^(\d+(?:[ \t]*\.[ \t]*\d+)+)(?:[ \t]*\.)?([ \t]+.+)$"
+    r"^((?:e?[A-Z]|e?\d+)(?:[ \t]*\.[ \t]*\d+)+)(?:[ \t]*\.)?([ \t]+.+)$"
 )
-_NUM_SECTION_RE = re.compile(r"^(\d+(?:\.\d+)+)\.?\s+(.+)$")
+_NUM_SECTION_RE = re.compile(r"^((?:e?[A-Z]|e?\d+)(?:\.\d+)+)\.?\s+(.+)$")
 _HEADING_UNIT_FALSE_POS_RE = re.compile(
     r"^(?:V|mV|kV|uV|µV|μV|nV|pV|A|mA|uA|µA|μA|nA|pA|W|mW|uW|µW|μW|nW|kW|MW|"
     r"Hz|kHz|MHz|GHz|THz|"
@@ -2013,17 +2013,18 @@ def detect_floating_figures(text: str) -> List[FloatingFigureWarning]:
                 and _LOWER_OR_MATH_START_RE.match(next_line)
             ):
                 real_line_no = line_map[i] if i < len(line_map) else (i + 1)
-                before_ex = prev_line[-60:]
-                after_ex = next_line[:60]
+                before_ex = masker.unmask(prev_line)[-60:]
+                after_ex = masker.unmask(next_line)[:60]
+                fig_line_unmasked = masker.unmask(s)
                 msg = (
                     f"Potential floating figure interrupting sentence near line {real_line_no}: "
-                    f"...{before_ex!r} -> {s[:50]!r} -> {after_ex!r}..."
+                    f"...{before_ex!r} -> {fig_line_unmasked[:50]!r} -> {after_ex!r}..."
                 )
                 findings.append(
                     FloatingFigureWarning(
                         line_number=real_line_no,
                         before_excerpt=before_ex,
-                        figure_line=s,
+                        figure_line=fig_line_unmasked,
                         after_excerpt=after_ex,
                         message=msg,
                     )
@@ -2045,8 +2046,8 @@ def detect_section_number_gaps(text: str) -> List[str]:
     masked = masker.mask(text)
     warnings: List[str] = []
 
-    seen_l2: List[Tuple[int, int]] = []  # (ch, sec)
-    seen_l3: Dict[Tuple[int, int], List[int]] = {}  # (ch, sec) -> [sub1, sub2, ...]
+    seen_l2: List[Tuple[str, int]] = []  # (ch_prefix, sec)
+    seen_l3: Dict[Tuple[str, int], List[int]] = {}  # (ch_prefix, sec) -> [sub1, sub2, ...]
 
     for line in masked.split("\n"):
         m = _HEADING_LINE_RE.match(line)
@@ -2056,11 +2057,13 @@ def detect_section_number_gaps(text: str) -> List[str]:
         nm = _NUM_SECTION_RE.match(title)
         if not nm or _HEADING_UNIT_FALSE_POS_RE.match(nm.group(2).strip()):
             continue
-        nums = [int(p) for p in nm.group(1).split(".")]
-        if len(nums) == 2:
-            seen_l2.append((nums[0], nums[1]))
-        elif len(nums) == 3:
-            seen_l3.setdefault((nums[0], nums[1]), []).append(nums[2])
+        parts = nm.group(1).split(".")
+        ch_prefix = parts[0]
+        sub_nums = [int(p) for p in parts[1:]]
+        if len(sub_nums) == 1:
+            seen_l2.append((ch_prefix, sub_nums[0]))
+        elif len(sub_nums) == 2:
+            seen_l3.setdefault((ch_prefix, sub_nums[0]), []).append(sub_nums[1])
 
     # Check level-2 continuity within same chapter
     for idx in range(1, len(seen_l2)):
@@ -2133,7 +2136,9 @@ def polish_markdown(
     if opts.fix_tables:
         tbl_res = convert_tables_in_markdown(work)
         work = tbl_res.text
-        stats.update(tbl_res.stats)
+        for k, v in tbl_res.stats.items():
+            if k != "html_tables_preserved":
+                stats[k] = v
 
     # 4. Protected-span pass for HTML colors, page artifacts, headings, callouts, footnotes, exercises
     masker = SpanMasker(
@@ -2208,7 +2213,8 @@ def polish_markdown(
                 mask_html_comments=True,
             )
             masked_body = h1_masker.mask(work)
-            has_h1 = bool(re.search(r"^#[ \t]+\S", masked_body, re.MULTILINE))
+            top_nonblank = [ln for ln in masked_body.split("\n") if ln.strip()][:30]
+            has_h1 = any(re.match(r"^#[ \t]+\S", ln) for ln in top_nonblank)
             if not has_h1:
                 fm_match = re.match(
                     r"\A---[ \t]*\n(?:.*?\n)?---[ \t]*(?:\n+|\Z)", work, re.DOTALL
@@ -2228,8 +2234,9 @@ def polish_markdown(
         if yaml_err is not None:
             warnings.append(yaml_err)
         else:
+            prev_work = work
             work, meta = ensure_frontmatter(work, opts.frontmatter)
-            stats["frontmatter_injected"] = 1
+            stats["frontmatter_injected"] = 1 if work.rstrip("\n") != prev_work.rstrip("\n") else 0
 
     # 9. Diagnostics (floating figures & section continuity gaps)
     floating: List[FloatingFigureWarning] = []

@@ -87,7 +87,8 @@ def test_modal_worker_ast_and_source_contract() -> None:
     arg_names = [a.arg for a in parse_fn.args.args]
     assert arg_names == ["pdf_bytes", "filename", "tier", "language", "pages_per_split"]
     default_vals = [ast.literal_eval(d) for d in parse_fn.args.defaults]
-    assert default_vals == ["standard", "en", 25]
+    assert default_vals == ["standard", "en", 64]
+    assert ModalRunOptions().pages_per_split == 64
 
     fn_decorator: Optional[ast.Call] = None
     for dec in parse_fn.decorator_list:
@@ -140,18 +141,19 @@ def test_modal_worker_ast_and_source_contract() -> None:
     assert "MINERU_FALLBACK_PAGE" in source
     assert "_PYPDF_FALLBACK_MAX_RATIO" in source
 
-    # Verify worker constants stay synchronized with bisect_core
+    # Verify Modal worker timeout & demotion constants (tuned for 64-page windows + cold vLLM startup)
     from mineru_md.extract import bisect_core
 
     assert f"_TIMEOUT_BASE = {bisect_core.TIMEOUT_BASE}" in source
     assert f"_TIMEOUT_PER_PAGE = {bisect_core.TIMEOUT_PER_PAGE}" in source
-    assert f"_TIMEOUT_MAX = {bisect_core.TIMEOUT_MAX}" in source
+    assert "_TIMEOUT_MAX = 600.0" in source
     assert f"_BASIC_TIMEOUT_BASE = {bisect_core.BASIC_TIMEOUT_BASE}" in source
     assert f"_BASIC_TIMEOUT_PER_PAGE = {bisect_core.BASIC_TIMEOUT_PER_PAGE}" in source
-    assert f"_BASIC_TIMEOUT_MAX = {bisect_core.BASIC_TIMEOUT_MAX}" in source
+    assert "_BASIC_TIMEOUT_MAX = 420.0" in source
+    assert "_COLD_INIT_ALLOWANCE = 180.0" in source
     assert f"_FALLBACK_BASIC_TIMEOUT = {bisect_core.FALLBACK_BASIC_TIMEOUT}" in source
     assert f"_FALLBACK_FLASH_TIMEOUT = {bisect_core.FALLBACK_FLASH_TIMEOUT}" in source
-    assert f"_VLM_HANG_THRESHOLD = {bisect_core.VLM_HANG_THRESHOLD}" in source
+    assert "_VLM_HANG_THRESHOLD = 4" in source
     assert f"_PYPDF_FALLBACK_MAX_RATIO = {bisect_core.PYPDF_FALLBACK_MAX_RATIO}" in source
 
 
@@ -628,26 +630,26 @@ def test_modal_worker_bisect_demotion_fallback_and_volume_commit(
     monkeypatch.setattr(worker_mod, "_ensure_model_cache_links", lambda: None)
     monkeypatch.setattr(worker_mod, "_find_mineru_cli", lambda: ("mineru-kit", "/usr/bin/mineru-kit"))
 
-    calls: List[Tuple[str, str]] = []
+    calls: List[Tuple[str, str, float]] = []
 
     def _fake_bounded(cmd: List[str], *, timeout: float) -> subprocess.CompletedProcess[bytes]:
         # cmd: [cli_bin, "parse", part_pdf, "-o", part_zip, "--format", "zip", "--tier", tier]
         part_zip = Path(cmd[4])
         tier_arg = cmd[8]
         part_name = part_zip.stem  # e.g. p0001_0002, p0001_0001, ...
-        calls.append((part_name, tier_arg))
+        calls.append((part_name, tier_arg, timeout))
 
         # Simulate caching a new model file during first call
         (cache_dir / "model.safetensors").write_bytes(b"weights")
 
-        # 2-page chunk p0001_0002 times out -> triggers bisect into p0001_0001 & p0002_0002
-        if part_name == "p0001_0002":
+        # 2-page chunks p0001_0002, p0003_0004, p0005_0006 time out on standard -> bisect into single pages
+        if part_name in ("p0001_0002", "p0003_0004", "p0005_0006") and tier_arg == "standard":
             raise subprocess.TimeoutExpired(cmd, timeout)
-        # Page 1 times out on standard, basic, AND flash -> triggers pypdf fallback + hang #1
+        # Boundary cover page 1 (start == 0) times out on all tiers -> pypdf fallback, MUST NOT increment vlm_hang_count!
         if part_name == "p0001_0001":
             raise subprocess.TimeoutExpired(cmd, timeout)
-        # Page 2 times out on standard -> hang #2 (demotes active_tier to basic!), succeeds on basic
-        if part_name == "p0002_0002" and tier_arg == "standard":
+        # 4 interior pages (2, 3, 4, 5) fail on standard -> hits _VLM_HANG_THRESHOLD=4, recovers on basic!
+        if part_name in ("p0002_0002", "p0003_0003", "p0004_0004", "p0005_0005") and tier_arg == "standard":
             raise subprocess.TimeoutExpired(cmd, timeout)
 
         # All remaining ranges succeed
@@ -657,7 +659,7 @@ def test_modal_worker_bisect_demotion_fallback_and_volume_commit(
 
     monkeypatch.setattr(worker_mod, "_run_subprocess_bounded", _fake_bounded)
 
-    pdf = make_pdf("tricky.pdf", num_pages=4)
+    pdf = make_pdf("tricky.pdf", num_pages=8)
     res = worker_mod.parse_pdf_part(
         pdf.read_bytes(),
         "tricky.pdf",
@@ -667,20 +669,120 @@ def test_modal_worker_bisect_demotion_fallback_and_volume_commit(
     )
 
     assert res["filename"] == "tricky.pdf"
-    assert res["pages"] == 4
-    assert res["tier_used"] == "basic"  # Demoted after 2 VLM hangs!
-    assert res["md_count"] == 3  # p0001_0001 (pypdf), p0002_0002 (basic), p0003_0004 (basic)
-    assert res["file_count"] == 3
+    assert res["pages"] == 8
+    assert res["tier_used"] == "basic"  # Demoted only after 4 interior VLM hangs!
+    assert res["md_count"] == 7  # p1(pypdf), p2..p6(single pages), p7-8(basic)
+    assert res["file_count"] == 7
     assert len(commit_calls) == 1  # Volume committed because cache changed!
-    assert ("p0003_0004", "basic") in calls  # Remaining chunk used demoted tier!
+    # First mineru-kit call received cold vLLM init allowance (+180s), subsequent calls did not!
+    assert calls[0] == ("p0001_0002", "standard", 256.0)
+    assert ("p0003_0004", "standard", 76.0) in calls
+    # Page 6 ran right after 4th interior hang (page 5) so page 6 and p0007_0008 used demoted basic tier!
+    assert ("p0006_0006", "basic", 51.0) in calls
+    assert ("p0007_0008", "basic", 57.0) in calls
 
     with zipfile.ZipFile(io.BytesIO(res["zip_bytes"]), "r") as zf:
         names = sorted(zf.namelist())
         assert "p0001_0001/page_0001.md" in names
         assert "p0002_0002/full.md" in names
-        assert "p0003_0004/full.md" in names
+        assert "p0007_0008/full.md" in names
         fb_text = zf.read("p0001_0001/page_0001.md").decode("utf-8")
         assert "MINERU_FALLBACK_PAGE 1" in fb_text
+
+
+def test_modal_worker_cold_init_timeout_and_boundary_pages_do_not_demote(
+    tmp_path: Path, make_pdf, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify cold-init timeout math and that boundary cover/end pages never trigger tier demotion."""
+    import importlib.util
+
+    class _FakeImage:
+        def apt_install(self, *_args: Any) -> "_FakeImage":
+            return self
+
+        def uv_pip_install(self, *_args: Any) -> "_FakeImage":
+            return self
+
+        def env(self, *_args: Any) -> "_FakeImage":
+            return self
+
+        @staticmethod
+        def debian_slim(**_kwargs: Any) -> "_FakeImage":
+            return _FakeImage()
+
+    class _FakeVolume:
+        def reload(self) -> None:
+            pass
+
+        def commit(self) -> None:
+            pass
+
+        @staticmethod
+        def from_name(_name: str, create_if_missing: bool = True) -> "_FakeVolume":
+            return _FakeVolume()
+
+    class _FakeApp:
+        def __init__(self, _name: str) -> None:
+            pass
+
+        def function(self, **_kwargs: Any) -> Any:
+            return lambda fn: fn
+
+    fake_modal = types.ModuleType("modal")
+    fake_modal.App = _FakeApp  # type: ignore[attr-defined]
+    fake_modal.Image = _FakeImage  # type: ignore[attr-defined]
+    fake_modal.Volume = _FakeVolume  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "modal", fake_modal)
+
+    spec = importlib.util.spec_from_file_location("test_worker_cold_mod", DEFAULT_MODAL_WORKER_PATH)
+    assert spec is not None and spec.loader is not None
+    worker_mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(worker_mod)
+
+    # 1) Timeout formula with and without cold vLLM init allowance
+    assert worker_mod._calc_part_timeout(64, "mineru-kit", "standard", first_chunk=False) == 572.0
+    assert worker_mod._calc_part_timeout(64, "mineru-kit", "standard", first_chunk=True) == 752.0
+    assert worker_mod._calc_part_timeout(100, "mineru-kit", "standard", first_chunk=False) == 600.0
+    assert worker_mod._calc_part_timeout(100, "mineru-kit", "standard", first_chunk=True) == 780.0
+    assert worker_mod._calc_part_timeout(64, "mineru-kit", "basic", first_chunk=False) == 420.0
+    assert worker_mod._calc_part_timeout(64, "mineru-kit", "basic", first_chunk=True) == 600.0
+    # Legacy mineru CLI does not get vLLM cold init allowance
+    assert worker_mod._calc_part_timeout(10, "mineru", "standard", first_chunk=True) == 140.0
+
+    # 2) Isolated cover (page 1) and end (last page) failures recover via --tier basic without demoting chapter
+    cache_dir = tmp_path / "cache_boundary"
+    cache_dir.mkdir()
+    monkeypatch.setattr(worker_mod, "CACHE_MOUNT_PATH", str(cache_dir))
+    monkeypatch.setattr(worker_mod, "_ensure_model_cache_links", lambda: None)
+    monkeypatch.setattr(worker_mod, "_find_mineru_cli", lambda: ("mineru-kit", "/usr/bin/mineru-kit"))
+    monkeypatch.setattr(worker_mod, "_VLM_HANG_THRESHOLD", 1)  # Even threshold=1 must NOT trigger on boundary pages!
+
+    seen: List[Tuple[str, str]] = []
+
+    def _fake_boundary(cmd: List[str], *, timeout: float) -> subprocess.CompletedProcess[bytes]:
+        part_zip = Path(cmd[4])
+        tier_arg = cmd[8]
+        part_name = part_zip.stem
+        seen.append((part_name, tier_arg))
+        if part_name in ("p0001_0001", "p0004_0004") and tier_arg == "standard":
+            raise subprocess.TimeoutExpired(cmd, timeout)
+        with zipfile.ZipFile(part_zip, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+            zf.writestr("full.md", f"# {part_name} ({tier_arg})\n")
+        return subprocess.CompletedProcess(cmd, 0)
+
+    monkeypatch.setattr(worker_mod, "_run_subprocess_bounded", _fake_boundary)
+    pdf = make_pdf("boundary.pdf", num_pages=4)
+    res = worker_mod.parse_pdf_part(
+        pdf.read_bytes(),
+        "boundary.pdf",
+        tier="standard",
+        pages_per_split=1,
+    )
+    assert res["tier_used"] == "standard"
+    assert ("p0001_0001", "basic") in seen
+    assert ("p0002_0002", "standard") in seen
+    assert ("p0003_0003", "standard") in seen
+    assert ("p0004_0004", "basic") in seen
 
 
 # --------------------------------------------------------------------------- #

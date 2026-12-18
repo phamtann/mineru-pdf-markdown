@@ -1,0 +1,47 @@
+# Optional modular configuration file for mineru-pdf-markdown.
+# Copy to `mineru-md.toml` in the project root (gitignored or tracked as you prefer).
+# Precedence: CLI flags > environment variables (.env) > mineru-md.toml > defaults.
+#
+# Swap to ANY future Antigravity or external API model here without editing code or skills!
+
+[models]
+# Primary Stage 2 execution backend:
+#   - "antigravity" (default — $0 external API cost inside Antigravity using Hydrogen)
+#   - "api"         (standalone/headless CLI calling an external OpenAI-compatible API)
+translate_backend = "antigravity"
+
+[models.antigravity]
+# Swap translate_model to any future fast/strong Antigravity model ID (zero code edits).
+# Built-in aliases: "hydrogen", "hydrogen-high", "hydrogen-low", "neon", "carbon"
+# Or pass any raw future model ID verbatim (e.g. "gemini-5-flash-medium").
+translate_model = "gemini-4-hydrogen-medium"
+polish_model = "gemini-4-neon-high"
+
+# Hard 512k context-window protection for Antigravity Stage 2 workers:
+# Each fresh 0%-context worker processes <= max_worker_chars (~1-3 chunks, <25% of 512k budget).
+context_window_tokens = 512000
+max_worker_chars = 60000
+max_chunk_chars = 20000
+max_parallel_workers = 4
+
+# Optional: Declaratively register ANY future external OpenAI-compatible API provider
+# without editing Python code! Once added, use `--provider my-fast-llm`.
+#
+# [models.providers.my-fast-llm]
+# display_name = "My Future Fast LLM"
+# default_model = "future-model-v1"
+# base_url = "https://api.example.com/v1"
+# api_key_envs = ["MY_FAST_LLM_API_KEY"]
+# default_workers = 8
+# max_output_tokens = 65536
+# input_cost_per_1m = 0.15
+# output_cost_per_1m = 0.60
+
+[modal]
+tier = "standard"
+pages_per_split = 64
+max_parallel = 4
+
+[html]
+theme_default = "dark"
+offline_strict = true

@@ -429,12 +429,51 @@ def run_book_pipeline(
         else:
             backend_desc = backend_name
         dry_outcomes: List[ChapterPipelineOutcome] = []
+        translate_active = "translate" in active_stages
+        tot_tr_chunks = 0
+        tot_tr_in = 0
+        tot_tr_out = 0
+        tot_tr_cost = 0.0
+        estimated_tr_chapters = 0
+        if translate_active:
+            from mineru_md.translate import TranslateOptions, estimate_translation
+
         for ch in selected:
             ch_dir = chapters_root / ch.slug
             msg = (
                 f"Would run {' -> '.join(active_stages)} "
                 f"[backend={backend_desc}, provider={opts.provider or cfg.llm.provider}]"
             )
+            if translate_active:
+                raw_cand = ch_dir / ch.md_filename
+                if raw_cand.is_file():
+                    try:
+                        est = estimate_translation(
+                            raw_cand.read_text(encoding="utf-8"),
+                            TranslateOptions(
+                                provider=opts.provider or cfg.llm.provider,
+                                model=opts.model,
+                                target_lang=opts.target_lang or cfg.llm.target_lang,
+                                domain=opts.domain,
+                                glossary_path=opts.glossary_path,
+                                max_chars=opts.max_chars or cfg.llm.max_chars,
+                                workers=opts.workers,
+                                no_resume=opts.no_resume,
+                            ),
+                        )
+                        estimated_tr_chapters += 1
+                        tot_tr_chunks += est.chunk_count
+                        tot_tr_in += est.estimated_input_tokens
+                        tot_tr_out += est.estimated_output_tokens
+                        tot_tr_cost += est.estimated_cost_usd
+                        msg = (
+                            f"Would run {' -> '.join(active_stages)} "
+                            f"[{est.provider}/{est.model}: {est.pending_chunks}/{est.chunk_count} chunks, "
+                            f"~{est.estimated_input_tokens:,} in / {est.estimated_output_tokens:,} out, "
+                            f"~${est.estimated_cost_usd:.4f}]"
+                        )
+                    except Exception:
+                        pass
             dry_outcomes.append(
                 ChapterPipelineOutcome(
                     chapter=ch,
@@ -443,6 +482,12 @@ def run_book_pipeline(
                     pdf_path=pdfs_dir / ch.pdf_filename,
                     message=msg,
                 )
+            )
+        if estimated_tr_chapters > 0:
+            warnings.append(
+                f"Dry-run translation estimate ({estimated_tr_chapters}/{len(selected)} extracted chapter(s)): "
+                f"{tot_tr_chunks} chunks, ~{tot_tr_in:,} input / ~{tot_tr_out:,} output tokens, "
+                f"est. ${tot_tr_cost:.4f} USD."
             )
         result = BookPipelineResult(
             ok=True,

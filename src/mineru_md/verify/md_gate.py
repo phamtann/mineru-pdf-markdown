@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import re
+import unicodedata
 from collections import defaultdict
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -172,7 +173,7 @@ def _count_doc_metrics(text: str) -> dict[str, int]:
         re.findall(
             r"(?:^|\n)\s*(?:>\s*\[!(?:example|vi-du)\][+-]?\s*|#{1,4}\s*|\*\*)?"
             r"(?:(?:(?:C|HDL)\s+)?(?:Code\s+)?)?"
-            rf"(?:Ví dụ(?:\s+(?:mã|HDL|C))?|VÍ DỤ|Example)\s+({DOC_NUM_PAT})\b",
+            rf"(?:Ví dụ(?:\s+(?:mã(?:\s+C)?|HDL|C))?|VÍ DỤ|Example)\s+({DOC_NUM_PAT})\b",
             joined,
             flags=re.IGNORECASE,
         )
@@ -786,7 +787,7 @@ def _check_no_raw_html_inline_tags(non_code: list[tuple[int, str]]) -> CheckItem
     """Reject raw inline HTML formatting/container tags outside code, math, and raw HTML tables."""
     hits: list[str] = []
     pat_inline_html = re.compile(
-        r"</?(?:small|strong|em|b|i|u|span|div)(?:\s[^>]*)?>",
+        r"</?(?:small|strong|em|b|i|u|span|div|sub|sup)(?:\s[^>]*)?>",
         flags=re.IGNORECASE,
     )
     in_display_math = False
@@ -821,7 +822,7 @@ def _check_no_raw_html_inline_tags(non_code: list[tuple[int, str]]) -> CheckItem
             name="no_raw_html_inline_tags",
             passed=False,
             severity="error",
-            message=f"Found {len(hits)} raw HTML inline tag(s) (`<small>`, `<em>`, `<strong>`, etc.) outside raw HTML tables.",
+            message=f"Found {len(hits)} raw HTML inline tag(s) (`<small>`, `<em>`, `<strong>`, `<sub>`, `<sup>`, etc.) outside raw HTML tables.",
             details=hits[:30],
         )
     return CheckItem(
@@ -931,19 +932,13 @@ def _check_no_broken_boolean_tables(non_code: list[tuple[int, str]]) -> CheckIte
 
 
 def _check_no_raw_bold_leaks(non_code: list[tuple[int, str]]) -> CheckItem:
-    """Warn on CommonMark punctuation-trapped bold (e.g. ``**process(**a``, ``**process(**$a$``) or unclosed ``**``."""
-    # CommonMark rule: closing `**` preceded by punctuation and immediately followed by `\w`
-    # fails right-flanking rules and renders literal `**` in HTML.
-    trapped_bold_re = re.compile(
-        r"(?<!\*)\*\*[^*\n]*?[\(\[\{:;,.!?\"'/]\*\*(?=\w)"
-    )
-    open_bracket_bold_re = re.compile(
-        r"(?<!\*)\*\*[^*\n]*?[\(\[\{]\*\*(?!\*)"
-    )
-    open_punct_bold_re = re.compile(
-        r"(?<=\w)\*\*[\(\[\{:;,.!?\"'/][^*\n]+?\*\*(?!\*)"
-    )
-    standalone_bold_re = re.compile(r"(?<!\\)(?:\\\\)*(?<!\*)\*\*(?!\*)")
+    """Warn on CommonMark punctuation-trapped bold (e.g. ``**process(**a``, ``**process(**$a$``) or unclosed ``**``.
+
+    Uses a backslash-aware CommonMark flanking delimiter scanner so valid adjacent bold spans
+    (``**funct7**, **rs2**`` / ``**Tóm tắt**, **Bài tập**``) and escaped asterisks
+    (``**Transistor CMOS\\***``) never false-positive, while genuine CommonMark flanking traps
+    and unclosed ``**`` spans still trigger.
+    """
 
     def _mask_inline_as_word(line: str) -> str:
         s = re.sub(r"(`+)(?!`)(.+?)(?<!`)\1(?!`)", lambda m: "X" * len(m.group(0)), line)
@@ -951,6 +946,85 @@ def _check_no_raw_bold_leaks(non_code: list[tuple[int, str]]) -> CheckItem:
         s = re.sub(r"\$\$(?:\\.|[^$\\])+\$\$", lambda m: "X" * len(m.group(0)), s)
         s = re.sub(r"(?<!\$)\$(?!\$)(?:\\.|[^$\\])+\$(?!\$)", lambda m: "X" * len(m.group(0)), s)
         return s
+
+    def _is_ws(ch: str) -> bool:
+        return ch == "" or ch.isspace()
+
+    def _is_punct(ch: str) -> bool:
+        if not ch or ch.isspace():
+            return False
+        return unicodedata.category(ch)[0] in ("P", "S")
+
+    def _scan_bold_leaks(text: str, lineno: int) -> list[str]:
+        """Scan a single paragraph/line/cell using CommonMark left/right flanking rules."""
+        found: list[str] = []
+        n = len(text)
+        i = 0
+        prev_ch = ""
+        bold_open = False
+        bold_open_idx = -1
+
+        while i < n:
+            ch = text[i]
+            # Honor backslash escapes (e.g. `\*` inside `**Transistor CMOS\***` is a literal `*`)
+            if ch == "\\" and i + 1 < n:
+                prev_ch = text[i + 1]
+                i += 2
+                continue
+            if ch == "*":
+                j = i
+                while j < n and text[j] == "*":
+                    j += 1
+                run_len = j - i
+                if j >= n:
+                    after_ch = ""
+                elif text[j] == "\\" and j + 1 < n:
+                    after_ch = text[j + 1]
+                else:
+                    after_ch = text[j]
+
+                left_flank = (not _is_ws(after_ch)) and (
+                    not _is_punct(after_ch) or _is_ws(prev_ch) or _is_punct(prev_ch)
+                )
+                right_flank = (not _is_ws(prev_ch)) and (
+                    not _is_punct(prev_ch) or _is_ws(after_ch) or _is_punct(after_ch)
+                )
+
+                if run_len in (2, 3):
+                    marker = "*" * run_len
+                    if not bold_open:
+                        if left_flank:
+                            bold_open = True
+                            bold_open_idx = i
+                        else:
+                            snippet = text[max(0, i - 15) : min(n, j + 15)].strip()
+                            found.append(
+                                f"L{lineno}: CommonMark punctuation-trapped bold `{snippet}` leaks literal `{marker}`"
+                            )
+                    else:
+                        if right_flank:
+                            bold_open = False
+                            bold_open_idx = -1
+                        else:
+                            snippet = text[max(0, bold_open_idx) : min(n, j + 12)].strip()
+                            found.append(
+                                f"L{lineno}: CommonMark punctuation-trapped bold `{snippet}` leaks literal `{marker}`"
+                            )
+                            bold_open = False
+                            bold_open_idx = -1
+
+                prev_ch = "*"
+                i = j
+                continue
+
+            prev_ch = ch
+            i += 1
+
+        if bold_open:
+            found.append(
+                f"L{lineno}: unbalanced `**` bold delimiter in paragraph: {text.strip()[:100]}"
+            )
+        return found
 
     issues: list[str] = []
     in_display_math = False
@@ -962,9 +1036,7 @@ def _check_no_raw_bold_leaks(non_code: list[tuple[int, str]]) -> CheckItem:
         if not para_chunks:
             return
         joined = " ".join(para_chunks)
-        count = len(standalone_bold_re.findall(joined))
-        if count % 2 != 0:
-            issues.append(f"L{para_start}: unbalanced `**` bold delimiter in paragraph: {joined.strip()[:100]}")
+        issues.extend(_scan_bold_leaks(joined, para_start))
         para_chunks = []
         para_start = 0
 
@@ -988,32 +1060,36 @@ def _check_no_raw_bold_leaks(non_code: list[tuple[int, str]]) -> CheckItem:
             _flush_para()
             continue
 
-        clean = _strip_inline_math(_strip_inline_code(unquoted))
-        clean_x = _mask_inline_as_word(unquoted)
-        m_trap = (
-            trapped_bold_re.search(clean_x)
-            or open_bracket_bold_re.search(clean)
-            or open_punct_bold_re.search(clean_x)
-        )
-        if m_trap:
-            issues.append(
-                f"L{lineno}: CommonMark punctuation-trapped bold `{m_trap.group(0)}` leaks literal `**`"
-            )
-
-        # Tables / headings / list items reset paragraph grouping
-        if (
-            unquoted.startswith("#")
-            or "|" in unquoted
-            or re.match(r"^(?:[-*+]\s+|\d+[.)]\s+)", unquoted)
-            or re.match(r"^\[![A-Za-z0-9_-]+\]", unquoted)
-        ):
+        # Tables: flush paragraph and inspect each GFM cell independently
+        if "|" in unquoted:
             _flush_para()
-            # Still check single-line heading/list item for trapped bold (already checked above)
+            if _is_gfm_separator(unquoted) is None:
+                for cell in _split_gfm_row(unquoted):
+                    if "**" in cell:
+                        issues.extend(_scan_bold_leaks(_mask_inline_as_word(cell), lineno))
             continue
 
+        # Headings & callout headers: flush paragraph and inspect single line
+        if unquoted.startswith("#") or re.match(r"^\[![A-Za-z0-9_-]+\]", unquoted):
+            _flush_para()
+            clean_x = _mask_inline_as_word(unquoted)
+            if "**" in clean_x:
+                issues.extend(_scan_bold_leaks(clean_x, lineno))
+            continue
+
+        # List items start a fresh paragraph unit (strip leading bullet so `* ` is not a delimiter)
+        m_list = re.match(r"^(?:[-*+]\s+|\d+[.)]\s+)(.*)$", unquoted)
+        if m_list:
+            _flush_para()
+            item_x = _mask_inline_as_word(m_list.group(1))
+            para_start = lineno
+            para_chunks = [item_x]
+            continue
+
+        clean_x = _mask_inline_as_word(unquoted)
         if not para_chunks:
             para_start = lineno
-        para_chunks.append(clean)
+        para_chunks.append(clean_x)
 
     _flush_para()
 
@@ -1180,6 +1256,152 @@ def _check_suspicious_code_fence_langs(body: str, start_line: int = 1) -> CheckI
     )
 
 
+def _check_code_fence_hygiene(
+    lines: Sequence[tuple[int, str]] | Sequence[str],
+) -> CheckItem:
+    """Warn on code-fence hygiene defects:
+      (a) unbalanced `{` vs `}` braces in `c` / `cpp` / `systemverilog` / `verilog` fences
+          (ignoring string/char literals and `//` / `/* */` comments)
+      (b) Unicode minus sign `−` (`U+2212`) inside code fences
+    """
+    numbered: list[tuple[int, str]] = []
+    for idx, item in enumerate(lines, start=1):
+        if isinstance(item, tuple):
+            numbered.append(item)
+        else:
+            numbered.append((idx, item))
+
+    brace_langs = frozenset({"c", "cpp", "c++", "systemverilog", "sv", "verilog"})
+    c_like_char_langs = frozenset({"c", "cpp", "c++"})
+    issues: list[str] = []
+
+    def _check_braces(code: str, *, allow_char_literal: bool) -> tuple[int, int, int]:
+        """Return `(open_count, close_count, min_depth)` ignoring comments & string/char literals."""
+        open_cnt = 0
+        close_cnt = 0
+        depth = 0
+        min_depth = 0
+        i = 0
+        n = len(code)
+        while i < n:
+            ch = code[i]
+            nxt = code[i + 1] if i + 1 < n else ""
+            # Single-line comment `// ... \n`
+            if ch == "/" and nxt == "/":
+                nl = code.find("\n", i + 2)
+                i = n if nl == -1 else nl + 1
+                continue
+            # Multi-line comment `/* ... */`
+            if ch == "/" and nxt == "*":
+                end = code.find("*/", i + 2)
+                i = n if end == -1 else end + 2
+                continue
+            # Double-quoted string literal `"..."`
+            if ch == '"':
+                i += 1
+                while i < n:
+                    if code[i] == "\\" and i + 1 < n:
+                        i += 2
+                        continue
+                    if code[i] == '"':
+                        i += 1
+                        break
+                    if code[i] == "\n":
+                        break
+                    i += 1
+                continue
+            # Single-quoted char literal `'...'` (C/C++ only; SV/Verilog uses `'` for sized/fill/pattern literals)
+            if ch == "'" and allow_char_literal:
+                i += 1
+                while i < n:
+                    if code[i] == "\\" and i + 1 < n:
+                        i += 2
+                        continue
+                    if code[i] == "'":
+                        i += 1
+                        break
+                    if code[i] == "\n":
+                        break
+                    i += 1
+                continue
+            if ch == "{":
+                open_cnt += 1
+                depth += 1
+            elif ch == "}":
+                close_cnt += 1
+                depth -= 1
+                if depth < min_depth:
+                    min_depth = depth
+            i += 1
+        return open_cnt, close_cnt, min_depth
+
+    in_fence = False
+    fence_char = ""
+    fence_len = 0
+    fence_lang = ""
+    fence_line = 0
+    code_buf: list[tuple[int, str]] = []
+
+    def _inspect_fence(f_line: int, lang: str, buf: list[tuple[int, str]]) -> None:
+        if not buf:
+            return
+        lg = lang.lower()
+        # (b) Unicode minus sign U+2212 inside any code fence
+        for cln, cline in buf:
+            if "\u2212" in cline:
+                issues.append(
+                    f"L{cln}: Unicode minus sign `−` (`U+2212`) inside `{lang or 'code'}` fence (use ASCII `-`)"
+                )
+        # (a) Unbalanced `{` vs `}` braces in C / C++ / SystemVerilog / Verilog fences
+        if lg in brace_langs:
+            code_text = "\n".join(c for _, c in buf)
+            opens, closes, min_d = _check_braces(
+                code_text, allow_char_literal=(lg in c_like_char_langs)
+            )
+            if opens != closes or min_d < 0:
+                issues.append(
+                    f"L{f_line}: unbalanced braces in `{lang}` fence (`{{`: {opens}, `}}`: {closes})"
+                )
+
+    for lineno, raw_line in numbered:
+        unquoted = re.sub(r"^(?:\s*>\s?)+", "", raw_line)
+        stripped = unquoted.lstrip()
+        m_open = re.match(r"^(`{3,}|~{3,})\s*([^\s`~]*)\s*$", stripped)
+        if not in_fence and m_open:
+            in_fence = True
+            fence_char = m_open.group(1)[0]
+            fence_len = len(m_open.group(1))
+            fence_lang = m_open.group(2).strip()
+            fence_line = lineno
+            code_buf = []
+            continue
+        if in_fence:
+            if re.match(rf"^{re.escape(fence_char)}{{{fence_len},}}\s*$", stripped):
+                _inspect_fence(fence_line, fence_lang, code_buf)
+                in_fence = False
+                fence_char = ""
+                fence_len = 0
+                fence_lang = ""
+                code_buf = []
+                continue
+            code_buf.append((lineno, unquoted))
+
+    if issues:
+        return CheckItem(
+            name="code_fence_hygiene",
+            passed=False,
+            severity="warning",
+            message=f"Found {len(issues)} code-fence hygiene issue(s) (unbalanced braces or U+2212 minus).",
+            details=issues[:30],
+        )
+    return CheckItem(
+        name="code_fence_hygiene",
+        passed=True,
+        severity="warning",
+        message="All checked code fences have balanced braces and zero U+2212 minus signs.",
+    )
+
+
 _BANNED_VI_CALQUES: tuple[tuple[str, re.Pattern[str], str], ...] = (
     ("tiểu hạng", re.compile(r"\btiểu\s+hạng\b", flags=re.IGNORECASE), "minterm"),
     ("đại hạng", re.compile(r"\bđại\s+hạng\b", flags=re.IGNORECASE), "maxterm"),
@@ -1194,7 +1416,7 @@ _BANNED_VI_CALQUES: tuple[tuple[str, re.Pattern[str], str], ...] = (
     ("bit bẩn", re.compile(r"\bbit\s+bẩn\b", flags=re.IGNORECASE), "dirty bit"),
     ("phạt trượt", re.compile(r"\bphạt\s+trượt\b", flags=re.IGNORECASE), "miss penalty"),
     ("một-nóng/một nóng", re.compile(r"\bmột[\s-]nóng\b", flags=re.IGNORECASE), "one-hot"),
-    ("đẩy bong bóng", re.compile(r"\bđẩy\s+bong\s+bóng\b", flags=re.IGNORECASE), "chèn bubble / stall"),
+    ("đẩy bong bóng", re.compile(r"\bđẩy\s+bong\s+bóng\b", flags=re.IGNORECASE), "bubble pushing (mạch tổ hợp) / chèn bubble (pipeline)"),
     ("cộng nhớ gợn sóng", re.compile(r"\bcộng\s+nhớ\s+gợn\s+sóng\b", flags=re.IGNORECASE), "bộ cộng ripple-carry"),
     ("đầu nhỏ", re.compile(r"\bđầu\s+nhỏ\b", flags=re.IGNORECASE), "little-endian"),
     ("đầu lớn", re.compile(r"\bđầu\s+lớn\b", flags=re.IGNORECASE), "big-endian"),
@@ -1747,10 +1969,23 @@ def _check_layout_anomalies(
                     )
         idx = end
 
-    # (b) Consecutive data tables missing a caption (skipping figure-grid tables)
+    # (b) Consecutive data tables missing a caption (skipping figure-grid tables, and
+    #     exempting table 1 with top `Bảng` caption + table 2 with bottom `Hình` caption)
     for k in range(nb - 1):
         b1, b2 = blocks[k], blocks[k + 1]
         if b1.is_data_table and b2.is_data_table and b1.q_depth == b2.q_depth:
+            t1_has_top_tbl_cap = (
+                k > 0
+                and blocks[k - 1].q_depth == b1.q_depth
+                and blocks[k - 1].kind == "table_caption"
+            )
+            t2_has_bottom_fig_cap = (
+                k + 2 < nb
+                and blocks[k + 2].q_depth == b2.q_depth
+                and blocks[k + 2].kind == "fig_caption"
+            )
+            if t1_has_top_tbl_cap and t2_has_bottom_fig_cap:
+                continue
             issues.append(
                 f"L{b1.start_line}, L{b2.start_line}: [consecutive_data_tables] "
                 f"Two consecutive data tables (L{b1.start_line} and L{b2.start_line}) with no caption between them"
@@ -2087,8 +2322,9 @@ def verify_markdown(
     checks.append(_check_dangling_footnotes(non_code))
     checks.append(_check_no_raw_bold_leaks(non_code))
     checks.append(_check_suspicious_code_fence_langs(body, start_line))
-    checks.append(_check_terminology_calques(non_code))
     body_numbered = [(start_line + offset, line) for offset, line in enumerate(body.splitlines())]
+    checks.append(_check_code_fence_hygiene(body_numbered))
+    checks.append(_check_terminology_calques(non_code))
     checks.append(_check_layout_anomalies(body_numbered))
 
     metrics = _count_doc_metrics(text)

@@ -492,6 +492,14 @@ def _choose_column_alignment(col_cells: List[str]) -> str:
     return ":---"
 
 
+_HTML_TABLE_US_DOLLAR_RE = re.compile(r"\b(US[ \t]+)\$(?!\$)")
+
+
+def _escape_us_currency_in_html_cell(inner: str) -> str:
+    """Escape `US $` (e.g. `US $0.10`, `(US $)`) to `US \\$` inside preserved HTML table cells."""
+    return _HTML_TABLE_US_DOLLAR_RE.sub(r"\1\\$", inner)
+
+
 def _format_clean_html_table(table_tag: Tag) -> str:
     """Return a clean, centered HTML `<table>` for layout/colspan/rowspan/nested tables."""
     # Preserve optional <caption> without data loss
@@ -499,6 +507,7 @@ def _format_clean_html_table(table_tag: Tag) -> str:
     cap_tag = table_tag.find("caption", recursive=False)
     if cap_tag is not None:
         cap_inner = re.sub(r"\r?\n+", " ", cap_tag.decode_contents().strip())
+        cap_inner = _escape_us_currency_in_html_cell(cap_inner)
         if cap_inner:
             caption_html = f"  <caption>{cap_inner}</caption>\n"
 
@@ -520,6 +529,7 @@ def _format_clean_html_table(table_tag: Tag) -> str:
             # Replace blank lines inside `<td>` so CommonMark never terminates the HTML block early
             inner = cell.decode_contents().strip()
             inner = re.sub(r"\r?\n[ \t]*\r?\n+", "<br>", inner)
+            inner = _escape_us_currency_in_html_cell(inner)
             cells_html.append(f"<{tag_name}{attr_str}>{inner}</{tag_name}>")
         rows_html.append("  <tr>" + "".join(cells_html) + "</tr>")
 

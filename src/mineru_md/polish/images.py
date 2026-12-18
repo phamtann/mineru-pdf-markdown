@@ -74,10 +74,12 @@ _STANDALONE_FIG_CAPTION_RE = re.compile(
 
 # Prose verbs that indicate a narrative sentence referencing a figure rather than a caption
 _PROSE_FIG_REF_RE = re.compile(
-    r"^(?:\([a-zA-Z]\)\s+)?(?:minh họa|hiển thị|cho thấy|trình bày|mô tả|so sánh|"
-    r"chỉ ra|biểu diễn|liệt kê|cung cấp|tóm tắt|đưa ra|thêm\b|sửa đổi|xem\b|"
-    r"sử dụng|dùng\b|giải thích|là\b|có\b|được\b|"
-    r"shows|illustrates|depicts|presents|compares|summarizes|lists|gives|adds|modifies|uses|explains)\b",
+    r"^(?:\([a-zA-Z]\)\s+)?(?:đã\s+|và\s+(?:e?[A-Z][.\-]|e)?\d|"
+    r"(?:minh họa|hiển thị|cho thấy|trình bày|mô tả|so sánh|"
+    r"chỉ ra|biểu diễn|liệt kê|cung cấp|tóm tắt|đưa ra|cho biết|nêu rõ|tổng hợp|xem xét|"
+    r"thêm|sửa đổi|xem|sử dụng|dùng|giải thích|là|có|được|"
+    r"shows?|illustrates?|depicts?|presents?|describes?|compares?|summarizes?|lists?|gives?|"
+    r"provides?|adds?|modifies?|uses?|explains?|see|is|are|was|were|has|have)\b)",
     re.IGNORECASE,
 )
 
@@ -121,7 +123,7 @@ class ImageAuditOptions:
     badge_min_dim_px: int = 65
     max_aspect_ratio: float = 12.0
     blank_std_threshold: float = 3.0
-    near_dup_hamming: int = 4
+    near_dup_hamming: int = 2
     code_box_min_width_px: int = 900
     code_box_tint_threshold: float = 0.30
     vlm_classifier: Optional[VLMImageClassifier] = None
@@ -761,7 +763,7 @@ def audit_images(
 
     items: List[ImageAuditItem] = []
     seen_md5: Dict[str, Tuple[str, Path]] = {}
-    seen_dhashes: List[Tuple[str, str, Path]] = []  # (dhash, rel_path, resolved_path)
+    seen_dhashes: List[Tuple[str, str, Path, float]] = []  # (dhash, rel_path, resolved_path, aspect_ratio)
     referenced_resolved: set[Path] = set()
     warnings: List[str] = []
 
@@ -884,14 +886,21 @@ def audit_images(
                 item.duplicate_of = first_rel
         else:
             seen_md5[item.md5] = (rel_path, candidate_path)
-            # Near-duplicate perceptual dHash check (only for non-blank images)
+            # Near-duplicate perceptual dHash check (only for non-blank images with matching aspect ratio ±5%)
             if "blank" not in item.flags and item.dhash:
-                for prev_dh, prev_rel, prev_res in seen_dhashes:
-                    if prev_res != candidate_path and dhash_hamming_distance(item.dhash, prev_dh) <= opts.near_dup_hamming:
+                for prev_dh, prev_rel, prev_res, prev_ar in seen_dhashes:
+                    if prev_res == candidate_path:
+                        continue
+                    max_ar = max(item.aspect_ratio, prev_ar)
+                    ar_close = (
+                        max_ar > 0
+                        and abs(item.aspect_ratio - prev_ar) / max_ar <= 0.05
+                    )
+                    if ar_close and dhash_hamming_distance(item.dhash, prev_dh) <= opts.near_dup_hamming:
                         item.flags.append("near_duplicate")
                         item.duplicate_of = prev_rel
                         break
-                seen_dhashes.append((item.dhash, rel_path, candidate_path))
+                seen_dhashes.append((item.dhash, rel_path, candidate_path, item.aspect_ratio))
 
         # Optional pluggable VLM classifier confirmation
         prelim_junk = bool(item.flags)
@@ -1565,6 +1574,200 @@ def normalize_images_and_captions(
             out.append(img_out)
             i += 1
             continue
+
+        # Pre-image figure caption (`Hình X.Y ...` / `Figure X.Y ...` placed directly above a
+        # standalone image with 0 or 1 blank line between): move cleanly below the image and
+        # italicize as `*Hình X.Y: ...*`, while strictly rejecting prose sentences and avoiding
+        # stealing a caption when the image already has its own bottom caption.
+        m_pre_cap = _FIG_CAPTION_RE.match(line)
+        if m_pre_cap:
+            bq = m_pre_cap.group("bq") or ""
+            in_callout = ">" in bq
+            kw = m_pre_cap.group("kw")
+            em_open = m_pre_cap.group("em_open")
+            sep_punct = m_pre_cap.group("sep_pre") or m_pre_cap.group("sep_post")
+            cand_title = _extract_caption_title(m_pre_cap)
+            is_strict_caption = (
+                kw in ("HÌNH", "FIGURE", "FIG", "FIG.")
+                or bool(em_open)
+                or bool(sep_punct)
+            )
+            is_prose_like = (
+                not is_strict_caption
+                and (
+                    _PROSE_FIG_REF_RE.match(cand_title) is not None
+                    or len(cand_title) > 160
+                    or (". " in cand_title and cand_title.endswith("."))
+                )
+            )
+            if not is_prose_like:
+                # Check if previous non-blank line at same blockquote depth is a media block
+                # (table / display math / masked code fence) — if so, this caption belongs above!
+                prev_s = ""
+                for prev_line in reversed(out):
+                    pm = re.match(r"^(?P<pbq>(?:[ \t]*>[ \t]*)*)(?P<prest>.*)$", prev_line)
+                    pbq = pm.group("pbq") if pm else ""
+                    prest = (pm.group("prest") if pm else prev_line).strip()
+                    if not prest:
+                        continue
+                    if pbq.count(">") == bq.count(">"):
+                        prev_s = prest
+                    break
+                follows_prev_media = bool(
+                    prev_s
+                    and (
+                        (prev_s.startswith("|") and "|" in prev_s[1:])
+                        or prev_s.lower().endswith("</table>")
+                        or prev_s.endswith("$$")
+                        or prev_s.startswith("\uE000")
+                    )
+                )
+
+                # Collect optional hard-break continuation lines of the pre-image caption
+                cap_title = cand_title
+                cap_end = i + 1
+                while cap_end < n and lines[cap_end - 1].endswith("  "):
+                    cont = lines[cap_end].strip()
+                    if (
+                        not cont
+                        or cont.startswith(("#", "!", "|", ">", "-", "*", "$", "<table"))
+                        or _FIG_CAPTION_RE.match(lines[cap_end])
+                    ):
+                        break
+                    cap_title = f"{cap_title} {cont}".strip()
+                    cap_end += 1
+
+                # Allow at most 1 blank (or empty callout `>`) line between caption and image
+                img_idx = cap_end
+                blank_gap = 0
+                while img_idx < n and (
+                    lines[img_idx].strip() == ""
+                    or (in_callout and re.fullmatch(r"(?:>[ \t]*)+", lines[img_idx].strip()))
+                ):
+                    img_idx += 1
+                    blank_gap += 1
+
+                m_next_img = (
+                    _STANDALONE_IMG_LINE_RE.match(lines[img_idx])
+                    if (not follows_prev_media and blank_gap <= 1 and img_idx < n)
+                    else None
+                )
+                if m_next_img and (m_next_img.group("bq") or "") == bq:
+                    # Verify the image does NOT already have its own bottom caption (or sublabel)
+                    after_img = img_idx + 1
+                    while after_img < n and (
+                        lines[after_img].strip() == ""
+                        or (in_callout and re.fullmatch(r"(?:>[ \t]*)+", lines[after_img].strip()))
+                    ):
+                        after_img += 1
+                    img_has_own_cap = False
+                    if after_img < n:
+                        m_own = _FIG_CAPTION_RE.match(lines[after_img])
+                        if m_own and (m_own.group("bq") or "") == bq:
+                            own_kw = m_own.group("kw")
+                            own_strict = (
+                                own_kw in ("HÌNH", "FIGURE", "FIG", "FIG.")
+                                or bool(m_own.group("em_open"))
+                                or bool(m_own.group("sep_pre") or m_own.group("sep_post"))
+                            )
+                            own_title = _extract_caption_title(m_own)
+                            if own_strict or (
+                                not _PROSE_FIG_REF_RE.match(own_title) and len(own_title) <= 160
+                            ):
+                                # Check if `lines[after_img]` is actually a pre-image caption
+                                # belonging to a *subsequent* uncaptioned standalone image
+                                is_next_pre_cap = False
+                                if m_own.group("num") != m_pre_cap.group("num"):
+                                    p_next = after_img + 1
+                                    p_gap = 0
+                                    while p_next < n and (
+                                        lines[p_next].strip() == ""
+                                        or (
+                                            in_callout
+                                            and re.fullmatch(r"(?:>[ \t]*)+", lines[p_next].strip())
+                                        )
+                                    ):
+                                        p_next += 1
+                                        p_gap += 1
+                                    m_img2 = (
+                                        _STANDALONE_IMG_LINE_RE.match(lines[p_next])
+                                        if (p_gap <= 1 and p_next < n)
+                                        else None
+                                    )
+                                    if m_img2 and (m_img2.group("bq") or "") == bq:
+                                        after_img2 = p_next + 1
+                                        while after_img2 < n and (
+                                            lines[after_img2].strip() == ""
+                                            or (
+                                                in_callout
+                                                and re.fullmatch(
+                                                    r"(?:>[ \t]*)+", lines[after_img2].strip()
+                                                )
+                                            )
+                                        ):
+                                            after_img2 += 1
+                                        img2_has_cap = False
+                                        if after_img2 < n:
+                                            m_cap2 = _FIG_CAPTION_RE.match(lines[after_img2])
+                                            if m_cap2 and (m_cap2.group("bq") or "") == bq:
+                                                c2_kw = m_cap2.group("kw")
+                                                c2_strict = (
+                                                    c2_kw in ("HÌNH", "FIGURE", "FIG", "FIG.")
+                                                    or bool(m_cap2.group("em_open"))
+                                                    or bool(
+                                                        m_cap2.group("sep_pre")
+                                                        or m_cap2.group("sep_post")
+                                                    )
+                                                )
+                                                c2_title = _extract_caption_title(m_cap2)
+                                                if c2_strict or (
+                                                    not _PROSE_FIG_REF_RE.match(c2_title)
+                                                    and len(c2_title) <= 160
+                                                ):
+                                                    img2_has_cap = True
+                                        if not img2_has_cap:
+                                            is_next_pre_cap = True
+                                if not is_next_pre_cap:
+                                    img_has_own_cap = True
+                        elif _SUBLABEL_RE.match(lines[after_img]):
+                            img_has_own_cap = True
+
+                    if not img_has_own_cap:
+                        fig_num = m_pre_cap.group("num")
+                        alt_raw = m_next_img.group("alt").strip()
+                        is_ab = m_next_img.group("path_ab") is not None
+                        rel_path = (m_next_img.group("path_ab") or m_next_img.group("path") or "").strip()
+                        tail = m_next_img.group("tail") or ""
+                        clean_alt, existing_w = _strip_existing_width_from_alt(alt_raw)
+                        rendered_path = f"<{rel_path}>" if (is_ab or " " in rel_path) else rel_path
+
+                        if clean_alt:
+                            new_alt = clean_alt
+                        else:
+                            short_desc = _sanitize_alt_text(cap_title)
+                            new_alt = f"Hình {fig_num} {short_desc}".strip() if short_desc else f"Hình {fig_num}"
+
+                        width = existing_w or _compute_width_for_relpath(
+                            rel_path, base_dir, in_callout=in_callout
+                        )
+                        if in_callout:
+                            width = min(width, 620)
+
+                        img_out = f"{bq}![{new_alt}|{width}]({rendered_path}{tail})"
+                        cap_out = (
+                            f"{bq}*Hình {fig_num}: {cap_title}*"
+                            if cap_title
+                            else f"{bq}*Hình {fig_num}*"
+                        )
+                        sep = bq.rstrip() if in_callout else ""
+                        out.append(img_out)
+                        out.append(sep)
+                        out.append(cap_out)
+                        if img_out != lines[img_idx].rstrip():
+                            stats["images_normalized"] += 1
+                        stats["captions_normalized"] += 1
+                        i = img_idx + 1
+                        continue
 
         # Standalone ALL-CAPS or explicitly emphasized figure caption
         # (e.g. after fenced code block or HTML table; NEVER plain mixed-case prose `Hình X.y ...`)

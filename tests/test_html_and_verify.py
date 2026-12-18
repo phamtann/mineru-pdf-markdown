@@ -2667,10 +2667,10 @@ cssclasses: [textbook]
 **Bảng 1.3:** Bảng HTML gộp ô
 
 <table>
-  <tr><td colspan="2"><b>Cho phép trong bảng HTML</b></td></tr>
+  <tr><td colspan="2"><b>Cho phép trong bảng HTML</b><sup>1</sup> và H<sub>2</sub>O</td></tr>
 </table>
 
-Văn bản có `<em>inline code</em>` và chú thích<sup>1</sup><br>xuống dòng hợp lệ.
+Văn bản có `<em>inline code</em>` và `V<sub>0</sub>` cùng dấu<br>xuống dòng hợp lệ.
 """,
         encoding="utf-8",
     )
@@ -3084,6 +3084,257 @@ Hình 1.7 Chú thích nằm trên ảnh kế tiếp không phải mồ côi
     assert rep_clean.passed, f"Clean markdown failed verify_markdown: {rep_clean.errors}"
     la_clean = next(c for c in rep_clean.checks if c.name == "layout_anomalies")
     assert la_clean.passed, f"Unexpected false-positive layout_anomalies: {la_clean.details}"
+
+
+# ---------------------------------------------------------------------------
+# 8. P0 / P1 Hardening Tests (Bold Scanner, Code Fence Hygiene, sub/sup,
+#    Ví dụ mã C, Calque Hint, Consecutive Table Exemption, HTML & Publish)
+# ---------------------------------------------------------------------------
+
+
+def test_p0_verify_md_bold_leaks_code_hygiene_sub_sup_calque_and_consecutive_tables(
+    tmp_path: Path,
+) -> None:
+    from mineru_md.verify.md_gate import _check_code_fence_hygiene, _count_doc_metrics
+
+    # 1. Clean document: valid adjacent bold, escaped asterisk bold, clean C/SV fences,
+    #    and top-Bảng table 1 followed by bottom-Hình table 2 -> 0 errors & 0 warnings!
+    clean_md = tmp_path / "p0_clean.md"
+    clean_md.write_text(
+        """---
+title: "Chương 6: Kiểm thử sạch"
+cssclasses: [textbook]
+---
+
+# Chương 6: Kiểm thử sạch
+
+Các trường **funct7**, **rs2** và **rd** nằm trong lệnh R-type.
+Xem thêm **Tóm tắt**, **Bài tập** và **Transistor CMOS\\*** trong chương này.
+
+#### Ví dụ mã C 6.1: Hàm cộng đơn giản
+
+```c
+int add(int a, int b) {
+    // comment with stray { and }
+    /* block comment with {{{ */
+    char c = '{';
+    const char *s = "unbalanced } inside string";
+    return a + b;
+}
+```
+
+```systemverilog
+module mux2(input logic [3:0] d0, d1, input logic s, output logic [3:0] y);
+  logic [3:0] zero = 4'b0000;
+  assign y = s ? d1 : d0;
+endmodule
+```
+
+**Bảng 6.1:** Bảng thông số đầu vào
+
+| Tín hiệu | Độ rộng |
+| :---: | :---: |
+| `funct7` | 7 |
+
+| Trạng thái | Ngõ ra |
+| :---: | :---: |
+| S0 | 0 |
+
+*Hình 6.1: Bảng trạng thái dạng hình*
+
+<table>
+  <tr><td colspan="2">V<sub>DD</sub> = 10<sup>0</sup> V trong bảng HTML hợp lệ</td></tr>
+</table>
+""",
+        encoding="utf-8",
+    )
+    rep_clean = verify_markdown(clean_md)
+    assert rep_clean.passed, f"Clean P0 doc failed: {rep_clean.errors}"
+    assert not rep_clean.warnings, f"Unexpected warnings on clean P0 doc: {rep_clean.warnings}"
+    assert rep_clean.stats["examples"] == 1
+
+    # Direct metric check for `Ví dụ mã C`
+    m_c = _count_doc_metrics("#### Ví dụ mã C 6.2: Kiểm tra con trỏ\n\n#### Ví dụ mã 6.3: Vòng lặp\n")
+    assert m_c["examples"] == 2
+
+    # 2. Bad document: real bold traps, unclosed bold, raw `<sub>`/`<sup>`, unbalanced C/SV braces,
+    #    U+2212 Unicode minus in code fence, `đẩy bong bóng` calque hint, uncaptioned consecutive tables
+    bad_md = tmp_path / "p0_bad.md"
+    bad_md.write_text(
+        """---
+title: "Chương 6: Kiểm thử lỗi"
+cssclasses: [textbook]
+---
+
+# Chương 6: Kiểm thử lỗi
+
+Biểu thức **process(**a bị rò dấu sao.
+
+Đoạn văn có **nhấn đậm chưa đóng ở cuối đoạn.
+
+Điện áp V<sub>DD</sub> và tần số 10<sup>6</sup> Hz rò thẻ HTML.
+
+Kỹ thuật đẩy bong bóng giúp đơn giản hóa mạch cổng.
+
+```c
+void broken_fn(int x) {
+    if (x > 0) {
+        x = x \u2212 1;
+    // missing closing braces!
+```
+
+```systemverilog
+module bad_concat(input logic a, b, output logic [1:0] y);
+  assign y = {a, b;
+endmodule
+```
+
+| A | B |
+| :---: | :---: |
+| 1 | 2 |
+
+| C | D |
+| :---: | :---: |
+| 3 | 4 |
+""",
+        encoding="utf-8",
+    )
+    rep_bad = verify_markdown(bad_md)
+    assert not rep_bad.passed
+    err_map = {c.name: c for c in rep_bad.checks if not c.passed and c.severity == "error"}
+    warn_map = {c.name: c for c in rep_bad.checks if not c.passed and c.severity == "warning"}
+
+    assert "no_raw_html_inline_tags" in err_map
+    assert any("<sub>" in d or "<sup>" in d for d in err_map["no_raw_html_inline_tags"].details)
+
+    assert "no_raw_bold_leaks" in warn_map
+    assert len(warn_map["no_raw_bold_leaks"].details) >= 2
+
+    assert "code_fence_hygiene" in warn_map
+    hygiene_details = " ".join(warn_map["code_fence_hygiene"].details)
+    assert "U+2212" in hygiene_details
+    assert "unbalanced braces" in hygiene_details
+    assert "`c`" in hygiene_details and "`systemverilog`" in hygiene_details
+
+    assert "terminology_calques" in warn_map
+    calque_details = " ".join(warn_map["terminology_calques"].details)
+    assert "bubble pushing (mạch tổ hợp) / chèn bubble (pipeline)" in calque_details
+
+    assert "layout_anomalies" in warn_map
+    assert any("consecutive_data_tables" in d for d in warn_map["layout_anomalies"].details)
+
+    # Direct `_check_code_fence_hygiene(lines)` invocation with plain list[str]
+    direct_res = _check_code_fence_hygiene(
+        ["```cpp", "int main() {", "  int x = 5 \u2212 3;", "```"]
+    )
+    assert not direct_res.passed and direct_res.severity == "warning"
+    assert len(direct_res.details) == 2
+
+
+def test_p0_html_prose_ref_verbs_image_table_figcaption_appendix_labels_css_and_publish(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import mineru_md.pipeline.publish as pub_mod
+    from mineru_md.html._md_parse import parse_table_caption
+    from mineru_md.html.katex_runner import ASSETS_DIR
+
+    # 1. `_md_parse`: `đã ` and `và \d` prose ref verbs prevent false-positive orphan captions
+    assert parse_table_caption("Bảng e9.2 đã liệt kê các thanh ghi điều khiển.") is None
+    assert parse_table_caption("Bảng 2.2 và 2.3 liệt kê các cổng logic cơ bản.") is None
+    assert parse_table_caption("Bảng A.1 và A.2 tóm tắt các quy tắc.") is None
+    assert parse_table_caption("**Bảng 2.2:** Các cổng logic cơ bản") == (
+        "Bảng",
+        "2.2",
+        "Các cổng logic cơ bản",
+    )
+
+    # 2. `builder.py`: trailing `*Bảng X.Y:*` / `**Bảng X.Y:**` below image-rendered table
+    #    attaches as `<figcaption>`, does NOT steal top caption of a following real GFM table,
+    #    AND appendix metadata (`chapter: B`) labels sidebar & pill as `Mục lục Phụ lục B` / `Phụ lục B`!
+    img_dir = tmp_path / "images"
+    img_dir.mkdir(parents=True, exist_ok=True)
+    for nm in ("tbl4_1.png", "tbl4_2.png", "diag.png"):
+        (img_dir / nm).write_bytes(b"\x89PNG\r\n\x1a\n")
+
+    md_path = tmp_path / "Phụ lục B - Bảng mã lệnh.md"
+    md_path.write_text(
+        """---
+title: "Phụ lục B: Bảng mã lệnh"
+book: "Digital Design and Computer Architecture"
+chapter: B
+cssclasses: [textbook]
+---
+
+# Phụ lục B: Bảng mã lệnh
+
+Bảng e9.2 đã liệt kê các thanh ghi cấu hình và Bảng 2.2 và 2.3 liệt kê các cổng cơ bản.
+
+![Bảng B.1 Mã lệnh|500](images/tbl4_1.png)
+
+*Bảng B.1: Bảng mã lệnh xuất dạng ảnh (nghiêng)*
+
+![Bảng B.2 Thanh ghi|500](images/tbl4_2.png)
+
+**Bảng B.2:** Bảng thanh ghi xuất dạng ảnh (đậm)
+
+![Sơ đồ|400](images/diag.png)
+
+**Bảng B.3:** Bảng GFM thật ngay dưới ảnh không bị đánh cắp chú thích
+
+| Mã | Tên |
+| :---: | :--- |
+| 0 | R-type |
+""",
+        encoding="utf-8",
+    )
+
+    out_html = tmp_path / "Phụ lục B - Bảng mã lệnh.html"
+    build_html(
+        md_path,
+        out_html,
+        opts=HtmlBuildOptions(renderer=_FakeKaTeXRenderer(), offline_strict=True),
+    )
+    html_text = out_html.read_text(encoding="utf-8")
+    soup = BeautifulSoup(html_text, "html.parser")
+
+    # Appendix labels in sidebar & meta-pill
+    sidebar_hdr = soup.select_one(".sidebar-heading")
+    assert sidebar_hdr is not None and "Mục lục Phụ lục B" in sidebar_hdr.get_text()
+    meta_pills_txt = " ".join(p.get_text(" ", strip=True) for p in soup.select(".meta-pill"))
+    assert "Phụ lục B" in meta_pills_txt
+    assert "Chương B" not in html_text
+    assert "Mục lục Chương B" not in html_text
+
+    # Image-rendered tables attach trailing `*Bảng*` & `**Bảng**` as `<figcaption>`
+    fig_b1 = soup.select_one("figure.fig-single#bang-b-1 figcaption")
+    assert fig_b1 is not None and "Bảng B.1:" in fig_b1.get_text()
+    fig_b2 = soup.select_one("figure.fig-single#bang-b-2 figcaption")
+    assert fig_b2 is not None and "Bảng B.2:" in fig_b2.get_text()
+    # Real GFM table B.3 kept its top `.table-caption` (NOT stolen by `diag.png`)
+    tbl_b3 = soup.select_one("figure.table-block#bang-b-3 p.table-caption")
+    assert tbl_b3 is not None and "Bảng B.3:" in tbl_b3.get_text()
+
+    # HTML gate must pass with 0 orphan caption warnings!
+    html_rep = verify_html(out_html, md_path=md_path, offline_strict=True)
+    assert html_rep.passed, f"verify_html failed: {html_rep.errors}"
+    orphan_chk = next(c for c in html_rep.checks if c.name == "no_orphan_p_captions")
+    assert orphan_chk.passed, f"Unexpected orphan captions: {orphan_chk.details}"
+
+    # 3. `styles.css`: Light-mode `--tok-cmt` darkened to `#526075`
+    css_text = (ASSETS_DIR / "styles.css").read_text(encoding="utf-8")
+    light_block = css_text.split('[data-theme="light"]', 1)[1].split("}", 1)[0]
+    assert "--tok-cmt: #526075;" in light_block
+
+    # 4. `publish.py`: `_check_obsidian_snippet` returns ("unreadable", ...) when `file_fingerprint` is None
+    vault = tmp_path / "vault"
+    snippet = vault / ".obsidian" / "snippets" / "textbook-layout.css"
+    snippet.parent.mkdir(parents=True, exist_ok=True)
+    snippet.write_text("/* css */", encoding="utf-8")
+    monkeypatch.setattr(pub_mod, "file_fingerprint", lambda p: None)
+    status, warn_msg = pub_mod._check_obsidian_snippet(vault)
+    assert status == "unreadable"
+    assert warn_msg is not None and "Unable to read Obsidian CSS snippet" in warn_msg
+
 
 
 

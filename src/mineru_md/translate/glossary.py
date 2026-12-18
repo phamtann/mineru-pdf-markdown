@@ -184,6 +184,8 @@ _BUILTIN_GLOSSARIES: Dict[str, _BuiltinGlossarySpec] = {
             ("dirty bit", "bit bẩn -> giữ nguyên 'dirty bit'"),
             ("miss penalty", "phạt trượt -> giữ nguyên 'miss penalty'"),
             ("breadboard", "bảng cắm -> giữ nguyên 'breadboard'"),
+            ("hold time", "thời gian giữ -> giữ nguyên 'hold time'"),
+            ("duty cycle", "chu kỳ nhiệm vụ -> dùng 'chu kỳ làm việc (duty cycle)' hoặc giữ nguyên 'duty cycle'"),
         ],
         target_lang_hint="Vietnamese",
     ),

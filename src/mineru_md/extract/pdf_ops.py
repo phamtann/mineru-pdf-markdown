@@ -791,6 +791,125 @@ def merge_pdf(
     return total
 
 
+def crop_pdf_region(
+    pdf_path: Path,
+    page_1based: int,
+    bbox: Tuple[float, float, float, float],
+    output_path: Path,
+    *,
+    dpi: int = 250,
+    normalized: bool = False,
+) -> Path:
+    """Render a 1-based PDF page via ``pypdfium2`` and crop a region to WebP/PNG/JPEG via Pillow.
+
+    Coordinate modes for ``bbox = (x0, y0, x1, y1)`` (top-left origin):
+    - ``normalized=True``: accepts either ``[0..1]`` fractional coordinates or MinerU
+      ``[0..1000]`` normalized coordinates (auto-detected when any coordinate exceeds ``1.0``).
+    - ``normalized=False``: auto-detects ``[0..1]`` fractional coordinates when all values
+      lie in ``[0, 1]``; otherwise treats ``bbox`` as pixel coordinates on the rendered page.
+    """
+    try:
+        import pypdfium2 as pdfium  # type: ignore[import-not-found]
+    except ImportError as exc:
+        raise RuntimeError(
+            "pypdfium2 is required for crop-pdf. Install with: uv sync --extra crop"
+        ) from exc
+
+    in_path = nfc_path(pdf_path).expanduser().resolve()
+    if not in_path.is_file():
+        raise FileNotFoundError(f"PDF file not found: {in_path}")
+    if dpi <= 0:
+        raise ValueError(f"dpi must be > 0, got {dpi!r}")
+    if page_1based < 1:
+        raise InvalidPageRangeError(f"page_1based must be >= 1, got {page_1based!r}")
+    if len(bbox) != 4:
+        raise ValueError(f"bbox must contain 4 coordinates (x0, y0, x1, y1), got {bbox!r}")
+
+    x0, y0, x1, y1 = (float(bbox[0]), float(bbox[1]), float(bbox[2]), float(bbox[3]))
+    if x1 <= x0 or y1 <= y0:
+        raise ValueError(f"Invalid bbox (require x1 > x0 and y1 > y0): {bbox!r}")
+
+    doc = pdfium.PdfDocument(str(in_path))
+    try:
+        total_pages = len(doc)
+        if page_1based > total_pages:
+            raise InvalidPageRangeError(
+                f"Page {page_1based} is out of bounds for {total_pages}-page PDF."
+            )
+        page = doc[page_1based - 1]
+        try:
+            scale = float(dpi) / 72.0
+            bitmap = page.render(scale=scale)
+            try:
+                pil_img = bitmap.to_pil()
+            finally:
+                close_bmp = getattr(bitmap, "close", None)
+                if callable(close_bmp):
+                    close_bmp()
+        finally:
+            close_page = getattr(page, "close", None)
+            if callable(close_page):
+                close_page()
+    finally:
+        close_doc = getattr(doc, "close", None)
+        if callable(close_doc):
+            close_doc()
+
+    img_w, img_h = pil_img.size
+    if img_w <= 0 or img_h <= 0:
+        raise RuntimeError(f"Rendered page {page_1based} has invalid dimensions: {img_w}x{img_h}")
+
+    if normalized:
+        if x0 < 0.0 or y0 < 0.0:
+            raise ValueError(f"Normalized bbox coordinates must be >= 0: {bbox!r}")
+        if x1 <= 1.0 and y1 <= 1.0:
+            px0, py0, px1, py1 = x0 * img_w, y0 * img_h, x1 * img_w, y1 * img_h
+        elif x1 <= 1000.0 and y1 <= 1000.0:
+            px0 = (x0 / 1000.0) * img_w
+            py0 = (y0 / 1000.0) * img_h
+            px1 = (x1 / 1000.0) * img_w
+            py1 = (y1 / 1000.0) * img_h
+        else:
+            raise ValueError(
+                f"Normalized bbox coordinates must lie in [0, 1] or [0, 1000], got {bbox!r}"
+            )
+    else:
+        if 0.0 <= x0 and 0.0 <= y0 and x1 <= 1.0 and y1 <= 1.0:
+            px0, py0, px1, py1 = x0 * img_w, y0 * img_h, x1 * img_w, y1 * img_h
+        else:
+            px0, py0, px1, py1 = x0, y0, x1, y1
+
+    if px1 <= 0.0 or py1 <= 0.0 or px0 >= img_w or py0 >= img_h:
+        raise ValueError(
+            f"Crop bbox {bbox!r} falls outside rendered page bounds ({img_w}x{img_h})."
+        )
+
+    left = max(0, int(round(px0)))
+    top = max(0, int(round(py0)))
+    right = min(img_w, int(round(px1)))
+    bottom = min(img_h, int(round(py1)))
+    if right <= left or bottom <= top:
+        raise ValueError(
+            f"Crop bbox {bbox!r} collapsed to an empty region ({left}, {top}, {right}, {bottom})."
+        )
+
+    cropped = pil_img.crop((left, top, right, bottom))
+    out = nfc_path(output_path).expanduser().resolve()
+    out.parent.mkdir(parents=True, exist_ok=True)
+    ext = out.suffix.lower()
+    save_kwargs: dict[str, Any] = {}
+    if ext == ".webp":
+        save_kwargs = {"format": "WEBP", "quality": 92, "method": 4}
+    elif ext in (".jpg", ".jpeg"):
+        if cropped.mode in ("RGBA", "LA", "P"):
+            cropped = cropped.convert("RGB")
+        save_kwargs = {"format": "JPEG", "quality": 95}
+    elif ext == ".png" or not ext:
+        save_kwargs = {"format": "PNG", "optimize": True}
+    cropped.save(out, **save_kwargs)
+    return out
+
+
 __all__ = [
     "EncryptedPdfError",
     "InvalidPageRangeError",
@@ -806,4 +925,5 @@ __all__ = [
     "split_pdf_by_chapters",
     "split_pdf",
     "merge_pdf",
+    "crop_pdf_region",
 ]

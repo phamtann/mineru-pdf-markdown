@@ -5,7 +5,7 @@ description: Execute Stage 3 (deterministic Obsidian polish, visual image audit,
 
 # Textbook Polish & Offline MathML HTML Skill (Stages 3–4)
 
-Use this skill when the user has a translated Vietnamese textbook Markdown chapter (e.g., `chapter.vi.md` + sibling `images/` produced by Stage 1 Modal Serverless L4 / Colab GPU + Stage 2 DeepSeek translation) and wants a publication-grade **Obsidian textbook note** (`textbook-layout.css`) plus a **100% offline MathML HTML reader** verified by both quality gates.
+Use this skill when the user has a translated Vietnamese textbook Markdown chapter (e.g., `chapter.vi.md` + sibling `images/` produced by Stage 1 Modal Serverless L4 / Colab GPU + Stage 2 Antigravity Hydrogen zero-API-cost translation or standalone LLM APIs) and wants a publication-grade **Obsidian textbook note** (`textbook-layout.css`) plus a **100% offline MathML HTML reader** verified by both quality gates.
 
 ## Hard Invariants (NEVER Violate)
 
@@ -81,7 +81,7 @@ Run a quick pre-edit `verify-md` scan (writing `--json-report "<scratch>\verify_
   the **Neon worker MUST inspect the corresponding page(s) in the source chapter PDF (`pdfs/<chapter>.pdf`) directly via `read_file` / visual PDF inspection** — explicitly accepting extra time and tokens for textbook-grade accuracy over speed — in order to:
   1. **Restore exact textbook reading order & caption-to-figure/table pairing** (never guess which caption belongs to which table, equation, or figure).
   2. **Catch subtle OCR digit/symbol/overbar errors** (e.g., `16363` → `16383`, `0 = 1` → `\overline{0} = 1`, dropped negation bars or shifted table columns) that regex cannot know.
-  3. **Decide cleanly between Markdown tables vs. image crops**: keep clean GFM tables when Markdown represents the data faithfully, and crop/render cleanly as an image from `pdfs/<chapter>.pdf` at 200–300 DPI when a proportional bit-field, vector schematic, or multi-panel diagram cannot be faithfully represented in Markdown.
+  3. **Decide cleanly between Markdown tables vs. image crops**: keep clean GFM tables when Markdown represents the data faithfully, and crop/render cleanly as an image from `pdfs/<chapter>.pdf` at 200–300 DPI (using `<slug>.layout.json` bbox hints + `mineru-md crop-pdf` when `pypdfium2` is installed, or Pillow/WinRT fallback) when a proportional bit-field, vector schematic, or multi-panel diagram cannot be faithfully represented in Markdown.
 
 ### Step 3 — Targeted Semantic Polish (Neon-Only High-Value Edits)
 Using `edit_file` directly on `<output.polished.md>` (inspecting only targeted ±25-line windows via `read_file` with `StartLine`/`EndLine`, and **NOT** passing `--llm` to `polish` during interactive Step 3 repairs — direct targeted edits avoid extra API cost and prevent overwriting manual fixes), fix ONLY the structural/semantic issues deterministic code cannot solve:
@@ -107,7 +107,7 @@ If the file needs a clean Vietnamese chapter filename inside the vault, ALWAYS p
 ```
 - **Required**: Exit code `0` (all error-severity checks `PASS`).
 - If any check fails (broken image, duplicate H1, leftover `<table>`, `no_raw_html_inline_tags`, `no_broken_boolean_tables`, unmatched `$`, mashed/misclassified code fences, section gap, YAML schema error), fix it and re-run until `PASS`.
-- **Warning Radars (Review & Ground in PDF)**: Always inspect `layout_anomalies` (non-destructive warning radar for consecutive captions without media, consecutive uncaptioned data tables, out-of-order `Hình`/`Bảng` numbering, detached bit-rulers `31 30 ... 0`, prose-wedged captions) and resolve via **Step 2.5** (`pdfs/<chapter>.pdf` inspection) before Stage 4; also resolve actionable `terminology_calques` warnings in Step 3.
+- **Warning Radars (Review & Ground in PDF)**: Always inspect `layout_anomalies` (non-destructive warning radar for consecutive captions without media, consecutive uncaptioned data tables, out-of-order `Hình`/`Bảng` numbering, detached bit-rulers `31 30 ... 0`, prose-wedged captions) and `code_fence_hygiene` (unbalanced `{`/`}` braces in C/SystemVerilog fences or Unicode `U+2212` minus leaks) and resolve via **Step 2.5** (`pdfs/<chapter>.pdf` inspection) before Stage 4; also resolve actionable `terminology_calques` warnings in Step 3.
 
 ### Step 6 — Stage 4: Build Offline Static MathML HTML
 ```powershell

@@ -38,12 +38,18 @@ def utc_now() -> str:
     return datetime.now(timezone.utc).isoformat(timespec="seconds")
 
 
+STAGE_ALIASES: Dict[str, str] = {
+    "extract": "convert",
+}
+
+
 def validate_stage_name(stage: str, flag_name: str) -> str:
     norm = stage.strip().lower()
+    norm = STAGE_ALIASES.get(norm, norm)
     if norm not in PIPELINE_STAGES:
         raise ValueError(
             f"Invalid {flag_name} stage {stage!r}. "
-            f"Choose from: {', '.join(PIPELINE_STAGES)}."
+            f"Choose from: {', '.join(PIPELINE_STAGES)} (alias: extract -> convert)."
         )
     return norm
 

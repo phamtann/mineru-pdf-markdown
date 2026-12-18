@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import json
 from dataclasses import asdict
 from pathlib import Path
 from typing import Any, Dict
@@ -11,6 +12,7 @@ from rich.markup import escape as rich_escape
 from rich.table import Table
 
 from mineru_md.html import HtmlBuildOptions, build_html
+from mineru_md.llm import ModelRegistry
 from mineru_md.logging_utils import (
     log_error,
     log_info,
@@ -43,7 +45,10 @@ from mineru_md.polish import (
 from mineru_md.translate import (
     TranslateOptions,
     estimate_translation,
+    merge_agent_translation,
+    prepare_agent_translation,
     translate_markdown,
+    validate_agent_chunk,
 )
 from mineru_md.verify import verify_html, verify_markdown
 
@@ -701,3 +706,174 @@ def cmd_pipeline(args: argparse.Namespace) -> int:
     res = run_pipeline(opts)
     res.render(_cli_pkg.get_console())
     return 0 if res.ok else 1
+
+
+def cmd_models_list(args: argparse.Namespace) -> int:
+    import mineru_md.cli as _cli_pkg
+
+    cfg = _cli_pkg._load_cfg(args)
+    catalog = ModelRegistry.list_available_models(cfg=cfg)
+    if args.json_report:
+        write_json_report(args.json_report, catalog)
+    if getattr(args, "json_stdout", False):
+        print(json.dumps(catalog, ensure_ascii=False, indent=2))
+        return 0
+
+    console = _cli_pkg.get_console()
+    role_table = Table(title="Configured Pipeline Model Roles (Modular Registry)", show_lines=False)
+    role_table.add_column("Role", style="bold cyan")
+    role_table.add_column("Backend")
+    role_table.add_column("Model ID", style="green")
+    role_table.add_column("Context", justify="right")
+    role_table.add_column("Worker Cap", justify="right")
+    role_table.add_column("API Cost")
+
+    for role_name, info in (catalog.get("active_roles") or catalog.get("roles") or {}).items():
+        cost_label = "$0 (Antigravity)" if info.get("zero_api_cost") else "Paid API"
+        role_table.add_row(
+            rich_escape(str(role_name)),
+            rich_escape(str(info.get("backend", ""))),
+            rich_escape(str(info.get("model_id", ""))),
+            f"{int(info.get('context_window_tokens', 0)):,}",
+            f"{int(info.get('max_worker_chars', 0)):,} chars",
+            cost_label,
+        )
+    console.print(role_table)
+
+    prov_table = Table(title="Registered API Provider Presets", show_lines=False)
+    prov_table.add_column("Provider", style="bold cyan")
+    prov_table.add_column("Default Model")
+    prov_table.add_column("Input $/1M", justify="right")
+    prov_table.add_column("Output $/1M", justify="right")
+    for pname, pinfo in (catalog.get("api_providers") or {}).items():
+        prov_table.add_row(
+            rich_escape(str(pname)),
+            rich_escape(str(pinfo.get("default_model", ""))),
+            f"${float(pinfo.get('input_cost_per_1m', 0.0)):.2f}",
+            f"${float(pinfo.get('output_cost_per_1m', 0.0)):.2f}",
+        )
+    console.print(prov_table)
+    return 0
+
+
+def cmd_models_show(args: argparse.Namespace) -> int:
+    import mineru_md.cli as _cli_pkg
+
+    cfg = _cli_pkg._load_cfg(args)
+    spec = ModelRegistry.resolve_role(
+        args.role,
+        cfg=cfg,
+        override_model=getattr(args, "model", None),
+        override_backend=getattr(args, "backend", None),
+    )
+    payload = spec.to_dict()
+    if args.json_report:
+        write_json_report(args.json_report, payload)
+    if getattr(args, "json_stdout", False):
+        print(json.dumps(payload, ensure_ascii=False, indent=2))
+        return 0
+
+    console = _cli_pkg.get_console()
+    table = Table(title=f"Model Spec — role={spec.role}", show_lines=False)
+    table.add_column("Field", style="bold cyan")
+    table.add_column("Value")
+    for k, v in payload.items():
+        table.add_row(rich_escape(str(k)), rich_escape(str(v)))
+    console.print(table)
+    return 0
+
+
+def cmd_translate_agent_prepare(args: argparse.Namespace) -> int:
+    import mineru_md.cli as _cli_pkg
+
+    cfg = _cli_pkg._load_cfg(args)
+    role_spec = ModelRegistry.resolve_role(
+        "translate",
+        cfg=cfg,
+        override_model=getattr(args, "model", None),
+        override_backend="antigravity",
+    )
+    plan = prepare_agent_translation(
+        nfc_path(args.input).expanduser().resolve(),
+        nfc_path(args.output_dir).expanduser().resolve(),
+        domain=args.domain or "digital",
+        target_lang=args.target_lang or cfg.llm.target_lang,
+        glossary_path=nfc_path(args.glossary).expanduser().resolve() if args.glossary else None,
+        max_chunk_chars=args.max_chunk_chars or role_spec.max_chunk_chars,
+        max_worker_chars=args.max_worker_chars or role_spec.max_worker_chars,
+        model_id=role_spec.model_id,
+        context_window_tokens=args.context_window_tokens or role_spec.context_window_tokens,
+        resume=not args.no_resume,
+    )
+    payload = plan.to_dict()
+    if args.json_report:
+        write_json_report(args.json_report, payload)
+    if getattr(args, "json_stdout", False):
+        print(json.dumps(payload, ensure_ascii=False, indent=2))
+        return 0
+
+    console = _cli_pkg.get_console()
+    table = Table(
+        title=f"Antigravity Stage 2 Plan — {plan.model_id} (512k-Safe Slices)",
+        show_lines=False,
+    )
+    table.add_column("Slice", justify="right", style="bold cyan")
+    table.add_column("Chunks")
+    table.add_column("Source Chars", justify="right")
+    table.add_column("Est. Context", justify="right")
+    table.add_column("Budget %", justify="right")
+    for sl in plan.slices:
+        table.add_row(
+            str(sl.slice_id),
+            ",".join(str(i) for i in sl.chunk_indices),
+            f"{sl.total_en_chars:,}",
+            f"{sl.estimated_context_tokens:,}",
+            f"{sl.context_utilization_pct:.1f}%",
+        )
+    console.print(table)
+    log_success(
+        f"Prepared {plan.total_chunks} chunk(s) ({plan.done_chunks} cached, {plan.pending_chunks} pending) "
+        f"into {len(plan.slices)} 512k-safe worker slice(s) -> {plan.out_dir}"
+    )
+    for w in plan.warnings:
+        log_warn(w)
+    return 0
+
+
+def cmd_translate_agent_validate(args: argparse.Namespace) -> int:
+    ok, issues = validate_agent_chunk(
+        nfc_path(args.en_chunk).expanduser().resolve(),
+        nfc_path(args.vi_chunk).expanduser().resolve(),
+        target_lang=args.target_lang or "Vietnamese",
+    )
+    payload = {"ok": ok, "en_chunk": str(args.en_chunk), "vi_chunk": str(args.vi_chunk), "issues": issues}
+    if args.json_report:
+        write_json_report(args.json_report, payload)
+    if getattr(args, "json_stdout", False):
+        print(json.dumps(payload, ensure_ascii=False, indent=2))
+    elif ok:
+        log_success(f"Chunk validation PASS: {args.vi_chunk}")
+    else:
+        log_error(f"Chunk validation FAIL ({len(issues)} issue(s)): " + "; ".join(issues))
+    return 0 if ok else 1
+
+
+def cmd_translate_agent_merge(args: argparse.Namespace) -> int:
+    res = merge_agent_translation(
+        nfc_path(args.plan_dir).expanduser().resolve(),
+        nfc_path(args.output).expanduser().resolve(),
+        strict=not args.allow_warnings,
+        update_state=not args.no_state_update,
+    )
+    payload = res.to_dict()
+    if args.json_report:
+        write_json_report(args.json_report, payload)
+    if getattr(args, "json_stdout", False):
+        print(json.dumps(payload, ensure_ascii=False, indent=2))
+    else:
+        log_success(
+            f"Merged {res.chunk_count} chunk(s) ({res.output_chars:,} chars, model={res.model_id}, cost=$0.00) -> {res.output_md}"
+        )
+        for w in res.warnings:
+            log_warn(w)
+    return 0

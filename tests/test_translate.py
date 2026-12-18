@@ -1833,3 +1833,350 @@ class TestTerminologyEngineAndCacheInvalidation:
             "translate", PipelineOptions(domain="digital", glossary_path=gfile), cfg
         )
         assert k_custom_1 != k_custom_2
+
+
+# --------------------------------------------------------------------------- #
+# 10. Modular Model Registry, Antigravity 512k Bridge & Calibrated Dry-Run
+# --------------------------------------------------------------------------- #
+class TestModularModelsAndAgentBridge:
+    def test_model_registry_defaults_aliases_future_passthrough_and_custom_toml_provider(
+        self, tmp_path: Path
+    ) -> None:
+        from mineru_md.config import AppConfig, LLMConfig, ModalConfig, ModelsConfig
+        from mineru_md.llm import (
+            ModelRegistry,
+            ProviderPreset,
+            list_available_models,
+            list_provider_presets,
+            register_provider_preset,
+            resolve_antigravity_model_alias,
+        )
+
+        # 1. Defaults: Hydrogen zero-cost Antigravity translate, Neon polish, Modal split=64, LLM backward-compat
+        assert ModalConfig().pages_per_split == 64
+        assert LLMConfig().provider == "deepseek"
+        assert ModelsConfig().translate_backend == "antigravity"
+
+        default_cfg = AppConfig()
+        t_spec = ModelRegistry.resolve_role("translate", default_cfg)
+        assert t_spec.backend == "antigravity"
+        assert t_spec.model_id == "gemini-4-hydrogen-medium"
+        assert t_spec.zero_api_cost is True
+        assert t_spec.context_window_tokens == 512_000
+        assert t_spec.max_worker_chars == 60_000
+        assert t_spec.max_chunk_chars == 20_000
+        assert t_spec.max_parallel_workers == 4
+
+        p_spec = ModelRegistry.resolve_role("polish", default_cfg)
+        assert p_spec.backend == "antigravity"
+        assert p_spec.model_id == "gemini-4-neon-high"
+        assert p_spec.zero_api_cost is True
+
+        a_spec = ModelRegistry.resolve_role("audit", default_cfg)
+        assert a_spec.model_id == "gemini-4-neon-high"
+        assert a_spec.zero_api_cost is True
+
+        # 2. Alias resolution + arbitrary future model ID pass-through verbatim
+        assert resolve_antigravity_model_alias("hydrogen") == "gemini-4-hydrogen-medium"
+        assert resolve_antigravity_model_alias("hydrogen-high") == "gemini-4-hydrogen-high"
+        assert resolve_antigravity_model_alias("hydrogen-low") == "gemini-4-hydrogen-low"
+        assert resolve_antigravity_model_alias("neon") == "gemini-4-neon-high"
+        assert resolve_antigravity_model_alias("carbon") == "gemini-4-carbon-high"
+        assert (
+            resolve_antigravity_model_alias("gemini-5-helium-ultra")
+            == "gemini-5-helium-ultra"
+        )
+
+        # 3. Declarative TOML [models], [models.antigravity], [models.providers.<name>] + env precedence
+        toml_path = tmp_path / "mineru-md.toml"
+        toml_path.write_text(
+            """
+[models]
+translate_backend = "antigravity"
+
+[models.antigravity]
+translate_model = "gemini-5-future-fast"
+polish_model = "carbon"
+context_window_tokens = 1000000
+max_worker_chars = 80000
+max_chunk_chars = 25000
+max_parallel_workers = 6
+
+[models.providers.futureapi]
+display_name = "Future OpenAI-Compatible API"
+base_url = "https://api.future.example/v1"
+default_model = "future-v9-flash"
+api_key_envs = ["FUTUREAPI_API_KEY"]
+model_envs = ["FUTUREAPI_MODEL"]
+input_cost_per_1m = 0.05
+output_cost_per_1m = 0.15
+default_workers = 12
+""".strip()
+            + "\n",
+            encoding="utf-8",
+        )
+
+        try:
+            cfg = AppConfig.load(
+                config_file=toml_path,
+                env={"FUTUREAPI_API_KEY": "sk-future-123"},
+                load_dotenv_files=False,
+            )
+            t_toml = ModelRegistry.resolve_role("translate", cfg)
+            assert t_toml.backend == "antigravity"
+            assert t_toml.model_id == "gemini-5-future-fast"
+            assert t_toml.context_window_tokens == 1_000_000
+            assert t_toml.max_worker_chars == 80_000
+            assert t_toml.max_chunk_chars == 25_000
+            assert t_toml.max_parallel_workers == 6
+
+            p_toml = ModelRegistry.resolve_role("polish", cfg)
+            assert p_toml.model_id == "gemini-4-carbon-high"
+
+            # Custom provider registered automatically with zero Python code edits!
+            assert "futureapi" in PROVIDER_PRESETS
+            assert any(p.name == "futureapi" for p in list_provider_presets())
+            api_key, base_url, model = cfg.resolve_llm_endpoint("futureapi")
+            assert api_key == "sk-future-123"
+            assert base_url is None  # uses preset default when not overridden
+            assert model is None
+
+            api_spec = ModelRegistry.resolve_role("api:futureapi", cfg)
+            assert api_spec.backend == "api"
+            assert api_spec.model_id == "future-v9-flash"
+            assert api_spec.max_parallel_workers == 12
+            assert api_spec.zero_api_cost is False
+
+            # Env var override beats TOML
+            cfg_env = AppConfig.load(
+                config_file=toml_path,
+                env={
+                    "MINERU_TRANSLATE_BACKEND": "api",
+                    "LLM_PROVIDER": "futureapi",
+                    "FUTUREAPI_MODEL": "future-v10-pro",
+                    "MINERU_ANTIGRAVITY_TRANSLATE_MODEL": "hydrogen-high",
+                    "MINERU_ANTIGRAVITY_MAX_WORKER_CHARS": "45000",
+                },
+                load_dotenv_files=False,
+            )
+            assert cfg_env.models.translate_backend == "api"
+            assert cfg_env.models.antigravity_max_worker_chars == 45_000
+            env_t = ModelRegistry.resolve_role("translate", cfg_env)
+            assert env_t.backend == "api"
+            assert env_t.model_id == "future-v10-pro"
+
+            # Override back to antigravity verifies env model alias
+            env_ag = ModelRegistry.resolve_role("translate", cfg_env, override_backend="antigravity")
+            assert env_ag.model_id == "gemini-4-hydrogen-high"
+            assert env_ag.max_worker_chars == 45_000
+
+            # Catalog output is cleanly JSON-serializable
+            catalog = list_available_models(cfg)
+            serialized = json.dumps(catalog)
+            assert "gemini-4-hydrogen-medium" in serialized
+            assert "futureapi" in catalog["api_providers"]
+            assert "futureapi" in catalog["custom_providers"]
+
+            # Direct register_provider_preset works cleanly
+            extra = ProviderPreset(
+                name="direct-test-prov",
+                display_name="Direct Test",
+                default_model="direct-1",
+                base_url="https://direct.example/v1",
+                api_key_envs=("DIRECT_API_KEY",),
+            )
+            register_provider_preset(extra)
+            assert get_preset("direct-test-prov").default_model == "direct-1"
+        finally:
+            PROVIDER_PRESETS.pop("futureapi", None)
+            PROVIDER_PRESETS.pop("direct-test-prov", None)
+
+    def test_agent_bridge_prepare_slices_resume_validate_and_merge_with_state(
+        self, tmp_path: Path
+    ) -> None:
+        from mineru_md.translate import (
+            merge_agent_translation,
+            prepare_agent_translation,
+            validate_agent_chunk,
+        )
+
+        fm = "---\ntitle: Chapter 3 Sequential Logic\ntags: [digital]\n---\n\n"
+        sec1 = (
+            "## 3.1 Latches and Flip-Flops\n\n"
+            + ("A flip-flop samples its input on the rising edge of the clock signal. " * 12)
+            + "\n\n![](images/fig3_1.png)\n\n$$\nt_{pd} = t_{pcq} + t_{setup}\n$$"
+        )
+        sec2 = (
+            "## 3.2 Timing Analysis\n\n"
+            + ("Setup time and hold time constraints prevent metastability in sequential circuits. " * 12)
+        )
+        sec3 = (
+            "## 3.3 Finite State Machines\n\n"
+            + ("An FSM transitions deterministically between states on each clock cycle. " * 12)
+        )
+        src_md = tmp_path / "ch03.md"
+        src_md.write_text(fm + "\n\n".join([sec1, sec2, sec3]) + "\n", encoding="utf-8")
+
+        plan_dir = tmp_path / "agent_plan"
+        plan = prepare_agent_translation(
+            src_md,
+            plan_dir,
+            domain="digital",
+            max_chunk_chars=950,
+            max_worker_chars=1800,
+            model_id="hydrogen",
+            context_window_tokens=512_000,
+            resume=True,
+        )
+
+        assert plan.model_id == "gemini-4-hydrogen-medium"
+        assert plan.prompt_version == PROMPT_VERSION
+        assert plan.has_frontmatter is True
+        assert plan.total_chunks == 3
+        assert plan.done_chunks == 0
+        assert plan.pending_chunks == 3
+        assert (plan_dir / "system_prompt.md").is_file()
+        assert (plan_dir / "manifest.json").is_file()
+        assert "FORBIDDEN CALQUES:" in (plan_dir / "system_prompt.md").read_text(encoding="utf-8")
+
+        # Worker slice packing strictly respects <= max_worker_chars
+        assert len(plan.slices) >= 2
+        for sl in plan.slices:
+            assert sl.total_en_chars <= 1800
+            assert sl.estimated_context_tokens > 0
+            assert 0.0 < sl.context_utilization_pct < 50.0
+            assert sl.exceeds_50pct_budget is False
+
+        # Validate chunk catches missing heading, missing image, truncation, and strips outer fence
+        en1 = plan_dir / "chunk_001.en.md"
+        vi1 = plan_dir / "chunk_001.vi.md"
+        vi1.write_text("Bản dịch bị mất tiêu đề và hình ảnh và cắt cụt trên", encoding="utf-8")
+        ok_bad, issues_bad = validate_agent_chunk(en1, vi1)
+        assert ok_bad is False
+        joined_issues = "\n".join(issues_bad)
+        assert "missing_images" in joined_issues
+        assert "heading_count_mismatch" in joined_issues
+        assert "low_char_ratio" in joined_issues
+
+        # Write valid chunk_001 (wrapped in accidental outer ```markdown fence) + truncated chunk_002
+        valid_vi1 = (
+            "## 3.1 Latch và Flip-Flop\n\n"
+            + ("Một flip-flop lấy mẫu đầu vào tại cạnh lên của xung nhịp một cách chính xác. " * 12)
+            + "\n\n![](images/fig3_1.png)\n\n$$\nt_{pd} = t_{pcq} + t_{setup}\n$$"
+        )
+        vi1.write_text(f"```markdown\n{valid_vi1}\n```\n", encoding="utf-8")
+        ok_good, issues_good = validate_agent_chunk(en1, vi1)
+        assert ok_good is True
+        assert issues_good == []
+
+        vi2 = plan_dir / "chunk_002.vi.md"
+        vi2.write_text("## 3.2 Phân tích\n\nNội dung quá ngắn trên", encoding="utf-8")
+
+        # Resume re-plan MUST mark chunk 1 done and skip it from worker slices, keeping chunks 2 & 3 pending!
+        resumed_plan = prepare_agent_translation(
+            src_md,
+            plan_dir,
+            domain="digital",
+            max_chunk_chars=950,
+            max_worker_chars=1800,
+            resume=True,
+        )
+        assert resumed_plan.done_chunks == 1
+        assert resumed_plan.pending_chunks == 2
+        assert resumed_plan.chunks[0].status == "done"
+        assert resumed_plan.chunks[1].status == "pending"
+        assert resumed_plan.chunks[1].issues
+        all_slice_indices = [idx for sl in resumed_plan.slices for idx in sl.chunk_indices]
+        assert all_slice_indices == [2, 3]
+
+        # Strict merge fails when chunk 2 is invalid and chunk 3 is missing
+        out_md = tmp_path / "ch03.vi.md"
+        with pytest.raises(ValueError, match="chunk 002"):
+            merge_agent_translation(plan_dir, out_md, strict=True)
+
+        # Complete chunks 2 & 3 validly
+        vi2.write_text(
+            "## 3.2 Phân tích định thời\n\n"
+            + ("Các ràng buộc setup time và hold time giúp ngăn ngừa metastability trong mạch tuần tự. " * 12),
+            encoding="utf-8",
+        )
+        vi3 = plan_dir / "chunk_003.vi.md"
+        vi3.write_text(
+            "## 3.3 Máy trạng thái hữu hạn (FSM)\n\n"
+            + ("Một FSM chuyển trạng thái xác định giữa các trạng thái trên mỗi chu kỳ xung nhịp. " * 12),
+            encoding="utf-8",
+        )
+
+        # Pre-seed sibling .pipeline_state.json with convert stage to verify merge preserves it
+        state_file = tmp_path / ".pipeline_state.json"
+        state_file.write_text(
+            json.dumps({"stages": {"convert": {"status": "done"}}, "artifacts": {"raw_md": str(src_md)}}),
+            encoding="utf-8",
+        )
+
+        merge_res = merge_agent_translation(plan_dir, out_md, strict=True, update_state=True)
+        assert merge_res.chunks_merged == 3
+        assert merge_res.frontmatter_restored is True
+        assert merge_res.state_updated is True
+        assert merge_res.state_path == state_file
+
+        merged_text = out_md.read_text(encoding="utf-8")
+        assert merged_text.startswith(fm)
+        assert "```markdown" not in merged_text
+        p1 = merged_text.index("## 3.1 Latch và Flip-Flop")
+        p2 = merged_text.index("## 3.2 Phân tích định thời")
+        p3 = merged_text.index("## 3.3 Máy trạng thái hữu hạn (FSM)")
+        assert p1 < p2 < p3
+
+        state_data = json.loads(state_file.read_text(encoding="utf-8"))
+        assert state_data["stages"]["convert"]["status"] == "done"
+        t_state = state_data["stages"]["translate"]
+        assert t_state["status"] == "done"
+        assert t_state["provider"] == "antigravity"
+        assert t_state["model"] == "gemini-4-hydrogen-medium"
+        assert t_state["cost_usd"] == 0.0
+        assert t_state["source_sha256"] == plan.source_sha256
+        assert state_data["artifacts"]["translated_md"] == str(out_md.resolve())
+        assert state_data["artifacts"]["active_md"] == str(out_md.resolve())
+
+    def test_agent_bridge_warns_when_single_chunk_exceeds_50pct_context_budget(
+        self, tmp_path: Path
+    ) -> None:
+        from mineru_md.translate import prepare_agent_translation
+
+        giant_code = "```verilog\n" + ("assign a = b & c;\n" * 600) + "```\n"
+        src_md = tmp_path / "giant.md"
+        src_md.write_text(giant_code, encoding="utf-8")
+
+        plan = prepare_agent_translation(
+            src_md,
+            tmp_path / "giant_plan",
+            max_chunk_chars=20_000,
+            max_worker_chars=5_000,
+            context_window_tokens=30_000,
+        )
+        assert len(plan.slices) == 1
+        assert plan.slices[0].exceeds_50pct_budget is True
+        assert any("> 50% budget" in w for w in plan.warnings)
+
+    def test_calibrated_vietnamese_dry_run_and_new_digital_banned_calques(self) -> None:
+        doc = "## 1.1 Timing\n\n" + ("CMOS sequential logic setup time and hold time analysis. " * 40)
+
+        est_ds_vi = estimate_translation(doc, TranslateOptions(provider="deepseek", target_lang="Vietnamese"))
+        est_gem_vi = estimate_translation(doc, TranslateOptions(provider="gemini", target_lang="Vietnamese"))
+        est_ds_fr = estimate_translation(doc, TranslateOptions(provider="deepseek", target_lang="French"))
+
+        # DeepSeek Vietnamese output multiplier (3.8x) > Gemini Vietnamese (2.2x) > French (1.15x)
+        assert est_ds_vi.estimated_output_tokens > est_gem_vi.estimated_output_tokens
+        assert est_gem_vi.estimated_output_tokens > est_ds_fr.estimated_output_tokens
+        ratio_ds_vs_fr = est_ds_vi.estimated_output_tokens / float(est_ds_fr.estimated_output_tokens)
+        assert ratio_ds_vs_fr == pytest.approx(3.8 / 1.15, rel=0.05)
+        ratio_gem_vs_fr = est_gem_vi.estimated_output_tokens / float(est_ds_fr.estimated_output_tokens)
+        assert ratio_gem_vs_fr == pytest.approx(2.2 / 1.15, rel=0.05)
+
+        # New digital domain banned calques
+        g_dig = Glossary.builtin("digital")
+        vi_block = g_dig.prompt_block("Vietnamese")
+        assert "hold time != thời gian giữ" in vi_block
+        assert "duty cycle != chu kỳ nhiệm vụ" in vi_block
+
