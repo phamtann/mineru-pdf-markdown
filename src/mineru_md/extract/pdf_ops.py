@@ -480,17 +480,41 @@ def analyze_pdf_outline(reader: PdfReader) -> OutlineAnalysis:
     # Sort by start page (stable sort preserves outline order on ties).
     raw_entries.sort(key=lambda item: item[0])
 
-    # Deduplicate entries pointing to the exact same start page, keeping the cleaner title.
+    # Deduplicate entries pointing to the exact same start page, keeping the cleaner/more substantive title.
+    _front_wrapper_titles = frozenset(
+        {
+            "cover",
+            "front cover",
+            "title",
+            "title page",
+            "half title",
+            "half-title",
+            "front matter",
+            "front_matter",
+        }
+    )
     deduped: List[Tuple[int, str, str]] = []
     for page_num, title, raw_title in raw_entries:
         if not deduped or deduped[-1][0] != page_num:
             deduped.append((page_num, title, raw_title))
         else:
             prev_page, prev_title, prev_raw = deduped[-1]
-            # If same page and duplicate stub, pick cleaner title; otherwise keep first entry.
+            # If same page and duplicate stub, pick cleaner title.
             if _are_duplicate_stub_pair((prev_page, prev_title, prev_raw), (page_num, title, raw_title)):
                 better = _choose_merged_title(prev_title, prev_raw, title, raw_title)
                 deduped[-1] = (prev_page, better, better)
+            else:
+                # Prefer a substantive chapter/appendix title over a generic Cover/wrapper bookmark on the same page.
+                prev_is_wrapper = (
+                    prev_title.strip().lower() in _front_wrapper_titles
+                    or bool(_OPAQUE_WRAPPER_RE.match(prev_title))
+                )
+                curr_is_wrapper = (
+                    title.strip().lower() in _front_wrapper_titles
+                    or bool(_OPAQUE_WRAPPER_RE.match(title))
+                )
+                if prev_is_wrapper and not curr_is_wrapper:
+                    deduped[-1] = (page_num, title, raw_title)
 
     # Trap 1: Merge adjacent 1-2 page duplicate chapter title stubs.
     cleaned_entries, merged_stubs = _merge_duplicate_stubs(deduped)

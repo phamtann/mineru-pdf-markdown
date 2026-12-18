@@ -22,6 +22,7 @@ from mineru_md.extract.base import (
     ExtractResult,
     PartResult,
 )
+from mineru_md.extract.common import decrypt_pdf_to_file
 from mineru_md.extract.consolidator import (
     ConsolidateOptions,
     consolidate_parts,
@@ -351,6 +352,11 @@ class MinerUCloudClient:
         while True:
             try:
                 resp = self._api_client().get(url)
+                if resp.status_code in (401, 403):
+                    raise MinerUApiError(
+                        f"Authentication/authorization failed polling batch {batch_id} "
+                        f"(HTTP {resp.status_code}): {resp.text[:300]}"
+                    )
                 if resp.status_code in RETRYABLE_STATUS_CODES:
                     transient += 1
                     if transient > max_transient:
@@ -554,7 +560,15 @@ class CloudExtractionBackend(ExtractionBackend):
                 or bool(options.by_chapters)
             )
             if not need_split:
-                parts = [in_path]
+                if reader.is_encrypted:
+                    decrypted_pdf = decrypt_pdf_to_file(
+                        in_path,
+                        split_dir / in_path.name,
+                        reader=reader,
+                    )
+                    parts = [decrypted_pdf]
+                else:
+                    parts = [in_path]
                 selected_pages = total_pdf_pages
                 log_info(f"PDF has {total_pdf_pages} pages (<= {options.pages_per_split}) — uploading as 1 part.")
             else:
@@ -586,8 +600,9 @@ class CloudExtractionBackend(ExtractionBackend):
             }
             state = ConvertState.load(dest_dir / STATE_FILENAME, signature, resume=options.resume)
 
-            # Identify which parts are already extracted and valid on disk vs pending
+            # Identify completed parts, already-uploaded batches to poll without re-uploading, and pending parts
             pending_items: List[Tuple[int, str, Path]] = []
+            resumed_uploaded_batches: Dict[str, List[Tuple[int, str, Path]]] = {}
             completed_entries: Dict[int, Path] = {}
             part_results: Dict[int, PartResult] = {}
 
@@ -610,14 +625,150 @@ class CloudExtractionBackend(ExtractionBackend):
                         md_path=find_markdown(extracted_path),
                         status="done",
                     )
+                elif (
+                    options.resume
+                    and saved.get("status") == "uploaded"
+                    and saved.get("batch_id")
+                ):
+                    saved_bid = str(saved["batch_id"])
+                    resumed_uploaded_batches.setdefault(saved_bid, []).append(
+                        (idx, part_id, part_path)
+                    )
                 else:
                     pending_items.append((idx, part_id, part_path))
 
-            if completed_entries:
+            if completed_entries or resumed_uploaded_batches:
+                resumed_up_count = sum(len(b) for b in resumed_uploaded_batches.values())
                 log_info(
-                    f"Resuming from checkpoint: {len(completed_entries)}/{len(parts)} parts already complete; "
-                    f"{len(pending_items)} remaining."
+                    f"Resuming from checkpoint: {len(completed_entries)}/{len(parts)} done, "
+                    f"{resumed_up_count} already uploaded (polling saved batch), "
+                    f"{len(pending_items)} pending upload."
                 )
+
+            max_workers = max(1, options.max_workers)
+            results_dir.mkdir(parents=True, exist_ok=True)
+            batch_ids: List[str] = []
+
+            def _process_polled_batch(
+                batch_id: str,
+                batch: List[Tuple[int, str, Path]],
+                poll_results: Dict[str, dict],
+                *,
+                requeue_on_missing: bool = False,
+            ) -> List[Tuple[int, str, Path]]:
+                unrecovered: List[Tuple[int, str, Path]] = []
+                download_jobs: List[Tuple[int, str, Path, str]] = []
+                for idx, part_id, part_path in batch:
+                    entry = poll_results.get(part_id) or poll_results.get(part_path.name)
+                    if entry is None:
+                        if requeue_on_missing:
+                            unrecovered.append((idx, part_id, part_path))
+                            continue
+                        err = f"Missing result for {part_id} ({part_path.name})"
+                        warnings.append(err)
+                        state.update_part(part_id, status="failed", error=err)
+                        part_results[idx] = PartResult(index=idx, name=part_path.name, status="failed", error=err)
+                        continue
+                    if entry.get("state") != "done":
+                        if requeue_on_missing:
+                            unrecovered.append((idx, part_id, part_path))
+                            continue
+                        err = f"state={entry.get('state')} err={entry.get('err_msg')}"
+                        warnings.append(f"{part_id}: {err}")
+                        state.update_part(part_id, status="failed", error=err)
+                        part_results[idx] = PartResult(index=idx, name=part_path.name, status="failed", error=err)
+                        continue
+                    zip_url = entry.get("full_zip_url")
+                    if not zip_url:
+                        if requeue_on_missing:
+                            unrecovered.append((idx, part_id, part_path))
+                            continue
+                        err = f"{part_id} completed without full_zip_url"
+                        warnings.append(err)
+                        state.update_part(part_id, status="failed", error=err)
+                        part_results[idx] = PartResult(index=idx, name=part_path.name, status="failed", error=err)
+                        continue
+                    download_jobs.append((idx, part_id, part_path, str(zip_url)))
+
+                def _do_download_and_extract(
+                    job: Tuple[int, str, Path, str]
+                ) -> Tuple[int, str, Path, Optional[Path], Optional[str]]:
+                    idx, part_id, part_path, zip_url = job
+                    zip_path = results_dir / f"{part_id}.zip"
+                    part_extract = results_dir / part_id
+                    try:
+                        client.download_file(zip_url, zip_path)
+                        extract_zip_safe(zip_path, part_extract)
+                        md = find_markdown(part_extract)
+                    except Exception as exc:
+                        err = f"Download/extract failed for {part_id}: {type(exc).__name__}: {exc}"
+                        state.update_part(part_id, status="failed", zip_url=zip_url, error=err)
+                        return idx, part_id, part_extract, None, err
+                    if md is None:
+                        err = f"No .md file found inside {part_id}.zip"
+                        state.update_part(part_id, status="failed", zip_url=zip_url, error=err)
+                        return idx, part_id, part_extract, None, err
+                    state.update_part(
+                        part_id,
+                        status="done",
+                        batch_id=batch_id,
+                        zip_url=zip_url,
+                        extracted_dir=str(part_extract),
+                        error=None,
+                    )
+                    return idx, part_id, part_extract, md, None
+
+                if download_jobs:
+                    with ThreadPoolExecutor(max_workers=min(max_workers, len(download_jobs))) as pool:
+                        futs = [pool.submit(_do_download_and_extract, job) for job in download_jobs]
+                        for fut in as_completed(futs):
+                            idx, part_id, part_extract, md, dl_err = fut.result()
+                            part_name = parts[idx - 1].name
+                            if md is None:
+                                err = dl_err or f"No .md file found inside {part_id}.zip"
+                                warnings.append(err)
+                                part_results[idx] = PartResult(
+                                    index=idx, name=part_name, status="failed", error=err
+                                )
+                            else:
+                                completed_entries[idx] = part_extract
+                                part_results[idx] = PartResult(
+                                    index=idx, name=part_name, md_path=md, status="done"
+                                )
+                return unrecovered
+
+            # 2b) Reuse saved batch_id for previously uploaded parts (prevents double billing!)
+            for saved_bid, saved_batch in resumed_uploaded_batches.items():
+                log_info(
+                    f"Reusing saved batch_id={saved_bid} for {len(saved_batch)} already-uploaded part(s)..."
+                )
+                batch_ids.append(saved_bid)
+                try:
+                    polled = client.poll_batch(
+                        batch_id=saved_bid,
+                        expected=len(saved_batch),
+                        timeout=options.timeout,
+                        interval=options.poll_interval,
+                    )
+                    unrecovered = _process_polled_batch(
+                        saved_bid,
+                        saved_batch,
+                        polled,
+                        requeue_on_missing=True,
+                    )
+                    pending_items.extend(unrecovered)
+                except MinerUApiError as exc:
+                    if "HTTP 401" in str(exc) or "HTTP 403" in str(exc):
+                        raise
+                    warn_msg = (
+                        f"Saved batch {saved_bid} could not be resumed ({exc}); "
+                        f"re-queueing {len(saved_batch)} part(s) for fresh upload."
+                    )
+                    warnings.append(warn_msg)
+                    log_warn(warn_msg)
+                    pending_items.extend(saved_batch)
+
+            pending_items.sort(key=lambda item: item[0])
 
             # 3) Auto-batch pending parts (max 200 per MinerU batch)
             batches: List[List[Tuple[int, str, Path]]] = [
@@ -629,10 +780,6 @@ class CloudExtractionBackend(ExtractionBackend):
                     f"Auto-batching {len(pending_items)} parts into {len(batches)} batches "
                     f"(limit {self.max_files_per_batch} files/batch)."
                 )
-
-            max_workers = max(1, options.max_workers)
-            results_dir.mkdir(parents=True, exist_ok=True)
-            batch_ids: List[str] = []
 
             for batch_num, batch in enumerate(batches, start=1):
                 log_info(
@@ -677,76 +824,7 @@ class CloudExtractionBackend(ExtractionBackend):
                     timeout=options.timeout,
                     interval=options.poll_interval,
                 )
-
-                # Concurrent download + safe ZIP extraction
-                download_jobs: List[Tuple[int, str, Path, str]] = []
-                for idx, part_id, part_path in batch:
-                    entry = poll_results.get(part_id) or poll_results.get(part_path.name)
-                    if entry is None:
-                        err = f"Missing result for {part_id} ({part_path.name})"
-                        warnings.append(err)
-                        state.update_part(part_id, status="failed", error=err)
-                        part_results[idx] = PartResult(index=idx, name=part_path.name, status="failed", error=err)
-                        continue
-                    if entry.get("state") != "done":
-                        err = f"state={entry.get('state')} err={entry.get('err_msg')}"
-                        warnings.append(f"{part_id}: {err}")
-                        state.update_part(part_id, status="failed", error=err)
-                        part_results[idx] = PartResult(index=idx, name=part_path.name, status="failed", error=err)
-                        continue
-                    zip_url = entry.get("full_zip_url")
-                    if not zip_url:
-                        err = f"{part_id} completed without full_zip_url"
-                        warnings.append(err)
-                        state.update_part(part_id, status="failed", error=err)
-                        part_results[idx] = PartResult(index=idx, name=part_path.name, status="failed", error=err)
-                        continue
-                    download_jobs.append((idx, part_id, part_path, str(zip_url)))
-
-                def _do_download_and_extract(
-                    job: Tuple[int, str, Path, str]
-                ) -> Tuple[int, str, Path, Optional[Path], Optional[str]]:
-                    idx, part_id, part_path, zip_url = job
-                    zip_path = results_dir / f"{part_id}.zip"
-                    part_extract = results_dir / part_id
-                    try:
-                        client.download_file(zip_url, zip_path)
-                        extract_zip_safe(zip_path, part_extract)
-                        md = find_markdown(part_extract)
-                    except Exception as exc:
-                        err = f"Download/extract failed for {part_id}: {type(exc).__name__}: {exc}"
-                        state.update_part(part_id, status="failed", zip_url=zip_url, error=err)
-                        return idx, part_id, part_extract, None, err
-                    if md is None:
-                        err = f"No .md file found inside {part_id}.zip"
-                        state.update_part(part_id, status="failed", zip_url=zip_url, error=err)
-                        return idx, part_id, part_extract, None, err
-                    state.update_part(
-                        part_id,
-                        status="done",
-                        zip_url=zip_url,
-                        extracted_dir=str(part_extract),
-                        error=None,
-                    )
-                    return idx, part_id, part_extract, md, None
-
-                if download_jobs:
-                    with ThreadPoolExecutor(max_workers=min(max_workers, len(download_jobs))) as pool:
-                        futs = [pool.submit(_do_download_and_extract, job) for job in download_jobs]
-                        for fut in as_completed(futs):
-                            idx, part_id, part_extract, md, dl_err = fut.result()
-                            part_name = parts[idx - 1].name
-                            if md is None:
-                                err = dl_err or f"No .md file found inside {part_id}.zip"
-                                warnings.append(err)
-                                part_results[idx] = PartResult(
-                                    index=idx, name=part_name, status="failed", error=err
-                                )
-                            else:
-                                completed_entries[idx] = part_extract
-                                part_results[idx] = PartResult(
-                                    index=idx, name=part_name, md_path=md, status="done"
-                                )
+                _process_polled_batch(batch_id, batch, poll_results)
         finally:
             if owned_client:
                 client.close()

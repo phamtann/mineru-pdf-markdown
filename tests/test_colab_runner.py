@@ -233,16 +233,21 @@ def test_run_mineru_on_colab_full_flow_multiple_pdfs(
     assert seen_cmds[2] == [str(fake_bin), "restart-kernel", "-s", res.session_name]
     assert seen_cmds[-1] == [str(fake_bin), "stop", "-s", res.session_name]
 
-    # Bootstrap script checks nvidia-smi, installs mineru>=4.4 + pypdf, uses heartbeat & DEVNULL
+    # Bootstrap script checks nvidia-smi, installs mineru[full]>=4.4 + pypdf, sets VLLM_USE_FLASHINFER_SAMPLER=0
     assert "nvidia-smi" in seen_scripts[0]
-    assert "mineru>=4.4" in seen_scripts[0]
+    assert "mineru[full]>=4.4" in seen_scripts[0]
+    assert "VLLM_USE_FLASHINFER_SAMPLER" in seen_scripts[0]
     assert "pypdf" in seen_scripts[0]
     assert "_run_with_heartbeat" in seen_scripts[0]
     assert "subprocess.DEVNULL" in seen_scripts[0]
-    # Parse scripts use mineru-kit parse --format zip --tier standard + heartbeat + DEVNULL
+    # Parse scripts use mineru-kit parse --format zip --tier standard + heartbeat + DEVNULL, without Windows ctypes bloat
     assert "--format" in seen_scripts[1] and "--tier" in seen_scripts[1]
     assert "_run_with_heartbeat" in seen_scripts[1]
     assert "subprocess.DEVNULL" in seen_scripts[1]
+    assert "CreateJobObjectW" not in seen_scripts[1]
+    assert "CreateToolhelp32Snapshot" not in seen_scripts[1]
+    assert "os.killpg(proc.pid, signal.SIGKILL)" in seen_scripts[1]
+    assert "os.getpgid" not in seen_scripts[1]
 
     # Verify consolidated outputs & .done markers
     for pdf, con in res.items:
@@ -1557,3 +1562,206 @@ def test_exec_colab_script_with_retry_distinguishes_idle_vs_wall_timeout(
     assert wall_calls["n"] == 1
     assert restarts == []
     assert killed_procs and killed_procs[0].killed is True
+
+
+# --------------------------------------------------------------------------- #
+# 6. Wave 1 Stage 1 Regression Tests (Colab CU/503, Teardown, Circuit Breaker, Decrypt)
+# --------------------------------------------------------------------------- #
+def test_colab_provision_error_cu_exhausted_fatal_and_503_backend_not_found_transient() -> None:
+    from mineru_md.extract.colab import _is_transient_provision_error
+
+    # Exhausted Compute Units / quota MUST fail fast (never loop forever every 60s!)
+    assert _is_transient_provision_error(
+        ColabRunnerError("Resource exhausted: you have 0 compute units remaining")
+    ) is False
+    assert _is_transient_provision_error(
+        ColabRunnerError("Colab usage limit exceeded for your account")
+    ) is False
+    assert _is_transient_provision_error(
+        ColabRunnerError("Quota exceeded: insufficient compute units")
+    ) is False
+
+    # HTTP 503 "GPU backend not found" MUST be treated as transient capacity retry!
+    assert _is_transient_provision_error(
+        ColabRunnerError("503 Service Unavailable: GPU backend not found")
+    ) is True
+
+
+def test_colab_teardown_mid_handshake_and_notebook_unified_spec(
+    tmp_path: Path, make_pdf, make_mineru_zip, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from mineru_md.extract.colab import generate_colab_notebook
+
+    # 1) Notebook uses mineru[full]>=4.4, VLLM_USE_FLASHINFER_SAMPLER=0, and --format zip
+    nb_path = generate_colab_notebook(tmp_path / "unified.ipynb", gpu="L4", tier="standard")
+    nb_src = nb_path.read_text(encoding="utf-8")
+    assert "mineru[full]>=4.4" in nb_src
+    assert "VLLM_USE_FLASHINFER_SAMPLER" in nb_src
+    assert "--format" in nb_src
+
+    # 2) Mid-handshake failure on `colab new` MUST trigger `colab stop` to avoid orphaning a VM
+    pdf = make_pdf("handshake.pdf", num_pages=1)
+    fake_bin = tmp_path / "colab.exe"
+    fake_bin.write_text("", encoding="utf-8")
+    monkeypatch.setattr("mineru_md.extract.colab.find_colab_cli", lambda: fake_bin)
+    monkeypatch.setattr("mineru_md.extract.colab.time.sleep", lambda _: None)
+
+    seen_cmds: List[List[str]] = []
+
+    def handshake_fail(cmd: List[str]) -> subprocess.CompletedProcess[str]:
+        seen_cmds.append(list(cmd))
+        if cmd[1] == "new":
+            return subprocess.CompletedProcess(
+                cmd, 1, stdout="", stderr="Error: websocket handshake failed after assignment"
+            )
+        return subprocess.CompletedProcess(cmd, 0, stdout="stopped", stderr="")
+
+    _install_fake_colab_subprocesses(monkeypatch, handshake_fail)
+    with pytest.raises(ColabRunnerError, match="websocket handshake"):
+        run_mineru_on_colab([pdf], tmp_path / "hs_out", opts=ColabRunOptions(session_name="hs-sess"))
+
+    assert any(c[1] == "stop" and "hs-sess" in c for c in seen_cmds)
+
+
+def test_colab_run_predecrypts_encrypted_pdf_with_password(
+    tmp_path: Path, make_pdf, make_mineru_zip, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from pypdf import PdfReader
+
+    enc_pdf = make_pdf("locked_direct.pdf", num_pages=2, password="secret")
+    fake_bin = tmp_path / "colab.exe"
+    fake_bin.write_text("", encoding="utf-8")
+    monkeypatch.setattr("mineru_md.extract.colab.find_colab_cli", lambda: fake_bin)
+
+    uploaded_encrypted: List[bool] = []
+    seen_scripts: List[str] = []
+
+    def handler(cmd: List[str]) -> subprocess.CompletedProcess[str]:
+        if cmd[1] == "upload":
+            uploaded_encrypted.append(PdfReader(cmd[4]).is_encrypted)
+        elif cmd[1] == "exec":
+            seen_scripts.append(Path(cmd[cmd.index("-f") + 1]).read_text(encoding="utf-8"))
+        elif cmd[1] == "download":
+            Path(cmd[5]).write_bytes(make_mineru_zip("# Decrypted Direct Colab\n"))
+        return subprocess.CompletedProcess(cmd, 0, stdout="ok\n", stderr="")
+
+    _install_fake_colab_subprocesses(monkeypatch, handler)
+    res = run_mineru_on_colab(
+        [enc_pdf],
+        tmp_path / "dec_direct_out",
+        opts=ColabRunOptions(password="secret", timeout_per_part=480),
+    )
+    assert uploaded_encrypted == [False]
+    assert len(res.items) == 1
+    # Verify timeout_per_part propagated into remote parse script
+    assert "480.0" in seen_scripts[1]
+
+
+def test_build_parse_script_circuit_breaker_oom_demotion_and_overlap_resume(tmp_path: Path) -> None:
+    import json
+    import sys
+
+    # 1) Total MinerU exit-1 failure trips circuit breaker (non-zero exit, no degraded ZIP)
+    page_markers = [f"PAGE_{i}_CONTENT" for i in range(1, 5)]
+    pdf_path = _make_text_pdf(tmp_path / "oom_all.pdf", page_markers)
+    shim_dir = tmp_path / "bin_oom"
+    calls_log = tmp_path / "oom_calls.jsonl"
+    hung_pids_log = tmp_path / "oom_pids.jsonl"
+    _create_fake_mineru_kit_shim(
+        shim_dir,
+        calls_log=calls_log,
+        hung_pids_log=hung_pids_log,
+        hang_markers=(),
+        fail_markers_by_tier={
+            "standard": page_markers,
+            "basic": page_markers,
+            "flash": page_markers,
+        },
+    )
+
+    out_dir = tmp_path / "oom_out"
+    zip_path = tmp_path / "oom_all.zip"
+    script_path = tmp_path / "parse_oom.py"
+    script_path.write_text(
+        _build_parse_script(
+            remote_pdf=str(pdf_path),
+            safe_stem="oom_all",
+            tier="standard",
+            language="en",
+            pages_per_split=2,
+            remote_out_dir=str(out_dir),
+            remote_zip=str(zip_path),
+            remote_split_dir=str(tmp_path / "oom_splits"),
+        ),
+        encoding="utf-8",
+    )
+
+    env = os.environ.copy()
+    env["PATH"] = str(shim_dir) + os.pathsep + env.get("PATH", "")
+    env["MINERU_COLAB_HEARTBEAT_INTERVAL"] = "5"
+    proc = subprocess.run(
+        [sys.executable, str(script_path)],
+        env=env,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=60,
+        check=False,
+    )
+    assert proc.returncode != 0
+    assert "pypdf fallback circuit breaker tripped" in (proc.stderr + proc.stdout)
+    assert not zip_path.exists()
+
+    # 2) Overlapping completed subrange across changed pages_per_split avoids duplicate parsing!
+    pdf5 = _make_text_pdf(tmp_path / "overlap.pdf", [f"P{i}" for i in range(1, 6)])
+    shim_ok = tmp_path / "bin_ok"
+    calls_ok = tmp_path / "ok_calls.jsonl"
+    _create_fake_mineru_kit_shim(
+        shim_ok,
+        calls_log=calls_ok,
+        hung_pids_log=tmp_path / "ok_pids.jsonl",
+        hang_markers=(),
+    )
+    ov_out = tmp_path / "ov_out"
+    pre_done = ov_out / "p0001_0003"
+    pre_done.mkdir(parents=True)
+    (pre_done / "full.md").write_text("## Pre\n\nP1\nP2\nP3\n", encoding="utf-8")
+    (pre_done / ".part_done").write_text("ok\n", encoding="utf-8")
+
+    ov_zip = tmp_path / "overlap.zip"
+    ov_script = tmp_path / "parse_overlap.py"
+    ov_script.write_text(
+        _build_parse_script(
+            remote_pdf=str(pdf5),
+            safe_stem="overlap",
+            tier="standard",
+            language="en",
+            pages_per_split=2,  # chunks (1-2), (3-4), (5-5) overlap pre-done p0001_0003!
+            remote_out_dir=str(ov_out),
+            remote_zip=str(ov_zip),
+            remote_split_dir=str(tmp_path / "ov_splits"),
+        ),
+        encoding="utf-8",
+    )
+    env2 = os.environ.copy()
+    env2["PATH"] = str(shim_ok) + os.pathsep + env2.get("PATH", "")
+    proc2 = subprocess.run(
+        [sys.executable, str(ov_script)],
+        env=env2,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=60,
+        check=False,
+    )
+    assert proc2.returncode == 0, f"STDOUT:\n{proc2.stdout}\nSTDERR:\n{proc2.stderr}"
+    parsed_pages = [
+        p
+        for line in calls_ok.read_text(encoding="utf-8").splitlines()
+        if line.strip()
+        for p in json.loads(line)["pages"]
+    ]
+    assert parsed_pages == ["P4", "P5"]
+

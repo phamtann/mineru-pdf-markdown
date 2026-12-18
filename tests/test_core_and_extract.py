@@ -40,7 +40,6 @@ from mineru_md.extract import (
     ingest_colab_output,
     merge_pdf,
     parse_page_ranges,
-    run_colab_cli_hook,
     slice_pdf,
     split_pdf,
 )
@@ -611,7 +610,7 @@ def test_colab_notebook_generate_and_ingest(tmp_path: Path, make_mineru_zip) -> 
     assert nb["metadata"]["colab"]["gpuType"] == "L4"
     full_source = "\n".join("".join(c["source"]) for c in nb["cells"])
     assert "drive.mount" in full_source
-    assert "mineru[all]>=4.4" in full_source
+    assert "mineru[full]>=4.4" in full_source
     assert ".done" in full_source
 
     # Ingest Colab ZIP export directly into consolidator
@@ -636,17 +635,24 @@ def test_colab_notebook_generate_and_ingest(tmp_path: Path, make_mineru_zip) -> 
     assert con2.images_unique == 1
 
 
-def test_colab_cli_hook_absent_and_backend_factory(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    monkeypatch.setattr("shutil.which", lambda _: None)
-    ok, msg = run_colab_cli_hook(tmp_path / "nb.ipynb")
-    assert ok is False
-    assert "not installed" in msg
+def test_backend_factory_and_registry() -> None:
+    from mineru_md.extract import (
+        BACKEND_REGISTRY,
+        ModalExtractionBackend,
+        get_backend_names,
+        resolve_backend_spec,
+    )
+
+    assert set(get_backend_names()) == {"cloud", "local", "colab", "modal"}
+    assert BACKEND_REGISTRY["modal"].supports_batch is True
+    assert BACKEND_REGISTRY["colab"].supports_batch is True
+    assert BACKEND_REGISTRY["cloud"].supports_batch is False
+    assert resolve_backend_spec("serverless").name == "modal"
 
     assert isinstance(get_backend("cloud"), CloudExtractionBackend)
     assert isinstance(get_backend("local"), LocalExtractionBackend)
     assert isinstance(get_backend("colab"), ColabExtractionBackend)
+    assert isinstance(get_backend("modal"), ModalExtractionBackend)
     with pytest.raises(ValueError, match="Unknown extraction backend"):
         get_backend("nonexistent")
 
@@ -802,3 +808,163 @@ def test_local_backend_wraps_http_and_cli_timeout_errors(
     backend_cli = LocalExtractionBackend()
     with pytest.raises(LocalMinerUError, match="timed out"):
         backend_cli.extract(pdf, tmp_path / "cli_err", opts=ExtractOptions(timeout=10))
+
+
+# --------------------------------------------------------------------------- #
+# Wave 2 Core Config Precedence, Data-Driven .env, Doctor & Logging Tests
+# --------------------------------------------------------------------------- #
+def test_config_loads_all_provider_preset_env_vars_from_dotenv(tmp_path: Path) -> None:
+    """Verify data-driven PROVIDER_PRESETS env loading from `.env` (GOOGLE_API_KEY, *_MODEL, *_BASE_URL)."""
+    (tmp_path / ".env").write_text(
+        "\n".join(
+            [
+                "GOOGLE_API_KEY=google-secret-from-dotenv",
+                "DEEPSEEK_API_KEY=ds-secret-from-dotenv",
+                "DEEPSEEK_MODEL=deepseek-chat",
+                "DEEPSEEK_BASE_URL=https://custom.deepseek.test/v1/",
+                "GEMINI_MODEL=gemini-4-custom",
+                "GEMINI_LITE_MODEL=gemini-3.1-flash-lite-custom",
+                "GEMINI_BASE_URL=https://gemini.proxy.test/v1beta/openai/",
+                "QWEN_MODEL=qwen3.8-custom",
+                "DASHSCOPE_BASE_URL=https://dash.proxy.test/v1",
+                "GLM_MODEL=glm-5.3-custom",
+                "ZHIPU_BASE_URL=https://zhipu.proxy.test/v4",
+                "MODAL_TIER=advanced",
+                "MODAL_PAGES_PER_SPLIT=15",
+                "MODAL_MAX_PARALLEL=2",
+                "MODAL_FUNCTION_NAME=custom_fn",
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    toml_path = tmp_path / "mineru-md.toml"
+    toml_path.write_text(
+        '[llm]\nmodel = "toml-fallback-model"\n[modal]\ntier = "basic"\npages_per_split = 50\n',
+        encoding="utf-8",
+    )
+
+    cfg = AppConfig.load(config_file=toml_path, env={}, load_dotenv_files=True, cwd=tmp_path)
+
+    # GOOGLE_API_KEY resolves for both gemini and gemini-lite
+    assert cfg.resolve_llm_api_key("gemini") == "google-secret-from-dotenv"
+    assert cfg.resolve_llm_api_key("gemini-lite") == "google-secret-from-dotenv"
+    assert cfg.llm.gemini_api_key == "google-secret-from-dotenv"
+
+    # Provider-specific *_MODEL and *_BASE_URL override TOML defaults
+    ds_key, ds_url, ds_model = cfg.resolve_llm_endpoint("deepseek")
+    assert ds_key == "ds-secret-from-dotenv"
+    assert ds_url == "https://custom.deepseek.test/v1"
+    assert ds_model == "deepseek-chat"
+
+    _, gem_url, gem_model = cfg.resolve_llm_endpoint("gemini")
+    assert gem_url == "https://gemini.proxy.test/v1beta/openai"
+    assert gem_model == "gemini-4-custom"
+
+    _, lite_url, lite_model = cfg.resolve_llm_endpoint("gemini-lite")
+    assert lite_url == "https://gemini.proxy.test/v1beta/openai"
+    assert lite_model == "gemini-3.1-flash-lite-custom"
+
+    _, qwen_url, qwen_model = cfg.resolve_llm_endpoint("qwen")
+    assert qwen_url == "https://dash.proxy.test/v1"
+    assert qwen_model == "qwen3.8-custom"
+
+    _, glm_url, glm_model = cfg.resolve_llm_endpoint("glm")
+    assert glm_url == "https://zhipu.proxy.test/v4"
+    assert glm_model == "glm-5.3-custom"
+
+    # Modal env > toml
+    assert cfg.modal.tier == "advanced"
+    assert cfg.modal.pages_per_split == 15
+    assert cfg.modal.max_parallel == 2
+    assert cfg.modal.function_name == "custom_fn"
+
+    # CLI override > provider-specific env
+    cfg_cli = AppConfig.load(
+        config_file=toml_path,
+        cli_overrides={"model": "cli-forced-model", "llm_base_url": "https://cli.test/v1"},
+        env={},
+        load_dotenv_files=True,
+        cwd=tmp_path,
+    )
+    _, cli_url, cli_model = cfg_cli.resolve_llm_endpoint("deepseek")
+    assert cli_url == "https://cli.test/v1"
+    assert cli_model == "cli-forced-model"
+
+    # Secret redaction covers provider_api_keys dict too
+    dumped = json.dumps(cfg.to_dict(redact_secrets=True))
+    assert "google-secret-from-dotenv" not in dumped
+    assert "ds-secret-from-dotenv" not in dumped
+
+
+def test_host_dotenv_isolated_by_conftest(tmp_path: Path) -> None:
+    """Autouse fixture in conftest.py must prevent loading repo-root `.env`."""
+    cfg = AppConfig.load(env={}, load_dotenv_files=True, cwd=tmp_path)
+    assert cfg.env_files == []
+
+
+def test_doctor_metadata_deps_modal_hints_network_and_katex_install(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from mineru_md import doctor as doc_mod
+
+    # CORE_DEPENDENCIES populated dynamically from metadata / fallback
+    dep_names = {pkg.lower() for pkg, _ in doc_mod.CORE_DEPENDENCIES}
+    assert {"httpx", "pypdf", "pillow", "rich"}.issubset(dep_names)
+
+    monkeypatch.setattr(
+        "mineru_md.doctor.probe_gpu_vram",
+        lambda: {"name": "GTX 1660 SUPER", "vram_mib": 6144, "vram_gb": 6.0, "driver_version": "550.0"},
+    )
+    monkeypatch.setattr("mineru_md.doctor.discover_js_runtime", lambda preferred=None: {"kind": "bun", "version": "1.2.0", "path": "/bin/bun"})
+    monkeypatch.setattr("mineru_md.doctor.is_katex_installed", lambda cache_dir=None: False)
+
+    install_calls = []
+
+    def _fake_install(katex_dir=None, js_runtime=None, preferred_runtime=None):
+        install_calls.append(katex_dir)
+        monkeypatch.setattr("mineru_md.doctor.is_katex_installed", lambda cache_dir=None: True)
+        return True, "installed"
+
+    monkeypatch.setattr("mineru_md.doctor.install_katex_cache", _fake_install)
+    monkeypatch.setattr("mineru_md.doctor.shutil.which", lambda name: None)
+
+    probed_urls: List[str] = []
+
+    class _FakeHttpClient:
+        def __init__(self, *a, **kw):
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+        def head(self, url: str):
+            probed_urls.append(url)
+            return httpx.Response(200)
+
+    monkeypatch.setattr("mineru_md.doctor.httpx.Client", _FakeHttpClient)
+
+    cfg = AppConfig.load(
+        env={"DEEPSEEK_API_KEY": "ds-k", "MINERU_API_KEY": "mn-k", "LLM_PROVIDER": "gemini"},
+        load_dotenv_files=False,
+        cwd=tmp_path,
+    )
+    rep = run_doctor(check_network=True, install_katex=True, config=cfg)
+    assert rep.ok is True
+    assert len(install_calls) == 1
+    by_name = {c.name: c for c in rep.checks}
+    assert "--backend modal" in (by_name["gpu-vram"].suggestion or "")
+    assert "Modal L4" in by_name["local-mineru"].summary
+    assert by_name["katex-cache"].status == "ok"
+    assert by_name["network"].status == "ok"
+    assert any("generativelanguage.googleapis.com" in u for u in probed_urls)
+
+
+def test_dead_make_progress_removed() -> None:
+    import mineru_md.logging_utils as lu
+
+    assert not hasattr(lu, "make_progress")
+

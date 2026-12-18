@@ -6,6 +6,8 @@ import hashlib
 import re
 import shutil
 import tempfile
+import unicodedata
+import urllib.parse
 import zipfile
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -19,6 +21,73 @@ _IMG_MD = re.compile(r'(!\[[^\]]*\]\()((?:[^()\n]|\([^()\n]*\))+)(\))')
 _IMG_HTML = re.compile(r'(<img[^>]*?\ssrc=["\'])([^"\']+)(["\'])', re.IGNORECASE)
 _NATURAL_NUM_RE = re.compile(r"(\d+)")
 _MD_TITLE_SUFFIX_RE = re.compile(r"""^(.*?)(?:\s+("[^"]*"|'[^']*'))\s*$""")
+_FENCE_OPEN_RE = re.compile(r"^[ \t]{0,3}(`{3,}|~{3,})(.*)$")
+_INLINE_CODE_RE = re.compile(r"(?<!`)(`+)(?!`)(?:(?!\1)(?!\n\n).)+?\1", re.DOTALL)
+_CODE_SENTINEL_RE = re.compile(r"\x00MINERU_CONSOL_CODE_(\d+)\x00")
+_SKIP_WRAPPER_DIR_NAMES = frozenset({"__macosx", "images"})
+
+
+def _mask_code_regions(text: str) -> Tuple[str, List[str]]:
+    """Temporarily replace fenced code blocks and inline code spans with sentinel tokens."""
+    blocks: List[str] = []
+
+    # 1) Mask fenced code blocks (line-by-line state machine handles nested ticks & unclosed EOF fences)
+    lines = text.splitlines(keepends=True)
+    out_lines: List[str] = []
+    in_fence = False
+    fence_char = ""
+    fence_len = 0
+    fence_buf: List[str] = []
+
+    for line in lines:
+        stripped_nl = line.rstrip("\r\n")
+        if not in_fence:
+            m_open = _FENCE_OPEN_RE.match(stripped_nl)
+            if m_open:
+                marker = m_open.group(1)
+                info = m_open.group(2)
+                # CommonMark: backtick fence info string cannot contain backticks
+                if marker[0] == "`" and "`" in info:
+                    out_lines.append(line)
+                    continue
+                in_fence = True
+                fence_char = marker[0]
+                fence_len = len(marker)
+                fence_buf = [line]
+                continue
+            out_lines.append(line)
+        else:
+            fence_buf.append(line)
+            close_pat = rf"^[ \t]{{0,3}}{re.escape(fence_char)}{{{fence_len},}}[ \t]*$"
+            if re.match(close_pat, stripped_nl):
+                idx = len(blocks)
+                blocks.append("".join(fence_buf))
+                out_lines.append(f"\x00MINERU_CONSOL_CODE_{idx}\x00")
+                in_fence = False
+                fence_buf = []
+
+    if in_fence and fence_buf:
+        idx = len(blocks)
+        blocks.append("".join(fence_buf))
+        out_lines.append(f"\x00MINERU_CONSOL_CODE_{idx}\x00")
+
+    masked = "".join(out_lines)
+
+    # 2) Mask inline code spans (`...`, ``...``)
+    def _sub_inline(m: re.Match[str]) -> str:
+        idx = len(blocks)
+        blocks.append(m.group(0))
+        return f"\x00MINERU_CONSOL_CODE_{idx}\x00"
+
+    masked = _INLINE_CODE_RE.sub(_sub_inline, masked)
+    return masked, blocks
+
+
+def _unmask_code_regions(text: str, blocks: List[str]) -> str:
+    """Restore masked fenced code blocks and inline code spans verbatim."""
+    if not blocks:
+        return text
+    return _CODE_SENTINEL_RE.sub(lambda m: blocks[int(m.group(1))], text)
 
 
 def _split_md_image_inner(inner: str) -> Tuple[str, str, bool]:
@@ -106,7 +175,7 @@ def find_markdown(part_dir: Path) -> Optional[Path]:
     root = Path(part_dir)
     if root.is_file() and root.suffix.lower() == ".md":
         return root
-    md_files = list(root.rglob("*.md"))
+    md_files = sorted(root.rglob("*.md"), key=_natural_sort_key)
     if not md_files:
         return None
     for m in md_files:
@@ -120,6 +189,68 @@ def _is_remote_ref(ref: str) -> bool:
     return low.startswith(("http://", "https://", "data:"))
 
 
+def _unwrap_single_wrapper_dir(root: Path, max_depth: int = 8) -> Path:
+    """Unwrap single nested wrapper directories (e.g. ``mineru_out/part_001/...``) so parts 2..N are never dropped."""
+    cur = root
+    for _ in range(max_depth):
+        if any(cur.glob("*.zip")) or any(cur.glob("*.md")):
+            break
+        child_dirs = [
+            d
+            for d in cur.iterdir()
+            if d.is_dir()
+            and not d.name.startswith(".")
+            and d.name.lower() not in _SKIP_WRAPPER_DIR_NAMES
+        ]
+        if len(child_dirs) != 1:
+            break
+        only_child = child_dirs[0]
+        if not any(only_child.rglob("*.md")) and not any(only_child.rglob("*.zip")):
+            break
+        cur = only_child
+    return cur
+
+
+def _resolve_local_image(
+    ref_clean: str,
+    md_dir: Path,
+    search_root: Path,
+) -> Optional[Path]:
+    """Resolve a Markdown/HTML image reference with URL unquote and NFC/NFD fallback."""
+    unquoted = urllib.parse.unquote(ref_clean)
+    candidate_refs: List[str] = []
+    for raw in (ref_clean, unquoted):
+        for norm in (raw, nfc_str(raw), unicodedata.normalize("NFD", raw)):
+            if norm and norm not in candidate_refs:
+                candidate_refs.append(norm)
+
+    for cand in candidate_refs:
+        src = (md_dir / cand).resolve()
+        try:
+            src.relative_to(search_root)
+            in_root = True
+        except ValueError:
+            in_root = False
+        if in_root and src.is_file():
+            return src
+
+    # Fallback: NFC-normalized exact filename match inside md_dir (avoids glob injection like [1] & NFD mismatch)
+    target_names_nfc = {nfc_str(Path(c).name) for c in (ref_clean, unquoted) if Path(c).name}
+    if not target_names_nfc:
+        return None
+    matches = sorted(
+        (
+            p
+            for p in md_dir.rglob("*")
+            if p.is_file() and nfc_str(p.name) in target_names_nfc
+        ),
+        key=_natural_sort_key,
+    )
+    if matches:
+        return matches[0].resolve()
+    return None
+
+
 def consolidate_parts(
     part_entries: List[Tuple[int, Path]],
     out_dir: Path,
@@ -129,7 +260,8 @@ def consolidate_parts(
 
     Performs cross-part SHA-256 image deduplication, deterministic naming
     (``p{part:03d}_{sha256[:10]}.{ext}`` or legacy ``p{part:03d}_{name}``),
-    Markdown + HTML ``<img>`` link rewriting, and Unicode NFC filename normalization.
+    code-safe Markdown + HTML ``<img>`` link rewriting, case-insensitive collision
+    avoidance, and Unicode NFC normalization.
     """
     options = opts or ConsolidateOptions()
     dest_dir = nfc_path(out_dir).expanduser().resolve()
@@ -139,10 +271,11 @@ def consolidate_parts(
 
     sorted_entries = sorted(part_entries, key=lambda item: item[0])
 
-    # Cross-part deduplication state
+    # Cross-part deduplication state (case-insensitive used_names_lower prevents Windows overwrites)
     hash_to_name: Dict[str, str] = {}
     path_to_name: Dict[str, str] = {}
     used_names: set[str] = set()
+    used_names_lower: set[str] = set()
 
     images_total = 0
     images_deduplicated = 0
@@ -158,7 +291,7 @@ def consolidate_parts(
 
         md_dir = md_path.parent.resolve()
         search_root = item_root if item_root.is_dir() else md_dir
-        text = md_path.read_text(encoding="utf-8", errors="replace")
+        text = nfc_str(md_path.read_text(encoding="utf-8", errors="replace"))
 
         def relocate(
             ref: str,
@@ -172,25 +305,11 @@ def consolidate_parts(
             if not ref_clean or _is_remote_ref(ref_clean):
                 return ref
 
-            src = (_md_dir / ref_clean).resolve()
-            # Guard against path traversal escaping the part root directory
-            try:
-                src.relative_to(_search_root)
-                in_root = True
-            except ValueError:
-                in_root = False
-            if not (in_root and src.is_file()):
-                # Fallback: exact filename match inside the part directory (avoids glob-char injection like [1])
-                fname = Path(ref_clean).name
-                candidates = [
-                    p for p in _md_dir.rglob("*") if p.is_file() and p.name == fname
-                ]
-                if candidates:
-                    src = candidates[0].resolve()
-                else:
-                    missing_images.append(ref_clean)
-                    log_warn(f"Part {_part_idx:03d}: image not found: {ref_clean}")
-                    return ref
+            src = _resolve_local_image(ref_clean, _md_dir, _search_root)
+            if src is None:
+                missing_images.append(ref_clean)
+                log_warn(f"Part {_part_idx:03d}: image not found: {ref_clean}")
+                return ref
 
             images_total += 1
             src_key = str(src)
@@ -210,21 +329,22 @@ def consolidate_parts(
             if options.legacy_img_names:
                 base_name = nfc_str(f"p{_part_idx:03d}_{src.name}")
                 new_name = base_name
-                if new_name in used_names:
+                if new_name.lower() in used_names_lower:
                     n = 1
                     stem_nfc = nfc_str(src.stem)
-                    while nfc_str(f"p{_part_idx:03d}_{stem_nfc}_{n}{ext}") in used_names:
+                    while nfc_str(f"p{_part_idx:03d}_{stem_nfc}_{n}{ext}").lower() in used_names_lower:
                         n += 1
                     new_name = nfc_str(f"p{_part_idx:03d}_{stem_nfc}_{n}{ext}")
             else:
                 new_name = nfc_str(f"p{_part_idx:03d}_{digest[:10]}{ext}")
-                if new_name in used_names:
+                if new_name.lower() in used_names_lower:
                     n = 1
-                    while nfc_str(f"p{_part_idx:03d}_{digest[:10]}_{n}{ext}") in used_names:
+                    while nfc_str(f"p{_part_idx:03d}_{digest[:10]}_{n}{ext}").lower() in used_names_lower:
                         n += 1
                     new_name = nfc_str(f"p{_part_idx:03d}_{digest[:10]}_{n}{ext}")
 
             used_names.add(new_name)
+            used_names_lower.add(new_name.lower())
             path_to_name[src_key] = new_name
             if options.dedup_images:
                 hash_to_name[digest] = new_name
@@ -258,8 +378,10 @@ def consolidate_parts(
         def sub_html_img(m: re.Match[str]) -> str:
             return f"{m.group(1)}{relocate(m.group(2))}{m.group(3)}"
 
-        text = _IMG_MD.sub(sub_md_img, text)
-        text = _IMG_HTML.sub(sub_html_img, text)
+        masked_text, code_blocks = _mask_code_regions(text)
+        masked_text = _IMG_MD.sub(sub_md_img, masked_text)
+        masked_text = _IMG_HTML.sub(sub_html_img, masked_text)
+        text = _unmask_code_regions(masked_text, code_blocks)
         part_markdowns.append((part_idx, text))
 
     if not part_markdowns:
@@ -321,12 +443,14 @@ def consolidate_directory(
             include_part_markers=options.include_part_markers,
         )
 
+    scan_root = _unwrap_single_wrapper_dir(src)
+
     temp_extract_root: Optional[Path] = None
     try:
         entries: List[Tuple[int, Path]] = []
 
-        # 1) Check for ZIP archives directly inside source_dir
-        zips = sorted(src.glob("*.zip"), key=_natural_sort_key)
+        # 1) Check for ZIP archives inside scan_root
+        zips = sorted(scan_root.glob("*.zip"), key=_natural_sort_key)
         if zips:
             temp_extract_root = Path(tempfile.mkdtemp(prefix="mineru_consolidate_"))
             for idx, zp in enumerate(zips, start=1):
@@ -336,17 +460,23 @@ def consolidate_directory(
         else:
             # 2) Check child directories containing markdown files
             child_dirs = sorted(
-                [d for d in src.iterdir() if d.is_dir() and find_markdown(d) is not None],
+                [
+                    d
+                    for d in scan_root.iterdir()
+                    if d.is_dir()
+                    and not d.name.startswith(".")
+                    and d.name.lower() != "__macosx"
+                    and find_markdown(d) is not None
+                ],
                 key=_natural_sort_key,
             )
             if child_dirs:
                 for idx, d in enumerate(child_dirs, start=1):
                     entries.append((idx, d))
             else:
-                # 3) Check markdown files directly inside source_dir
-                direct_mds = sorted(src.glob("*.md"), key=_natural_sort_key)
+                # 3) Check markdown files directly inside scan_root
+                direct_mds = sorted(scan_root.glob("*.md"), key=_natural_sort_key)
                 if direct_mds:
-                    # Prefer full.md as single part if present
                     full_md = [m for m in direct_mds if m.name.lower() == "full.md"]
                     if full_md:
                         entries.append((1, full_md[0]))
@@ -363,6 +493,40 @@ def consolidate_directory(
             shutil.rmtree(temp_extract_root, ignore_errors=True)
 
 
+def ingest_colab_output(
+    source_zip_or_dir: Path,
+    out_dir: Path,
+    opts: Optional[ConsolidateOptions] = None,
+) -> ConsolidateResult:
+    """Ingest an exported ZIP archive or extracted directory directly into the consolidator."""
+    src = nfc_path(source_zip_or_dir).expanduser().resolve()
+    if not src.exists():
+        raise FileNotFoundError(f"Colab output source not found: {src}")
+
+    if src.is_file() and src.suffix.lower() == ".zip":
+        temp_dir = Path(tempfile.mkdtemp(prefix="mineru_colab_ingest_"))
+        try:
+            extract_zip_safe(src, temp_dir)
+            con_opts = opts or ConsolidateOptions(output_stem=nfc_str(src.stem))
+            if not con_opts.output_stem:
+                con_opts = ConsolidateOptions(
+                    merge=con_opts.merge,
+                    output_stem=nfc_str(src.stem),
+                    legacy_img_names=con_opts.legacy_img_names,
+                    dedup_images=con_opts.dedup_images,
+                    images_subdir=con_opts.images_subdir,
+                    include_part_markers=con_opts.include_part_markers,
+                )
+            return consolidate_directory(temp_dir, out_dir, opts=con_opts)
+        finally:
+            shutil.rmtree(temp_dir, ignore_errors=True)
+
+    if src.is_dir():
+        return consolidate_directory(src, out_dir, opts=opts)
+
+    raise ValueError(f"Expected a .zip archive or directory for Colab ingest, got: {src}")
+
+
 __all__ = [
     "ConsolidateOptions",
     "ConsolidateResult",
@@ -371,4 +535,5 @@ __all__ = [
     "find_markdown",
     "consolidate_parts",
     "consolidate_directory",
+    "ingest_colab_output",
 ]

@@ -13,15 +13,6 @@ from typing import Any, Optional, Union
 
 from rich.console import Console
 from rich.markup import escape as escape_markup
-from rich.progress import (
-    BarColumn,
-    MofNCompleteColumn,
-    Progress,
-    SpinnerColumn,
-    TaskProgressColumn,
-    TextColumn,
-    TimeElapsedColumn,
-)
 
 _CONSOLE: Optional[Console] = None
 _QUIET: bool = False
@@ -82,29 +73,6 @@ def nfc_path(path: Union[str, Path]) -> Path:
     return Path(*(unicodedata.normalize("NFC", part) for part in parts))
 
 
-def make_progress(
-    description: str = "",
-    disable: bool = False,
-    console: Optional[Console] = None,
-) -> Progress:
-    """Create a Rich Progress bar configured for clean Windows/UTF-8 rendering."""
-    active_console = console or get_console()
-    columns = [
-        SpinnerColumn(),
-        TextColumn("[progress.description]{task.description}"),
-        BarColumn(),
-        MofNCompleteColumn(),
-        TaskProgressColumn(),
-        TimeElapsedColumn(),
-    ]
-    return Progress(
-        *columns,
-        console=active_console,
-        disable=disable or _QUIET,
-        transient=False,
-    )
-
-
 def log_info(msg: str) -> None:
     if not _QUIET:
         get_console().print(msg, markup=False)
@@ -149,7 +117,6 @@ __all__ = [
     "get_console",
     "nfc_str",
     "nfc_path",
-    "make_progress",
     "log_info",
     "log_success",
     "log_warn",

@@ -147,29 +147,9 @@ def get_backend(
     modal_opts: Optional[Any] = None,
 ) -> ExtractionBackend:
     """Instantiate an extraction backend by name (``cloud``, ``local``, ``colab``, or ``modal``)."""
-    cfg = config or AppConfig.load()
-    key = (name or cfg.mineru.backend or "cloud").strip().lower()
+    from mineru_md.extract.registry import create_backend
 
-    if key in ("cloud", "api", "302", "302ai", "mineru.net"):
-        from mineru_md.extract.cloud import CloudExtractionBackend
-
-        return CloudExtractionBackend(cfg)
-    if key in ("local", "cli", "server"):
-        from mineru_md.extract.local import LocalExtractionBackend
-
-        return LocalExtractionBackend(cfg)
-    if key in ("colab", "notebook"):
-        from mineru_md.extract.colab import ColabExtractionBackend
-
-        return ColabExtractionBackend(cfg)
-    if key in ("modal", "modal-l4", "serverless"):
-        from mineru_md.extract.modal_backend import ModalExtractionBackend
-
-        return ModalExtractionBackend(cfg, modal_opts=modal_opts)
-
-    raise ValueError(
-        f"Unknown extraction backend {name!r}. Expected one of: 'cloud', 'local', 'colab', 'modal'."
-    )
+    return create_backend(name, config=config, modal_opts=modal_opts)
 
 
 __all__ = [

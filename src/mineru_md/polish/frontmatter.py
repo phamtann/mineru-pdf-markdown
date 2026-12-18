@@ -223,18 +223,17 @@ def _chapter_to_tag(chapter: Union[int, str]) -> Optional[str]:
 
 
 def _as_str_list(val: Any) -> List[str]:
-    """Coerce scalar string or YAML list into a list of stripped non-empty strings."""
+    """Coerce scalar string or YAML list into a list of stripped non-empty strings.
+
+    Preserves commas inside scalar strings (e.g. `"Smith, Jr."`, `"Weste, Harris - Ch10"`).
+    """
     if val is None:
         return []
     if isinstance(val, list):
         return [str(item).strip() for item in val if item is not None and str(item).strip()]
     if isinstance(val, str):
         s = val.strip()
-        if not s:
-            return []
-        if "," in s:
-            return [p.strip() for p in s.split(",") if p.strip()]
-        return [s]
+        return [s] if s else []
     s = str(val).strip()
     return [s] if s else []
 
@@ -471,10 +470,27 @@ def _rewrite_backlinks_in_text(
         except ValueError:
             src_parent_rel_posix = None
 
-    def _folder_matches_src(folder_raw: str) -> bool:
+    def _folder_matches_src(folder_raw: str, *, is_wikilink: bool) -> bool:
         """Check whether a link's folder prefix actually refers to `src_path`."""
         folder_norm = unicodedata.normalize("NFC", folder_raw).replace("\\", "/").strip("/")
         if not folder_norm:
+            if src_resolved is None or md_dir_resolved is None:
+                return True
+            if not is_wikilink:
+                # Unqualified Markdown relative link `[Ch1](ch01.md)` resolves strictly
+                # relative to `md_dir_resolved` — NEVER rewrite links in unrelated folders!
+                try:
+                    return (md_dir_resolved / old_file_nfc).resolve() == src_resolved
+                except OSError:
+                    return False
+            # Unqualified Obsidian wikilink `[[ch01]]`: resolves vault-wide UNLESS the
+            # linking folder has its own identically named local note.
+            if md_dir_resolved != src_resolved.parent:
+                try:
+                    if (md_dir_resolved / old_file_nfc).is_file():
+                        return False
+                except OSError:
+                    pass
             return True
         if src_resolved is None:
             return True
@@ -508,9 +524,9 @@ def _rewrite_backlinks_in_text(
     )
     masked = masker.mask(text)
 
-    # 1. Obsidian wikilinks:
-    #    `[[old_stem]]`, `[[old_stem.md]]`, `[[old_stem|alias]]`, `[[old_stem#h]]`,
-    #    `[[path/old_stem#h|alias]]`, `[[path\old_stem]]` (NFC or NFD)
+    # 1. Obsidian wikilinks (case-insensitive per Obsidian link semantics):
+    #    `[[old_stem]]`, `[[OLD_STEM]]`, `[[old_stem.md]]`, `[[old_stem|alias]]`,
+    #    `[[old_stem#h]]`, `[[path/old_stem#h|alias]]`, `[[path\old_stem]]` (NFC or NFD)
     wiki_generic_re = re.compile(
         r"(?P<prefix>\[\[)(?P<target>[^\]|#]+?)(?P<suffix>(?:#[^\]|]*)?(?:\|[^\]]*)?\]\])"
     )
@@ -532,14 +548,14 @@ def _rewrite_backlinks_in_text(
             leaf_nfc = norm_target
 
         has_md_ext = False
-        if leaf_nfc == old_stem_nfc:
+        if leaf_nfc.lower() == old_stem_nfc.lower():
             has_md_ext = False
-        elif leaf_nfc.lower() == old_file_nfc.lower() and leaf_nfc[:-3] == old_stem_nfc:
+        elif leaf_nfc.lower() == old_file_nfc.lower():
             has_md_ext = True
         else:
             return m.group(0)
 
-        if not _folder_matches_src(folder_only):
+        if not _folder_matches_src(folder_only, is_wikilink=True):
             return m.group(0)
 
         replaced_links.append(m.group(0))
@@ -548,27 +564,25 @@ def _rewrite_backlinks_in_text(
 
     out = wiki_generic_re.sub(_repl_wiki, masked)
 
-    # 2. Markdown links:
-    #    `[label](old_filename)`, `[label](dir/old_filename#anchor)`,
+    # 2. Markdown links (O(n) balanced-paren scanner supporting parens, apostrophes, `<...>`, and titles):
+    #    `[label](old_filename)`, `[label](Ch1 (Rev 2).md)`, `[label](O'Reilly.md)`,
     #    `[label](<dir/my file.md>)`, `[label](dir/my file.md "title")`, Windows `\` and URL-encoded variants
-    md_link_re = re.compile(
-        r"(?P<prefix>\[[^\]]*\]\()"
-        r"(?:<(?P<ab_target>[^>]+)>|(?P<raw_target>[^)\"']+?))"
-        r"(?P<title>(?:\s+(?:\"[^\"]*\"|'[^']*'))?)"
-        r"(?P<close>[ \t]*\))"
+    md_open_re = re.compile(r"\[[^\]]*\]\(")
+    md_title_tail_re = re.compile(
+        r"^(?P<target>.*?)(?P<title>[ \t]+(?:\"[^\"\n]*\"|'[^'\n]*'))?(?P<trail>[ \t]*)$"
     )
 
-    def _repl_md(m: re.Match[str]) -> str:
-        prefix = m.group("prefix")
-        ab_target = m.group("ab_target")
-        raw_target = m.group("raw_target")
-        title_part = m.group("title") or ""
-        close = m.group("close")
-
-        is_angle = ab_target is not None
-        target = (ab_target if is_angle else (raw_target or "")).strip()
+    def _rewrite_md_target(
+        full_match: str,
+        prefix: str,
+        target_raw: str,
+        is_angle: bool,
+        title_part: str,
+        close: str,
+    ) -> str:
+        target = target_raw.strip()
         if not target or re.match(r"^(?:https?:|mailto:|data:|#)", target, re.IGNORECASE):
-            return m.group(0)
+            return full_match
 
         # Split optional fragment `#anchor`
         if "#" in target:
@@ -580,20 +594,20 @@ def _rewrite_backlinks_in_text(
         decoded_path = unicodedata.normalize("NFC", unquote(path_part))
         decoded_slash = decoded_path.replace("\\", "/")
 
-        if decoded_slash == old_file_nfc:
+        if decoded_slash.lower() == old_file_nfc.lower():
             dir_prefix = ""
             folder_only = ""
-        elif decoded_slash.endswith("/" + old_file_nfc):
+        elif decoded_slash.lower().endswith("/" + old_file_nfc.lower()):
             # Keep original separator style in dir_prefix
             dir_prefix = decoded_path[: -len(old_file_nfc)]
             folder_only = decoded_slash[: -len(old_file_nfc) - 1]
         else:
-            return m.group(0)
+            return full_match
 
-        if not _folder_matches_src(folder_only):
-            return m.group(0)
+        if not _folder_matches_src(folder_only, is_wikilink=False):
+            return full_match
 
-        replaced_links.append(m.group(0))
+        replaced_links.append(full_match)
 
         # Determine whether percent-encoding was used for non-space chars
         was_full_encoded = (path_part != decoded_path) and (
@@ -610,7 +624,88 @@ def _rewrite_backlinks_in_text(
             rendered_target = f"{encoded_path}{frag_str}"
         return f"{prefix}{rendered_target}{title_part}{close}"
 
-    out = md_link_re.sub(_repl_md, out)
+    md_parts: List[str] = []
+    pos = 0
+    n_out = len(out)
+    while pos < n_out:
+        m_open = md_open_re.search(out, pos)
+        if not m_open:
+            md_parts.append(out[pos:])
+            break
+        md_parts.append(out[pos : m_open.start()])
+        prefix = m_open.group(0)
+        p = m_open.end()
+        line_end = out.find("\n", p)
+        if line_end == -1:
+            line_end = n_out
+
+        # Angle-bracket target `[label](<path with spaces> "title")`
+        if p < line_end and out[p] == "<":
+            gt = out.find(">", p + 1, line_end)
+            if gt != -1:
+                after_gt = out[gt + 1 : line_end]
+                m_close = re.match(
+                    r"^(?P<title>(?:[ \t]+(?:\"[^\"\n]*\"|'[^'\n]*'))?)(?P<close>[ \t]*\))",
+                    after_gt,
+                )
+                if m_close:
+                    end_idx = gt + 1 + m_close.end()
+                    full_m = out[m_open.start() : end_idx]
+                    md_parts.append(
+                        _rewrite_md_target(
+                            full_m,
+                            prefix,
+                            out[p + 1 : gt],
+                            True,
+                            m_close.group("title") or "",
+                            m_close.group("close"),
+                        )
+                    )
+                    pos = end_idx
+                    continue
+
+        # Standard target with balanced parentheses and apostrophes
+        k = p
+        paren_depth = 0
+        found_close = -1
+        while k < line_end:
+            ch = out[k]
+            if ch == "\\" and k + 1 < line_end:
+                k += 2
+                continue
+            if ch == "(":
+                paren_depth += 1
+            elif ch == ")":
+                if paren_depth == 0:
+                    found_close = k
+                    break
+                paren_depth -= 1
+            k += 1
+
+        if found_close == -1:
+            md_parts.append(prefix)
+            pos = p
+            continue
+
+        inner = out[p:found_close]
+        m_tail = md_title_tail_re.match(inner)
+        raw_t = m_tail.group("target") if m_tail else inner
+        title_p = (m_tail.group("title") or "") if m_tail else ""
+        trail_ws = (m_tail.group("trail") or "") if m_tail else ""
+        full_m = out[m_open.start() : found_close + 1]
+        md_parts.append(
+            _rewrite_md_target(
+                full_m,
+                prefix,
+                raw_t,
+                False,
+                title_p,
+                trail_ws + ")",
+            )
+        )
+        pos = found_close + 1
+
+    out = "".join(md_parts)
     return masker.unmask(out), len(replaced_links), replaced_links
 
 

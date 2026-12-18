@@ -18,6 +18,7 @@ from __future__ import annotations
 import hashlib
 import math
 import re
+import threading
 import time
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor, as_completed
@@ -25,13 +26,25 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable, List, Optional, Tuple, Union
 
-from mineru_md.llm.checkpoint import CheckpointStore, build_salt
-from mineru_md.llm.client import LLMClient
-from mineru_md.llm.presets import DEFAULT_PROVIDER, resolve_provider_settings
+from mineru_md.llm.checkpoint import CheckpointStore, build_salt, is_vietnamese_lang
+from mineru_md.llm.client import (
+    LLMAuthError,
+    LLMBudgetExceededError,
+    LLMCancelledError,
+    LLMClient,
+    LLMContextLengthError,
+)
+from mineru_md.llm.presets import (
+    DEFAULT_PROVIDER,
+    estimate_provider_cost,
+    resolve_provider_settings,
+)
 
 from .chunker import (
     DEFAULT_MAX_CHARS,
     MIN_CHUNK_CHARS,
+    _FENCE_OPEN_RE,
+    _INLINE_CODE_RE,
     _count_display_math_delimiters,
     _html_depth_delta,
     _is_closing_fence,
@@ -43,23 +56,34 @@ from .prompts import PROMPT_VERSION, build_translate_system_prompt
 
 ProgressCallback = Callable[[int, int, str], None]
 
-_FENCE_OPEN_RE = re.compile(r"^\s{0,3}(`{3,}|~{3,})(.*)$")
 _HEADING_RE = re.compile(r"^\s{0,3}#{1,6}\s+\S")
 _MD_IMG_RE = re.compile(r"!\[[^\]]*\]\(\s*(?:<([^>]+)>|((?:[^()\s]|\([^()\s]*\))+))")
+_WIKI_IMG_RE = re.compile(r"!\[\[([^\]|#]+)(?:[|#][^\]]*)?\]\]")
 _HTML_IMG_RE = re.compile(r"""<img[^>]+?\ssrc=["']([^"']+)["']""", re.IGNORECASE)
 _URL_RE = re.compile(r"https?://\S+")
-_HTML_TABLE_OPEN_RE = re.compile(r"<table(?=[\s>])[^>]*>", re.IGNORECASE)
-_HTML_TR_OPEN_RE = re.compile(r"<tr(?=[\s>])[^>]*>", re.IGNORECASE)
+_HTML_TABLE_OPEN_RE = re.compile(r"<table(?=\s|>|/|$)[^>]*>?", re.IGNORECASE)
+_HTML_TR_OPEN_RE = re.compile(r"<tr(?=\s|>|/|$)[^>]*>?", re.IGNORECASE)
 _PIPE_TABLE_ROW_RE = re.compile(r"^\s*\|.*\|\s*$")
 _PIPE_TABLE_SEP_RE = re.compile(r"^\s*\|(?:\s*:?-{1,}:?\s*\|)+\s*$")
-_INLINE_CODE_RE = re.compile(r"`+[^`]*`+")
 _UNESCAPED_DOLLAR2_RE = re.compile(r"(?<!\\)(?:\\\\)*\$\$")
-_UNESCAPED_SINGLE_DOLLAR_RE = re.compile(r"(?<!\\)(?:\\\\)*(?<!\$)\$(?!\$)")
+_UNESCAPED_SINGLE_DOLLAR_RE = re.compile(r"(?<!\\)(?<!\$)\$(?!\$)")
+_CURRENCY_DOLLAR_RE = re.compile(
+    r"(?<!\\)(?<!\$)\$\d+(?:,\d{3})*(?:\.\d+)?(?=[.,;:!?)}\]]?(?:\s+(?![+\-*/=<>\\^_])|$))"
+)
+_LEADING_YAML_FM_RE = re.compile(
+    r"\A\ufeff?---[ \t]*\r?\n(?:.*?\r?\n)?---[ \t]*(?:\r?\n)+",
+    re.DOTALL,
+)
+_CJK_CHAR_RE = re.compile(r"[\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff\uac00-\ud7af]")
 _TRUNCATED_FINISH_REASONS = frozenset(
     {"length", "max_tokens", "content_filter", "recitation", "safety"}
 )
-_TERMINAL_PUNCT_RE = re.compile(r"""(?:[.!?:;)\]}»”’"'`$>*_]|</[A-Za-z0-9]+>)\s*$""")
-_STRICT_SENTENCE_END_RE = re.compile(r"""[.!?](?:[)\]}"'»”’*_]*)\s*$""")
+_TERMINAL_PUNCT_RE = re.compile(
+    r"""(?:[.!?:;)\]}»”’"'`$>*_。！？：；》」』）】〉〕…‥．]|</[A-Za-z0-9]+>)\s*$"""
+)
+_STRICT_SENTENCE_END_RE = re.compile(
+    r"""[.!?。！？．](?:[)\]}"'»”’*_》」』）】〉〕]*)\s*$"""
+)
 _DANGLING_PUNCT_RE = re.compile(r"(?:[,(\[{\\]|\s[-–—])\s*$")
 
 _DANGLING_END_WORDS = frozenset(
@@ -148,10 +172,14 @@ class TranslateOptions:
     keep_checkpoint: bool = False
     extra_instructions: str = ""
     min_char_ratio: float = 0.55
+    max_char_ratio: float = 3.5
     max_split_depth: int = 4
     timeout: float = 300.0
     max_retries: int = 5
     dry_run: bool = False
+    max_cost_usd: Optional[float] = None
+    max_calls: Optional[int] = None
+    cancel_event: Optional[threading.Event] = None
 
 
 @dataclass(frozen=True)
@@ -200,6 +228,14 @@ class TranslateResult:
     model: str = ""
 
 
+def _split_leading_frontmatter(text: str) -> Tuple[str, str]:
+    """Separate optional leading YAML frontmatter (`---...---`) from the Markdown body."""
+    m = _LEADING_YAML_FM_RE.match(text)
+    if m:
+        return m.group(0), text[m.end() :]
+    return "", text
+
+
 def _strip_fenced_code(text: str) -> Tuple[str, bool, int]:
     """Return (text_without_fenced_code, has_unclosed_fence, closed_fence_count)."""
     lines = text.replace("\r\n", "\n").replace("\r", "\n").split("\n")
@@ -207,24 +243,28 @@ def _strip_fenced_code(text: str) -> Tuple[str, bool, int]:
     in_fence = False
     fence_char = ""
     fence_len = 0
+    fence_bq = 0
     fence_count = 0
 
     for line in lines:
         if in_fence:
-            if _is_closing_fence(line, fence_char, fence_len):
+            if _is_closing_fence(line, fence_char, fence_len, fence_bq):
                 in_fence = False
                 fence_char = ""
                 fence_len = 0
+                fence_bq = 0
                 fence_count += 1
             continue
         m = _FENCE_OPEN_RE.match(line)
         if m:
-            seq = m.group(1)
-            info = m.group(2)
+            seq = m.group("seq")
+            info = m.group("info")
+            bq_d = m.group("bq").count(">")
             if not (seq[0] == "`" and "`" in info):
                 in_fence = True
                 fence_char = seq[0]
                 fence_len = len(seq)
+                fence_bq = bq_d
                 continue
         kept.append(line)
 
@@ -232,11 +272,15 @@ def _strip_fenced_code(text: str) -> Tuple[str, bool, int]:
 
 
 def _extract_images(non_code_text: str) -> Counter:
-    """Extract multiset of image target paths from Markdown and HTML image tags."""
+    """Extract multiset of image target paths from Markdown, Obsidian wikilinks, and HTML tags."""
     counts: Counter = Counter()
     for m in _MD_IMG_RE.finditer(non_code_text):
         raw_target = m.group(1) if m.group(1) is not None else m.group(2)
         target = (raw_target or "").strip().strip('"').strip("'")
+        if target:
+            counts[target] += 1
+    for m in _WIKI_IMG_RE.finditer(non_code_text):
+        target = m.group(1).strip()
         if target:
             counts[target] += 1
     for m in _HTML_IMG_RE.finditer(non_code_text):
@@ -273,7 +317,7 @@ def _count_table_structures(non_code_text: str) -> Tuple[int, int]:
 
 
 def _count_inline_math_dollars(non_code_text: str) -> int:
-    """Count unescaped single ``$`` outside display math ``$$...$$`` and inline code spans."""
+    """Count unescaped single ``$`` outside display math ``$$...$$``, inline code, and currency."""
     in_display = False
     single_count = 0
     for line in non_code_text.split("\n"):
@@ -284,7 +328,8 @@ def _count_inline_math_dollars(non_code_text: str) -> int:
             if idx > 0:
                 in_display = not in_display
             if not in_display:
-                single_count += len(_UNESCAPED_SINGLE_DOLLAR_RE.findall(seg))
+                seg_no_currency = _CURRENCY_DOLLAR_RE.sub("", seg)
+                single_count += len(_UNESCAPED_SINGLE_DOLLAR_RE.findall(seg_no_currency))
     return single_count
 
 
@@ -308,9 +353,44 @@ def _unclosed_html_depth(non_code_text: str) -> int:
 
 def _non_code_prose_len(non_code_text: str) -> int:
     stripped = _MD_IMG_RE.sub("", non_code_text)
+    stripped = _WIKI_IMG_RE.sub("", stripped)
     stripped = _URL_RE.sub("", stripped)
     compact = re.sub(r"\s+", " ", stripped).strip()
     return len(compact)
+
+
+def _cjk_fraction(text: str) -> float:
+    compact = re.sub(r"\s+", "", text)
+    if not compact:
+        return 0.0
+    return len(_CJK_CHAR_RE.findall(compact)) / float(len(compact))
+
+
+def _detect_repetition_loop(src_non_code: str, out_non_code: str) -> Optional[str]:
+    """Detect degenerate LLM repetition loops in linear time (line- and sentence-level)."""
+    def _segments(text: str) -> Counter:
+        counts: Counter = Counter()
+        for raw in re.split(r"[\n.!?。！？]+", text):
+            seg = re.sub(r"\s+", " ", raw).strip()
+            if len(seg) < 25:
+                continue
+            if seg.startswith(("|", "#", ">", "$$", "<tr", "<td", "<th")):
+                continue
+            counts[seg.lower()] += 1
+        return counts
+
+    out_segs = _segments(out_non_code)
+    if not out_segs:
+        return None
+    src_segs = _segments(src_non_code)
+    # Compare against the source's peak repetition count so translated text that faithfully
+    # mirrors legitimately repeated source sentences never triggers a false positive.
+    max_src_repeat = max(src_segs.values(), default=0)
+    threshold = max(6, max_src_repeat * 3)
+    for seg, count in out_segs.items():
+        if count >= threshold:
+            return f"Segment repeated {count}x in output (hallucination loop): {seg[:50]!r}"
+    return None
 
 
 def _last_non_empty_line(text: str) -> str:
@@ -366,8 +446,9 @@ def validate_chunk_translation(
     finish_reason: Optional[str],
     *,
     min_char_ratio: float = 0.55,
+    max_char_ratio: float = 3.5,
 ) -> List[ChunkValidationIssue]:
-    """Check finish_reason and structural invariants to catch truncation & silent drops."""
+    """Check finish_reason and structural invariants to catch truncation, drops, & hallucinations."""
     issues: List[ChunkValidationIssue] = []
 
     norm_finish = (finish_reason or "").strip().lower()
@@ -386,19 +467,35 @@ def validate_chunk_translation(
     src_non_code, src_unclosed_fence, src_fence_count = _strip_fenced_code(src)
     out_non_code, out_unclosed_fence, out_fence_count = _strip_fenced_code(out)
 
-    # 1. Non-code character ratio guard (detects silent section drops / summarization).
+    # 1. Non-code character ratio guard (detects silent section drops & hallucination expansion).
     src_len = _non_code_prose_len(src_non_code)
     out_len = _non_code_prose_len(out_non_code)
     if src_len >= 200:
         ratio = out_len / float(src_len)
-        if ratio < min_char_ratio:
+        eff_min_ratio = min_char_ratio
+        # Faithful Latin -> CJK translations are naturally ~2.5-3.5x denser per character.
+        if _cjk_fraction(out_non_code) >= 0.30 and _cjk_fraction(src_non_code) < 0.10:
+            eff_min_ratio = min(min_char_ratio, 0.25)
+        if ratio < eff_min_ratio:
             issues.append(
                 ChunkValidationIssue(
                     "low_char_ratio",
-                    f"Output/input non-code char ratio {ratio:.2f} < {min_char_ratio:.2f} "
+                    f"Output/input non-code char ratio {ratio:.2f} < {eff_min_ratio:.2f} "
                     f"({out_len} vs {src_len} chars).",
                 )
             )
+        elif max_char_ratio > 0 and ratio > max_char_ratio:
+            issues.append(
+                ChunkValidationIssue(
+                    "hallucination_expansion",
+                    f"Output/input non-code char ratio {ratio:.2f} > {max_char_ratio:.2f} "
+                    f"({out_len} vs {src_len} chars; suspected hallucination).",
+                )
+            )
+
+    rep_reason = _detect_repetition_loop(src_non_code, out_non_code)
+    if rep_reason:
+        issues.append(ChunkValidationIssue("repetition_loop", rep_reason))
 
     # 1b. Fenced code block preservation guard.
     if src_fence_count > 0 and out_fence_count < src_fence_count:
@@ -468,16 +565,31 @@ def validate_chunk_translation(
             )
         )
 
-    # 3b. Inline math `$` balance guard (only when source itself is balanced).
+    # 3b. Inline math `$` balance & total-wipe guard (only when source itself is balanced).
     src_s1 = _count_inline_math_dollars(src_non_code)
     out_s1 = _count_inline_math_dollars(out_non_code)
-    if src_s1 > 0 and src_s1 % 2 == 0 and out_s1 % 2 != 0:
-        issues.append(
-            ChunkValidationIssue(
-                "inline_math_unbalanced",
-                f"Unbalanced inline math '$' delimiters in output (count={out_s1}).",
+    if src_s1 > 0 and src_s1 % 2 == 0:
+        if out_s1 % 2 != 0:
+            issues.append(
+                ChunkValidationIssue(
+                    "inline_math_unbalanced",
+                    f"Unbalanced inline math '$' delimiters in output (count={out_s1}).",
+                )
             )
-        )
+        elif src_s1 >= 4 and out_s1 == 0:
+            issues.append(
+                ChunkValidationIssue(
+                    "inline_math_wiped",
+                    f"All inline math '$...$' expressions were wiped ({src_s1 // 2} -> 0).",
+                )
+            )
+        elif src_s1 >= 8 and out_s1 < max(2, int(src_s1 * 0.4)):
+            issues.append(
+                ChunkValidationIssue(
+                    "inline_math_wiped",
+                    f"Inline math '$...$' expressions heavily dropped ({src_s1 // 2} -> {out_s1 // 2}).",
+                )
+            )
 
     # 4. Missing heading count guard.
     src_headings = _count_headings(src_non_code)
@@ -523,7 +635,7 @@ def _extra_instructions_hash(extra_instructions: str) -> str:
 
 
 def estimate_translation(text: str, opts: Optional[TranslateOptions] = None) -> TranslationEstimate:
-    """Estimate chunk count, tokens, USD cost, and ETA for `--dry-run` (zero API calls)."""
+    """Estimate chunk count, tokens, USD cost, and ETA for `--dry-run` (zero API calls, read-only)."""
     o = opts or TranslateOptions()
     cfg = resolve_provider_settings(
         o.provider,
@@ -541,7 +653,8 @@ def estimate_translation(text: str, opts: Optional[TranslateOptions] = None) -> 
         glossary,
         extra_instructions=o.extra_instructions,
     )
-    chunks = split_markdown_chunks(text, max_chars=o.max_chars)
+    _, body = _split_leading_frontmatter(text)
+    chunks = split_markdown_chunks(body, max_chars=o.max_chars)
     salt = build_salt(
         op="translate",
         provider=cfg.provider,
@@ -555,7 +668,7 @@ def estimate_translation(text: str, opts: Optional[TranslateOptions] = None) -> 
     cached_count = 0
     pending_chunks: List[str] = []
     if o.checkpoint_path and not o.no_resume:
-        store = CheckpointStore(o.checkpoint_path, salt=salt, auto_load=True)
+        store = CheckpointStore(o.checkpoint_path, salt=salt, auto_load=True, read_only=True)
         for ch in chunks:
             if store.has(ch):
                 cached_count += 1
@@ -568,13 +681,21 @@ def estimate_translation(text: str, opts: Optional[TranslateOptions] = None) -> 
     sys_tokens = max(1, int(math.ceil(len(system_prompt) / 3.6)))
     pending_chunk_tokens = sum(max(1, int(math.ceil(len(c) / 3.6))) for c in pending_chunks)
     est_input_tokens = pending_chunk_tokens + sys_tokens * len(pending_chunks)
-    output_multiplier = 1.25 if o.target_lang.strip().lower().startswith(("vi", "tiếng việt")) else 1.15
+    output_multiplier = 1.25 if is_vietnamese_lang(o.target_lang) else 1.15
     est_output_tokens = int(math.ceil(pending_chunk_tokens * output_multiplier))
-    est_cost = cfg.preset.estimate_cost(est_input_tokens, est_output_tokens)
+    est_cost = cfg.preset.estimate_cost(est_input_tokens, est_output_tokens, model=cfg.model)
 
     workers = max(1, cfg.workers)
     batches = math.ceil(len(pending_chunks) / float(workers)) if pending_chunks else 0
-    est_seconds = batches * 12.0
+    if batches == 0:
+        est_seconds = 0.0
+    else:
+        avg_out_per_chunk = est_output_tokens / float(len(pending_chunks))
+        sec_per_batch = min(90.0, max(3.0, avg_out_per_chunk / 80.0))
+        est_seconds = batches * sec_per_batch
+        if o.rpm and o.rpm > 0:
+            rpm_floor = len(pending_chunks) / (o.rpm / 60.0)
+            est_seconds = max(est_seconds, rpm_floor)
 
     return TranslationEstimate(
         provider=cfg.provider,
@@ -591,6 +712,111 @@ def estimate_translation(text: str, opts: Optional[TranslateOptions] = None) -> 
         estimated_seconds=est_seconds,
         glossary_fingerprint=glossary.fingerprint(),
     )
+
+
+class _RunBudgetGuard:
+    """Thread-safe cancellation + cost/call-count circuit breaker shared across workers."""
+
+    def __init__(
+        self,
+        *,
+        max_cost_usd: Optional[float] = None,
+        max_calls: Optional[int] = None,
+        cancel_event: Optional[threading.Event] = None,
+        cost_fn: Optional[Callable[[int, int], float]] = None,
+    ) -> None:
+        self.max_cost_usd = max_cost_usd
+        self.max_calls = max_calls
+        self.cancel_event = cancel_event if cancel_event is not None else threading.Event()
+        self._cost_fn = cost_fn or (lambda _p, _c: 0.0)
+        self._lock = threading.Lock()
+        self.calls_made = 0
+        self.prompt_tokens = 0
+        self.completion_tokens = 0
+        self.fatal_error: Optional[BaseException] = None
+
+    def trip(self, exc: BaseException) -> None:
+        """Record the first root-cause fatal exception and signal cancellation to all workers."""
+        with self._lock:
+            if self.fatal_error is None:
+                self.fatal_error = exc
+        self.cancel_event.set()
+
+    def before_call(self) -> None:
+        if self.cancel_event.is_set():
+            raise LLMCancelledError("Translation cancelled.")
+        with self._lock:
+            if self.cancel_event.is_set():
+                raise LLMCancelledError("Translation cancelled.")
+            if self.max_calls is not None and self.calls_made >= self.max_calls:
+                err = LLMBudgetExceededError(
+                    f"LLM max_calls budget reached ({self.calls_made}/{self.max_calls})."
+                )
+                if self.fatal_error is None:
+                    self.fatal_error = err
+                self.cancel_event.set()
+                raise err
+            if self.max_cost_usd is not None:
+                spent = self._cost_fn(self.prompt_tokens, self.completion_tokens)
+                if spent >= self.max_cost_usd:
+                    err = LLMBudgetExceededError(
+                        f"Estimated LLM cost (${spent:.4f}) reached max_cost_usd (${self.max_cost_usd:.4f})."
+                    )
+                    if self.fatal_error is None:
+                        self.fatal_error = err
+                    self.cancel_event.set()
+                    raise err
+            self.calls_made += 1
+
+    def record_usage(self, prompt_tokens: int, completion_tokens: int) -> None:
+        with self._lock:
+            self.prompt_tokens += max(0, int(prompt_tokens))
+            self.completion_tokens += max(0, int(completion_tokens))
+            if self.max_cost_usd is not None:
+                spent = self._cost_fn(self.prompt_tokens, self.completion_tokens)
+                if spent > self.max_cost_usd:
+                    err = LLMBudgetExceededError(
+                        f"Estimated LLM cost (${spent:.4f}) exceeded max_cost_usd (${self.max_cost_usd:.4f})."
+                    )
+                    if self.fatal_error is None:
+                        self.fatal_error = err
+                    self.cancel_event.set()
+                    raise err
+
+
+def _rejoin_subchunks(
+    original_chunk: str,
+    raw_subs: List[str],
+    translated_parts: List[str],
+    used_force_line_split: bool,
+) -> str:
+    """Rejoin recursively split sub-chunks without injecting spurious blank lines mid-paragraph."""
+    if not translated_parts:
+        return ""
+    if len(translated_parts) == 1:
+        return translated_parts[0]
+    if not used_force_line_split:
+        return "\n\n".join(translated_parts)
+
+    normalized = original_chunk.replace("\r\n", "\n").replace("\r", "\n")
+    out: List[str] = [translated_parts[0]]
+    cursor = 0
+    for idx in range(len(raw_subs) - 1):
+        left = raw_subs[idx]
+        right = raw_subs[idx + 1]
+        sep = "\n"
+        pos_left = normalized.find(left, cursor)
+        if pos_left != -1:
+            after_left = pos_left + len(left)
+            pos_right = normalized.find(right, after_left)
+            if pos_right != -1:
+                between = normalized[after_left:pos_right]
+                if between.count("\n") >= 2:
+                    sep = "\n\n"
+                cursor = pos_right
+        out.append(sep)
+        out.append(translated_parts[idx + 1])
+    return "".join(out)
 
 
 @dataclass
@@ -614,55 +840,96 @@ def _translate_chunk_guarded(
     *,
     chunk_label: str,
     depth: int = 0,
+    store: Optional[CheckpointStore] = None,
+    guard: Optional[_RunBudgetGuard] = None,
 ) -> Tuple[str, bool, int, List[str], int, int]:
     """Translate one chunk with truncation & silent-drop guard + recursive splitting."""
-    resp = client.chat_response(system_prompt, chunk)
+    if guard is not None and guard.cancel_event.is_set():
+        raise LLMCancelledError("Translation cancelled.")
+
+    # Reuse cached recursive sub-chunks individually so partial progress is never lost.
+    if depth > 0 and store is not None:
+        cached_sub = store.get(chunk)
+        if cached_sub is not None:
+            return cached_sub.rstrip(), True, 0, [], 0, 0
+
+    def _attempt_split(trigger_summary: str, base_pt: int, base_ct: int) -> Optional[Tuple[str, bool, int, List[str], int, int]]:
+        if depth >= opts.max_split_depth or len(chunk) <= opts.min_chunk_chars:
+            return None
+        smaller = max(min(max_chars, len(chunk)) // 2, opts.min_chunk_chars)
+        used_force_line_split = False
+        subs = split_markdown_chunks(chunk, smaller)
+        if len(subs) <= 1:
+            subs = split_markdown_chunks(chunk, smaller, force_line_split=True)
+            used_force_line_split = True
+        if len(subs) <= 1:
+            return None
+
+        parts: List[str] = []
+        all_complete = True
+        total_retries = 1
+        all_warnings: List[str] = [
+            f"{chunk_label} (depth {depth}): guard triggered [{trigger_summary}] -> split into {len(subs)} sub-chunks (~{smaller} chars)."
+        ]
+        prompt_toks_acc = base_pt
+        comp_toks_acc = base_ct
+        for sub_idx, sub in enumerate(subs, start=1):
+            sub_text, sub_ok, sub_retries, sub_warns, sub_pt, sub_ct = _translate_chunk_guarded(
+                client,
+                system_prompt,
+                sub,
+                smaller,
+                opts,
+                chunk_label=f"{chunk_label}.{sub_idx}",
+                depth=depth + 1,
+                store=store,
+                guard=guard,
+            )
+            parts.append(sub_text)
+            all_complete = all_complete and sub_ok
+            total_retries += sub_retries
+            all_warnings.extend(sub_warns)
+            prompt_toks_acc += sub_pt
+            comp_toks_acc += sub_ct
+        rejoined = _rejoin_subchunks(chunk, subs, parts, used_force_line_split)
+        return rejoined, all_complete, total_retries, all_warnings, prompt_toks_acc, comp_toks_acc
+
+    if guard is not None:
+        guard.before_call()
+
+    cancel_ev = guard.cancel_event if guard is not None else opts.cancel_event
+    try:
+        resp = client.chat_response(system_prompt, chunk, cancel_event=cancel_ev)
+    except LLMContextLengthError as exc:
+        split_res = _attempt_split(f"context_length_exceeded: {exc}", 0, 0)
+        if split_res is not None:
+            return split_res
+        raise
+
     cleaned = strip_outer_fence(resp.text).rstrip()
     prompt_toks = resp.prompt_tokens
     comp_toks = resp.completion_tokens
+
+    if guard is not None:
+        guard.record_usage(prompt_toks, comp_toks)
 
     issues = validate_chunk_translation(
         chunk,
         cleaned,
         resp.finish_reason,
         min_char_ratio=opts.min_char_ratio,
+        max_char_ratio=opts.max_char_ratio,
     )
     if not issues:
+        if depth > 0 and store is not None:
+            store.put(chunk, cleaned, index=0)
         return cleaned, True, 0, [], prompt_toks, comp_toks
 
     issue_summary = "; ".join(f"{iss.code}: {iss.detail}" for iss in issues)
 
-    # Attempt recursive split if depth & size permit.
-    if depth < opts.max_split_depth and len(chunk) > opts.min_chunk_chars:
-        smaller = max(min(max_chars, len(chunk)) // 2, opts.min_chunk_chars)
-        subs = split_markdown_chunks(chunk, smaller)
-        if len(subs) <= 1:
-            subs = split_markdown_chunks(chunk, smaller, force_line_split=True)
-
-        if len(subs) > 1:
-            parts: List[str] = []
-            all_complete = True
-            total_retries = 1
-            all_warnings: List[str] = [
-                f"{chunk_label} (depth {depth}): guard triggered [{issue_summary}] -> split into {len(subs)} sub-chunks (~{smaller} chars)."
-            ]
-            for sub_idx, sub in enumerate(subs, start=1):
-                sub_text, sub_ok, sub_retries, sub_warns, sub_pt, sub_ct = _translate_chunk_guarded(
-                    client,
-                    system_prompt,
-                    sub,
-                    smaller,
-                    opts,
-                    chunk_label=f"{chunk_label}.{sub_idx}",
-                    depth=depth + 1,
-                )
-                parts.append(sub_text)
-                all_complete = all_complete and sub_ok
-                total_retries += sub_retries
-                all_warnings.extend(sub_warns)
-                prompt_toks += sub_pt
-                comp_toks += sub_ct
-            return "\n\n".join(parts), all_complete, total_retries, all_warnings, prompt_toks, comp_toks
+    split_res = _attempt_split(issue_summary, prompt_toks, comp_toks)
+    if split_res is not None:
+        return split_res
 
     warning = (
         f"{chunk_label}: incomplete/guard failed at depth {depth} and cannot split further "
@@ -692,7 +959,7 @@ def translate_markdown(
         thinking_level=o.thinking_level,
     )
 
-    # When a caller supplies an already-configured LLMClient, reflect its model/provider in salt.
+    # When a caller supplies an already-configured LLMClient, reflect its model/provider in salt & cost.
     effective_provider = llm_client.provider if llm_client is not None else cfg.provider
     effective_model = llm_client.model if llm_client is not None else cfg.model
 
@@ -702,12 +969,13 @@ def translate_markdown(
         glossary,
         extra_instructions=o.extra_instructions,
     )
-    chunks = split_markdown_chunks(text, max_chars=o.max_chars)
+    yaml_prefix, body = _split_leading_frontmatter(text)
+    chunks = split_markdown_chunks(body, max_chars=o.max_chars)
     total_chunks = len(chunks)
 
     if total_chunks == 0:
         return TranslateResult(
-            text="",
+            text=yaml_prefix,
             chunk_count=0,
             cached_chunks=0,
             translated_chunks=0,
@@ -762,6 +1030,16 @@ def translate_markdown(
     if progress_cb is not None and cached_count > 0:
         progress_cb(completed_count, total_chunks, f"Resumed {cached_count}/{total_chunks} cached chunks")
 
+    cost_fn = lambda p_tok, c_tok: estimate_provider_cost(
+        effective_provider, p_tok, c_tok, model=effective_model
+    )
+    guard = _RunBudgetGuard(
+        max_cost_usd=o.max_cost_usd,
+        max_calls=o.max_calls,
+        cancel_event=o.cancel_event,
+        cost_fn=cost_fn,
+    )
+
     owned_client = llm_client is None
     client = llm_client
     if client is None:
@@ -777,6 +1055,7 @@ def translate_markdown(
             timeout=o.timeout,
             max_retries=o.max_retries,
             rpm=o.rpm,
+            cancel_event=guard.cancel_event,
         )
 
     translated_count = 0
@@ -791,14 +1070,20 @@ def translate_markdown(
             workers = max(1, min(cfg.workers, len(pending)))
 
             def _worker(idx: int, ch: str) -> _ChunkRunOutcome:
-                out_text, ok, retries, warns, p_tok, c_tok = _translate_chunk_guarded(
-                    client,
-                    system_prompt,
-                    ch,
-                    o.max_chars,
-                    o,
-                    chunk_label=f"chunk {idx + 1}/{total_chunks}",
-                )
+                try:
+                    out_text, ok, retries, warns, p_tok, c_tok = _translate_chunk_guarded(
+                        client,
+                        system_prompt,
+                        ch,
+                        o.max_chars,
+                        o,
+                        chunk_label=f"chunk {idx + 1}/{total_chunks}",
+                        store=store,
+                        guard=guard,
+                    )
+                except (LLMAuthError, LLMBudgetExceededError, KeyboardInterrupt) as exc:
+                    guard.trip(exc)
+                    raise
                 if ok:
                     # Persist immediately inside worker (CheckpointStore is thread-safe) so
                     # sibling completed chunks are never lost if another worker raises.
@@ -815,66 +1100,81 @@ def translate_markdown(
                 )
 
             if workers == 1:
-                for idx, ch in pending:
-                    outcome = _worker(idx, ch)
-                    results[outcome.index] = outcome.text
-                    translated_count += 1
-                    split_retries += outcome.split_retries
-                    warnings.extend(outcome.warnings)
-                    prompt_tokens += outcome.prompt_tokens
-                    completion_tokens += outcome.completion_tokens
-                    if not outcome.complete:
-                        incomplete_count += 1
-                    completed_count += 1
-                    if progress_cb is not None:
-                        status = "ok" if outcome.complete else "incomplete"
-                        progress_cb(
-                            completed_count,
-                            total_chunks,
-                            f"Translated chunk {outcome.index + 1}/{total_chunks} ({status})",
-                        )
+                try:
+                    for idx, ch in pending:
+                        outcome = _worker(idx, ch)
+                        results[outcome.index] = outcome.text
+                        translated_count += 1
+                        split_retries += outcome.split_retries
+                        warnings.extend(outcome.warnings)
+                        prompt_tokens += outcome.prompt_tokens
+                        completion_tokens += outcome.completion_tokens
+                        if not outcome.complete:
+                            incomplete_count += 1
+                        completed_count += 1
+                        if progress_cb is not None:
+                            status = "ok" if outcome.complete else "incomplete"
+                            progress_cb(
+                                completed_count,
+                                total_chunks,
+                                f"Translated chunk {outcome.index + 1}/{total_chunks} ({status})",
+                            )
+                except BaseException:
+                    guard.cancel_event.set()
+                    raise
             else:
-                with ThreadPoolExecutor(max_workers=workers) as executor:
-                    futures = {
-                        executor.submit(_worker, idx, ch): idx for idx, ch in pending
-                    }
-                    try:
-                        for fut in as_completed(futures):
-                            outcome = fut.result()
-                            results[outcome.index] = outcome.text
-                            translated_count += 1
-                            split_retries += outcome.split_retries
-                            warnings.extend(outcome.warnings)
-                            prompt_tokens += outcome.prompt_tokens
-                            completion_tokens += outcome.completion_tokens
-                            if not outcome.complete:
-                                incomplete_count += 1
-                            completed_count += 1
-                            if progress_cb is not None:
-                                status = "ok" if outcome.complete else "incomplete"
-                                progress_cb(
-                                    completed_count,
-                                    total_chunks,
-                                    f"Translated chunk {outcome.index + 1}/{total_chunks} ({status})",
-                                )
-                    except BaseException:
-                        for pending_fut in futures:
-                            pending_fut.cancel()
-                        raise
+                executor = ThreadPoolExecutor(max_workers=workers)
+                aborted = False
+                futures = {
+                    executor.submit(_worker, idx, ch): idx for idx, ch in pending
+                }
+                try:
+                    for fut in as_completed(futures):
+                        outcome = fut.result()
+                        results[outcome.index] = outcome.text
+                        translated_count += 1
+                        split_retries += outcome.split_retries
+                        warnings.extend(outcome.warnings)
+                        prompt_tokens += outcome.prompt_tokens
+                        completion_tokens += outcome.completion_tokens
+                        if not outcome.complete:
+                            incomplete_count += 1
+                        completed_count += 1
+                        if progress_cb is not None:
+                            status = "ok" if outcome.complete else "incomplete"
+                            progress_cb(
+                                completed_count,
+                                total_chunks,
+                                f"Translated chunk {outcome.index + 1}/{total_chunks} ({status})",
+                            )
+                except BaseException as exc:
+                    aborted = True
+                    guard.cancel_event.set()
+                    for pending_fut in futures:
+                        pending_fut.cancel()
+                    if isinstance(exc, LLMCancelledError) and guard.fatal_error is not None:
+                        raise guard.fatal_error from None
+                    raise
+                finally:
+                    # Do NOT block up to 300s waiting for in-flight threads on fatal abort/interrupt.
+                    executor.shutdown(wait=not aborted, cancel_futures=aborted)
     finally:
         if owned_client and client is not None:
             client.close()
 
     ordered_parts = [part if part is not None else "" for part in results]
-    final_text = "\n\n".join(ordered_parts)
-    if final_text and not final_text.endswith("\n"):
-        final_text += "\n"
+    body_text = "\n\n".join(ordered_parts)
+    if body_text and not body_text.endswith("\n"):
+        body_text += "\n"
+    final_text = f"{yaml_prefix}{body_text}"
 
     # Only remove checkpoint file when every single chunk completed cleanly.
     if incomplete_count == 0 and not o.keep_checkpoint:
         store.cleanup()
 
-    est_cost = cfg.preset.estimate_cost(prompt_tokens, completion_tokens)
+    est_cost = estimate_provider_cost(
+        effective_provider, prompt_tokens, completion_tokens, model=effective_model
+    )
     return TranslateResult(
         text=final_text,
         chunk_count=total_chunks,

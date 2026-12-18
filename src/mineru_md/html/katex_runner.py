@@ -14,6 +14,7 @@ import re
 import shutil
 import subprocess
 import tempfile
+import warnings
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal, Optional, Sequence
@@ -343,6 +344,11 @@ def resolve_js_runtime(preferred: Optional[str] = None) -> JsRuntime:
     )
 
 
+def _is_inside_obsidian(path: Path) -> bool:
+    """Return True if any path component is an Obsidian ``.obsidian`` directory."""
+    return any(part.lower() == ".obsidian" for part in path.parts)
+
+
 def get_katex_cache_dir(override: Optional[Path | str] = None) -> Path:
     """Return the external KaTeX cache directory (never inside an Obsidian vault).
 
@@ -350,20 +356,78 @@ def get_katex_cache_dir(override: Optional[Path | str] = None) -> Path:
     - Windows: ``%LOCALAPPDATA%\\mineru-pdf-markdown\\katex``
     - POSIX: ``$XDG_CACHE_HOME/mineru-pdf-markdown/katex`` (or ``~/.cache/...``)
     """
+    resolved: Path
     if override is not None and str(override).strip():
-        return Path(str(override).strip()).expanduser().resolve()
-
-    env_override = os.environ.get("MINERU_KATEX_DIR")
-    if env_override and env_override.strip():
-        return Path(env_override.strip()).expanduser().resolve()
-
-    if os.name == "nt":
-        local_app_data = os.environ.get("LOCALAPPDATA")
-        base = Path(local_app_data) if local_app_data else (Path.home() / "AppData" / "Local")
+        resolved = Path(str(override).strip()).expanduser().resolve()
     else:
-        xdg_cache = os.environ.get("XDG_CACHE_HOME")
-        base = Path(xdg_cache) if xdg_cache else (Path.home() / ".cache")
-    return base / "mineru-pdf-markdown" / "katex"
+        env_override = os.environ.get("MINERU_KATEX_DIR")
+        if env_override and env_override.strip():
+            resolved = Path(env_override.strip()).expanduser().resolve()
+        else:
+            if os.name == "nt":
+                local_app_data = os.environ.get("LOCALAPPDATA")
+                base = Path(local_app_data) if local_app_data else (Path.home() / "AppData" / "Local")
+            else:
+                xdg_cache = os.environ.get("XDG_CACHE_HOME")
+                base = Path(xdg_cache) if xdg_cache else (Path.home() / ".cache")
+            resolved = base / "mineru-pdf-markdown" / "katex"
+
+    if _is_inside_obsidian(resolved):
+        warnings.warn(
+            f"MINERU_KATEX_DIR '{resolved}' points inside an Obsidian '.obsidian' directory; "
+            "KaTeX cache should live outside vaults to avoid node_modules pollution.",
+            RuntimeWarning,
+            stacklevel=2,
+        )
+    return resolved
+
+
+_WIN_CMD_META_RE = re.compile(r"[&^|<>()%!]")
+
+
+def _win_cmd_quote(arg: str) -> str:
+    """Safely double-quote an argument for ``cmd.exe /d /s /c``."""
+    safe = arg.replace('"', "").replace("%", "%%")
+    return f'"{safe}"'
+
+
+def _build_npm_install_cmd(rt: JsRuntime, target: Path) -> list[str] | str:
+    """Build the subprocess command to install ``katex`` into ``target``.
+
+    On Windows, prefers running ``node.exe npm-cli.js`` directly when present to
+    bypass ``cmd.exe``, or quotes ``cmd.exe`` metacharacters (``&``, ``^``, etc.)
+    when invoking ``npm.cmd`` / ``npm.bat``.
+    """
+    assert rt.npm_executable is not None
+    if os.name == "nt" and rt.npm_executable.suffix.lower() in (".cmd", ".bat"):
+        npm_cli_js = rt.executable.parent / "node_modules" / "npm" / "bin" / "npm-cli.js"
+        if npm_cli_js.is_file():
+            return [
+                str(rt.executable),
+                str(npm_cli_js),
+                "install",
+                "--prefix",
+                str(target),
+                "--no-audit",
+                "--no-fund",
+                "katex",
+            ]
+        npm_s = str(rt.npm_executable)
+        tgt_s = str(target)
+        if _WIN_CMD_META_RE.search(npm_s) or _WIN_CMD_META_RE.search(tgt_s):
+            return (
+                f'cmd.exe /d /s /c "{_win_cmd_quote(npm_s)} install '
+                f'--prefix {_win_cmd_quote(tgt_s)} --no-audit --no-fund katex"'
+            )
+    return [
+        str(rt.npm_executable),
+        "install",
+        "--prefix",
+        str(target),
+        "--no-audit",
+        "--no-fund",
+        "katex",
+    ]
 
 
 def is_katex_installed(cache_dir: Optional[Path] = None) -> bool:
@@ -385,6 +449,11 @@ def ensure_katex(
     is never created inside a vault or document directory.
     """
     target = Path(cache_dir) if cache_dir is not None else get_katex_cache_dir()
+    if _is_inside_obsidian(target.resolve()):
+        raise ValueError(
+            f"Refusing to install/use KaTeX cache inside an Obsidian '.obsidian' directory: '{target}'. "
+            "Set MINERU_KATEX_DIR to an external directory outside the vault."
+        )
     if is_katex_installed(target):
         return target
 
@@ -416,15 +485,7 @@ def ensure_katex(
     env["PATH"] = f"{rt.executable.parent}{os.pathsep}{env.get('PATH', '')}"
 
     if rt.kind == "node" and rt.npm_executable is not None:
-        cmd = [
-            str(rt.npm_executable),
-            "install",
-            "--prefix",
-            str(target),
-            "--no-audit",
-            "--no-fund",
-            "katex",
-        ]
+        cmd: list[str] | str = _build_npm_install_cmd(rt, target)
     elif rt.kind == "fnm-exec":
         cmd = [
             str(rt.executable),
@@ -502,30 +563,20 @@ def _count_preceding_backslashes(text: str, pos: int) -> int:
     return count
 
 
-def extract_latex_tag(latex: str) -> tuple[str, Optional[str]]:
-    """Pre-extract ``\\tag{...}`` (or ``\\tag*{...}``) from a display LaTeX expression.
+_TAG_WRAPPER_CMD_RE = re.compile(
+    r"\\(?:text(?:rm|bf|it|tt|sf|normal|up)?|math(?:rm|bf|it|sf|tt|normal)|"
+    r"operatorname|mbox|hbox)\s*\{"
+)
 
-    Ignores escaped ``\\\\tag{...}`` (odd number of preceding backslashes).
-    Returns ``(cleaned_latex, tag_text)`` where outer parentheses around ``tag_text``
-    are stripped so HTML CSS Grid ``.eq-num`` can consistently format ``(tag_text)``.
-    """
-    match: Optional[re.Match[str]] = None
-    for cand in re.finditer(r"\\tag\*?\s*\{", latex):
-        if _count_preceding_backslashes(latex, cand.start()) % 2 == 0:
-            match = cand
-            break
 
-    if match is None:
-        return latex.strip(), None
-
-    start = match.start()
-    brace_start = match.end() - 1
+def _find_matching_brace(text: str, brace_start: int) -> int:
+    """Return index of the matching ``}`` for ``text[brace_start] == '{'``, or ``-1``."""
     depth = 0
-    end_idx = -1
     i = brace_start
-    while i < len(latex):
-        ch = latex[i]
-        if ch == "\\" and i + 1 < len(latex):
+    n = len(text)
+    while i < n:
+        ch = text[i]
+        if ch == "\\" and i + 1 < n:
             i += 2
             continue
         if ch == "{":
@@ -533,21 +584,76 @@ def extract_latex_tag(latex: str) -> tuple[str, Optional[str]]:
         elif ch == "}":
             depth -= 1
             if depth == 0:
-                end_idx = i
-                break
+                return i
         i += 1
+    return -1
 
-    if end_idx == -1:
+
+def _clean_latex_tag_text(raw_tag: str) -> str:
+    """Normalize LaTeX formatting inside ``\\tag{...}`` (e.g. ``\\text{A}.1`` -> ``A.1``)."""
+    s = raw_tag.strip()
+    # Unwrap nested LaTeX text/font commands such as \text{A}, \mathrm{C}, \textbf{8.1}
+    for _ in range(8):
+        m = _TAG_WRAPPER_CMD_RE.search(s)
+        if not m:
+            break
+        brace_start = m.end() - 1
+        end_idx = _find_matching_brace(s, brace_start)
+        if end_idx == -1:
+            break
+        inner = s[brace_start + 1 : end_idx]
+        s = s[: m.start()] + inner + s[end_idx + 1 :]
+
+    # Normalize LaTeX spacing macros and escaped punctuation
+    s = re.sub(r"\\(?:qquad|quad)\b", " ", s)
+    s = s.replace(r"\!", "")
+    s = re.sub(r"\\[,;: ]", " ", s)
+    s = re.sub(r"\\([_#%&$])", r"\1", s)
+    s = s.replace(r"\{", "{").replace(r"\}", "}")
+    # Drop remaining bare grouping braces
+    s = s.replace("{", "").replace("}", "")
+    s = re.sub(r"\s+", " ", s).strip()
+
+    if s.startswith("(") and s.endswith(")") and len(s) > 2:
+        inner = s[1:-1].strip()
+        if inner:
+            s = inner
+    return s
+
+
+def extract_latex_tag(latex: str) -> tuple[str, Optional[str]]:
+    """Pre-extract a single ``\\tag{...}`` (or ``\\tag*{...}``) from a display LaTeX expression.
+
+    - Ignores escaped ``\\\\tag{...}`` (odd number of preceding backslashes).
+    - Preserves expressions with multiple ``\\tag{...}`` (e.g. multi-line ``align`` blocks)
+      untouched so KaTeX renders per-row tags natively without double-numbering.
+    - Strips LaTeX text wrappers inside ``\\tag{\\text{A}.1}`` so raw LaTeX never leaks
+      into HTML ``.eq-num``.
+    - Strips outer parentheses around ``tag_text`` so CSS Grid ``.eq-num`` formats ``(tag_text)``.
+    """
+    spans: list[tuple[int, int, str]] = []
+    for cand in re.finditer(r"\\tag\*?\s*\{", latex):
+        if _count_preceding_backslashes(latex, cand.start()) % 2 != 0:
+            continue
+        brace_start = cand.end() - 1
+        end_idx = _find_matching_brace(latex, brace_start)
+        if end_idx == -1:
+            return latex.strip(), None
+        raw_tag = latex[brace_start + 1 : end_idx].strip()
+        spans.append((cand.start(), end_idx, raw_tag))
+
+    if not spans:
         return latex.strip(), None
 
-    raw_tag = latex[brace_start + 1 : end_idx].strip()
-    if raw_tag.startswith("(") and raw_tag.endswith(")") and len(raw_tag) > 2:
-        inner = raw_tag[1:-1].strip()
-        if inner:
-            raw_tag = inner
+    # Multiple \tag{...} (e.g. \begin{align} ... \tag{1.1} \\ ... \tag{1.2} \end{align}):
+    # keep intact for KaTeX native per-row numbering to avoid double-numbering.
+    if len(spans) > 1:
+        return latex.strip(), None
 
+    start, end_idx, raw_tag = spans[0]
+    cleaned_tag = _clean_latex_tag_text(raw_tag)
     cleaned = (latex[:start] + " " + latex[end_idx + 1 :]).strip()
-    return cleaned, (raw_tag or None)
+    return cleaned, (cleaned_tag or None)
 
 
 def check_js_syntax(

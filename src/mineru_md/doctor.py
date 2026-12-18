@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import importlib
+import importlib.metadata
 import os
 import platform
+import re
 import shutil
 import subprocess
 import sys
@@ -29,7 +31,15 @@ from mineru_md.logging_utils import get_console
 
 MIN_RECOMMENDED_VRAM_MIB = 8192  # 8 GB
 
-CORE_DEPENDENCIES: List[Tuple[str, str]] = [
+_DIST_IMPORT_MAP: Dict[str, str] = {
+    "python-dotenv": "dotenv",
+    "pillow": "PIL",
+    "beautifulsoup4": "bs4",
+    "markdown-it-py": "markdown_it",
+    "pyyaml": "yaml",
+}
+
+_FALLBACK_CORE_DEPENDENCIES: Tuple[Tuple[str, str], ...] = (
     ("httpx", "httpx"),
     ("pypdf", "pypdf"),
     ("python-dotenv", "dotenv"),
@@ -38,7 +48,42 @@ CORE_DEPENDENCIES: List[Tuple[str, str]] = [
     ("markdown-it-py", "markdown_it"),
     ("PyYAML", "yaml"),
     ("rich", "rich"),
-]
+)
+
+
+def _discover_core_dependencies() -> List[Tuple[str, str]]:
+    """Derive core dependencies from package metadata with a safe static fallback."""
+    try:
+        reqs = importlib.metadata.requires("mineru-pdf-markdown") or []
+    except importlib.metadata.PackageNotFoundError:
+        return list(_FALLBACK_CORE_DEPENDENCIES)
+
+    deps: List[Tuple[str, str]] = []
+    seen: set[str] = set()
+    for raw in reqs:
+        if "extra ==" in raw or "extra==" in raw:
+            continue
+        # Respect python_version < '3.11' marker on Python 3.11+
+        if ";" in raw:
+            req_part, marker = raw.split(";", 1)
+            if "python_version" in marker and "<" in marker and "3.11" in marker and sys.version_info >= (3, 11):
+                continue
+        else:
+            req_part = raw
+        m = re.match(r"^\s*([A-Za-z0-9._-]+)", req_part)
+        if not m:
+            continue
+        dist_name = m.group(1)
+        key = dist_name.lower()
+        if key in seen:
+            continue
+        seen.add(key)
+        import_name = _DIST_IMPORT_MAP.get(key, dist_name.replace("-", "_"))
+        deps.append((dist_name, import_name))
+    return deps or list(_FALLBACK_CORE_DEPENDENCIES)
+
+
+CORE_DEPENDENCIES: List[Tuple[str, str]] = _discover_core_dependencies()
 
 
 @dataclass
@@ -201,7 +246,7 @@ def _check_python_and_venv() -> DiagnosticCheck:
     else:
         status = "warn"
         notes.append("no active virtualenv")
-        suggestion = "Use an isolated venv: uv venv && uv pip install -e .[dev]"
+        suggestion = "Use an isolated venv: uv sync --extra dev --extra modal"
     if sys.version_info >= (3, 13):
         notes.append("Note: local mineru ML wheels may prefer Python 3.11-3.12")
     return DiagnosticCheck(
@@ -231,7 +276,7 @@ def _check_dependencies() -> DiagnosticCheck:
             status="error",
             summary=f"Missing core packages: {', '.join(missing)}",
             details={"present": present, "missing": missing},
-            suggestion="Install dependencies: pip install -e . (or uv pip install -e .)",
+            suggestion="Install dependencies: uv sync --extra dev (or pip install -e .)",
         )
     return DiagnosticCheck(
         name="core-deps",
@@ -333,7 +378,7 @@ def _check_gpu() -> DiagnosticCheck:
             name="gpu-vram",
             category="Hardware",
             status="info",
-            summary="No NVIDIA GPU detected via nvidia-smi (Cloud API / Colab recommended for Stage 1)",
+            summary="No NVIDIA GPU detected via nvidia-smi (Modal L4 / Cloud API / Colab recommended for Stage 1)",
             details={},
         )
     vram_mib = gpu["vram_mib"]
@@ -347,7 +392,7 @@ def _check_gpu() -> DiagnosticCheck:
                 f"— below 8 GB recommended for local MinerU VLM"
             ),
             details=gpu,
-            suggestion="Use MinerU Cloud API (--backend cloud) or Colab GPU (--backend colab) for Stage 1.",
+            suggestion="Use Modal Serverless L4 (--backend modal), MinerU Cloud API (--backend cloud), or Colab GPU (--backend colab) for Stage 1.",
         )
     return DiagnosticCheck(
         name="gpu-vram",
@@ -374,7 +419,7 @@ def _check_local_mineru() -> DiagnosticCheck:
         name="local-mineru",
         category="Stage 1",
         status="info",
-        summary="Local 'mineru' / 'mineru-kit' CLI not installed (optional; Cloud API & Colab work without it)",
+        summary="Local 'mineru' / 'mineru-kit' CLI not installed (optional; Modal L4, Cloud API & Colab work without it)",
         details={"mineru_kit": None, "mineru": None},
     )
 
@@ -450,19 +495,27 @@ def _check_cloud_clis() -> DiagnosticCheck:
 def _check_modal(config: AppConfig) -> DiagnosticCheck:
     from mineru_md.extract.modal_backend import check_modal_status
 
+    eff_profile = (config.modal.profile or "").strip() or None
+    use_toml_profile = bool(eff_profile and eff_profile.lower() != "env")
     st = check_modal_status(
-        token_id=config.modal.token_id or None,
-        token_secret=config.modal.token_secret or None,
+        token_id=None if use_toml_profile else (config.modal.token_id or None),
+        token_secret=None if use_toml_profile else (config.modal.token_secret or None),
         app_name=config.modal.app_name,
         function_name=config.modal.function_name,
         check_deployed=False,
+        profile=eff_profile,
     )
     auth_ok = bool(st.has_token_id and st.has_token_secret)
     sdk_ver = st.sdk_version or "installed"
+    available_profiles = list(getattr(st, "available_profiles", []) or [])
+    active_profile = getattr(st, "profile", None)
+    profiles_note = f"; profiles=[{', '.join(available_profiles)}]" if available_profiles else ""
     details: Dict[str, Any] = {
         "sdk_installed": bool(st.sdk_installed),
         "sdk_version": st.sdk_version,
         "auth_source": st.auth_source,
+        "profile": active_profile,
+        "available_profiles": available_profiles,
         "has_token_id": bool(st.has_token_id),
         "has_token_secret": bool(st.has_token_secret),
         "authenticated": auth_ok,
@@ -475,24 +528,29 @@ def _check_modal(config: AppConfig) -> DiagnosticCheck:
             name="modal",
             category="Modal/GPU",
             status="warn" if config.mineru.backend == "modal" else "info",
-            summary=f"modal Python SDK not installed ({auth_note}; optional fast parallel L4 GPU)",
+            summary=f"modal Python SDK not installed ({auth_note}{profiles_note}; optional fast parallel L4 GPU)",
             details=details,
             suggestion="Install Modal SDK: uv sync --extra modal (then run 'mineru-md modal deploy').",
         )
     if not auth_ok:
+        detail_msg = (
+            st.detail
+            if st.detail and st.auth_source.startswith("modal.toml:")
+            else f"modal {sdk_ver} installed; auth not configured (no MODAL_TOKEN_ID/SECRET or ~/.modal.toml){profiles_note}"
+        )
         return DiagnosticCheck(
             name="modal",
             category="Modal/GPU",
             status="warn" if config.mineru.backend == "modal" else "info",
-            summary=f"modal {sdk_ver} installed; auth not configured (no MODAL_TOKEN_ID/SECRET or ~/.modal.toml)",
+            summary=detail_msg,
             details=details,
-            suggestion="Set MODAL_TOKEN_ID and MODAL_TOKEN_SECRET in .env (or run 'modal token set').",
+            suggestion="Set MODAL_TOKEN_ID and MODAL_TOKEN_SECRET in .env (or run 'modal token set --profile <name>').",
         )
     return DiagnosticCheck(
         name="modal",
         category="Modal/GPU",
         status="ok",
-        summary=f"modal {sdk_ver} installed; auth={st.auth_source} (app={config.modal.app_name})",
+        summary=f"modal {sdk_ver} installed; auth={st.auth_source} (app={config.modal.app_name}){profiles_note}",
         details=details,
     )
 
@@ -514,10 +572,12 @@ def _check_api_keys(config: AppConfig) -> DiagnosticCheck:
     missing_core = []
     if not keys_status["MINERU_API_KEY"] and config.mineru.backend == "cloud":
         missing_core.append("MINERU_API_KEY")
+    from mineru_md.extract.modal_backend import _modal_toml_path
+
     if (
         config.mineru.backend == "modal"
         and not (keys_status["MODAL_TOKEN_ID"] and keys_status["MODAL_TOKEN_SECRET"])
-        and not (Path.home() / ".modal.toml").is_file()
+        and not _modal_toml_path().is_file()
     ):
         missing_core.append("MODAL_TOKEN_ID/MODAL_TOKEN_SECRET")
     if not any(
@@ -554,17 +614,18 @@ def _check_api_keys(config: AppConfig) -> DiagnosticCheck:
 
 
 def _check_network_connectivity(config: AppConfig) -> DiagnosticCheck:
+    from mineru_md.llm.presets import PROVIDER_PRESETS
+
     targets = [
         ("MinerU", config.mineru.base_url),
     ]
     provider_urls = {
-        "deepseek": "https://api.deepseek.com/v1",
-        "gemini": "https://generativelanguage.googleapis.com/v1beta/openai",
-        "gemini-lite": "https://generativelanguage.googleapis.com/v1beta/openai",
-        "qwen": "https://dashscope-intl.aliyuncs.com/compatible-mode/v1",
-        "glm": "https://open.bigmodel.cn/api/paas/v4",
+        name: preset.base_url
+        for name, preset in PROVIDER_PRESETS.items()
+        if preset.base_url
     }
-    llm_url = config.llm.base_url or provider_urls.get(config.llm.provider) or config.llm.openai_base_url
+    _, resolved_base, _ = config.resolve_llm_endpoint(config.llm.provider)
+    llm_url = resolved_base or provider_urls.get(config.llm.provider) or config.llm.openai_base_url
     if llm_url:
         targets.append((f"LLM ({config.llm.provider})", llm_url))
 

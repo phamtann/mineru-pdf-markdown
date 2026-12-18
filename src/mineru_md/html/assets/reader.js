@@ -92,13 +92,22 @@
   var tocSearch = document.getElementById('toc-search');
   var tocLinks = Array.prototype.slice.call(document.querySelectorAll('.toc-link'));
 
+  function normalizeVi(str) {
+    return (str || '')
+      .replace(/\u0111/g, 'd')
+      .replace(/\u0110/g, 'D')
+      .normalize('NFD')
+      .replace(/[\u0300-\u036f]/g, '')
+      .toLowerCase();
+  }
+
   if (tocSearch) {
     tocSearch.addEventListener('input', function () {
-      var q = tocSearch.value.trim().toLowerCase();
+      var q = normalizeVi(tocSearch.value.trim());
       tocLinks.forEach(function (link) {
         var li = link.parentElement;
         if (!li) return;
-        var match = !q || link.textContent.toLowerCase().indexOf(q) !== -1;
+        var match = !q || normalizeVi(link.textContent).indexOf(q) !== -1;
         li.style.display = match ? '' : 'none';
       });
     });
@@ -195,6 +204,17 @@
   var lbClose = document.getElementById('lightbox-close');
   var lastTrigger = null;
 
+  function cloneWithoutIds(el) {
+    var clone = el.cloneNode(true);
+    if (clone.removeAttribute) clone.removeAttribute('id');
+    if (clone.querySelectorAll) {
+      clone.querySelectorAll('[id]').forEach(function (node) {
+        node.removeAttribute('id');
+      });
+    }
+    return clone.innerHTML;
+  }
+
   function openLightbox(imgEl) {
     if (!lightbox || !lbImg) return;
     lastTrigger = imgEl;
@@ -206,9 +226,9 @@
       var panel = imgEl.closest('.fig-panel');
       var sub = panel ? panel.querySelector('.fig-sublabel') : null;
       if (figcap) {
-        lbCap.innerHTML = figcap.innerHTML + (sub ? ' — ' + sub.innerHTML : '');
+        lbCap.innerHTML = cloneWithoutIds(figcap) + (sub ? ' \u2014 ' + cloneWithoutIds(sub) : '');
       } else if (sub) {
-        lbCap.innerHTML = sub.innerHTML;
+        lbCap.innerHTML = cloneWithoutIds(sub);
       } else {
         lbCap.textContent = imgEl.getAttribute('alt') || '';
       }
@@ -296,4 +316,24 @@
     try { document.execCommand('copy'); onDone(); } catch (_) {}
     document.body.removeChild(ta);
   }
+
+  // ------------------------------------------------------------------
+  // 6. Print Helper: Auto-expand collapsible <details class="callout">
+  // ------------------------------------------------------------------
+  var printExpandedDetails = [];
+  window.addEventListener('beforeprint', function () {
+    printExpandedDetails = [];
+    document.querySelectorAll('details.callout').forEach(function (det) {
+      if (!det.open) {
+        det.open = true;
+        printExpandedDetails.push(det);
+      }
+    });
+  });
+  window.addEventListener('afterprint', function () {
+    printExpandedDetails.forEach(function (det) {
+      det.open = false;
+    });
+    printExpandedDetails = [];
+  });
 })();

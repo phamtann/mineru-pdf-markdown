@@ -34,19 +34,85 @@ _LATEX_BRACE_CMDS = (
     "tag|operatorname|begin|end|color|boldsymbol|pmb|left|right"
 )
 
-# Environments inside which `\tag{...}` MUST NOT remain (breaks MathJax/KaTeX).
-_TAG_FORBIDDEN_ENVS = ("aligned", "cases", "array", "alignedat", "split")
+# All 21 KaTeX/Gate-1 environments inside which `\tag{...}` MUST NOT remain.
+# Kept strictly in sync with `src/mineru_md/verify/md_gate.py:_BANNED_TAG_ENVS`.
+_TAG_FORBIDDEN_ENVS = (
+    "aligned",
+    "cases",
+    "dcases",
+    "rcases",
+    "drcases",
+    "array",
+    "align*",
+    "gathered",
+    "split",
+    "alignedat",
+    "matrix",
+    "pmatrix",
+    "bmatrix",
+    "Bmatrix",
+    "vmatrix",
+    "Vmatrix",
+    "smallmatrix",
+    "subarray",
+    "CD",
+    "gather*",
+    "equation*",
+)
 
-# Common SI / VLSI units for prose & math normalization.
-_METRIC_UNIT_CHARS = r"(?:m|A|F|s|V|W|H|Hz|Ω|\\Omega)"
+# Case-sensitive uppercase currency scale/code suffixes (`$10M`, `$5B`, `$50K`, `$1T`, `$100 USD`).
+_CURRENCY_SCALE_CS_RE = re.compile(r"^\s*(?:USD\b|EUR\b|GBP\b|[MBKT]\b)")
 
-# Vietnamese & English words that strongly indicate currency after `$123`.
+# Vietnamese & English words or `/unit-word` that strongly indicate currency after `$123`.
 _CURRENCY_FOLLOW_RE = re.compile(
-    r"^\s*(?:triệu|tỷ|tỉ|nghìn|ngàn|đô(?:\s+la)?|USD|M\b|B\b|K\b|T\b|"
-    r"million\b|billion\b|thousand\b|trillion\b|/|mỗi\b|trên\b|một\b|"
+    r"^\s*(?:triệu|tỷ|tỉ|nghìn|ngàn|đô(?:\s+la)?|"
+    r"million\b|billion\b|thousand\b|trillion\b|dollars?\b|cents?\b|"
+    r"/[A-Za-zÀ-ỹ]{2,}|per\b|each\b|mỗi\b|trên\b|một\b|"
     r"đến\b|tới\b|và\b|hoặc\b|hay\b|còn\b|nhưng\b|cho\b|với\b|trong\b|"
     r"khi\b|từ\b|nếu\b|vào\b|ra\b|lên\b|xuống\b|hơn\b|ít\b|nhiều\b)",
     re.IGNORECASE,
+)
+
+# Known HTML tags that can NEVER appear inside valid inline LaTeX math (`$...$`).
+_HTML_TAG_RE = re.compile(
+    r"</?(?:table|thead|tbody|tfoot|tr|td|th|caption|div|span|p|br|hr|"
+    r"b|strong|i|em|u|s|a|img|code|pre|ul|ol|li|sup|sub|font|mark|h[1-6])\b[^>]*>",
+    re.IGNORECASE,
+)
+
+# Common English prose stopwords/connectors that indicate prose between a currency `$100`
+# and a later inline math `$f = 2$` on the same line.
+_ENGLISH_PROSE_STOPWORDS = frozenset(
+    {
+        "and", "or", "to", "for", "at", "in", "on", "of", "by", "from", "with",
+        "per", "each", "is", "are", "was", "were", "be", "been", "has", "have",
+        "had", "will", "would", "can", "could", "may", "might", "should", "must",
+        "the", "an", "if", "when", "while", "where", "that", "which", "who",
+        "than", "more", "less", "about", "around", "only", "but", "as", "so",
+        "not", "no", "into", "onto", "over", "under", "between", "through",
+        "runs", "run", "costs", "cost", "pays", "pay", "price", "prices",
+        "chip", "chips", "wafer", "wafers", "unit", "units", "die", "dies",
+        "year", "years", "month", "months", "day", "days", "hour", "hours",
+        "million", "billion", "thousand", "trillion", "dollar", "dollars",
+        "cent", "cents", "usd", "eur",
+    }
+)
+
+# Multi-letter identifiers/functions/units that legitimately appear inside `$...$` math.
+_MATH_IDENT_ALLOWLIST = frozenset(
+    {
+        "sin", "cos", "tan", "cot", "sec", "csc", "sinh", "cosh", "tanh",
+        "arcsin", "arccos", "arctan", "log", "ln", "lg", "exp", "min", "max",
+        "arg", "det", "dim", "gcd", "lcm", "deg", "lim", "inf", "sup", "mod",
+        "sgn", "ker", "hom", "tr", "diag", "rank", "span", "eff", "avg", "rms",
+        "tot", "eq", "th", "ox", "on", "off", "in", "out", "clk", "setup", "hold",
+        "pd", "cd", "pdq", "pcq", "cdq", "ccq", "rc", "lc", "rl", "mos", "cmos",
+        "vdd", "vss", "gnd", "mtbf",
+        "ps", "ns", "us", "ms", "fs", "nm", "um", "mm", "cm", "km",
+        "hz", "khz", "mhz", "ghz", "thz", "mv", "kv", "uv", "ma", "ua", "na", "pa",
+        "mw", "uw", "nw", "kw", "ff", "pf", "nf", "uf", "mf", "db", "dbm", "ppm",
+        "bps", "kbps", "mbps", "gbps", "tbps", "ohm", "kohm", "mohm",
+    }
 )
 
 # Vietnamese accented character detector (prose, never math).
@@ -90,7 +156,7 @@ def move_tag_outside_environments(display_body: str) -> Tuple[str, int]:
         body,
     )
 
-    env_alt = "|".join(_TAG_FORBIDDEN_ENVS)
+    env_alt = "|".join(re.escape(e) for e in _TAG_FORBIDDEN_ENVS)
     end_matches = list(re.finditer(rf"\\end\{{(?:{env_alt})\}}", body))
     if not end_matches:
         return body, 0
@@ -186,7 +252,9 @@ def _mask_text_commands(math_body: str) -> Tuple[str, List[Tuple[str, str]]]:
     """Temporarily replace `\\text{...}` / `\\mathrm{...}` bodies while trimming inner whitespace."""
     saved: List[Tuple[str, str]] = []
     out: List[str] = []
-    cmd_re = re.compile(r"\\(text|textrm|textbf|textit|mathrm|operatorname)\s*\{")
+    cmd_re = re.compile(
+        r"\\(text|textrm|textbf|textit|texttt|textsf|mathrm|operatorname|mbox)\s*\{"
+    )
     i = 0
     while i < len(math_body):
         m = cmd_re.search(math_body, i)
@@ -228,12 +296,20 @@ def _collapse_alnum_script_group(match: re.Match[str]) -> str:
     return f"{op}{{{inner}}}"
 
 
-def clean_math_expression(expr: str, *, is_display: bool = False) -> Tuple[str, int]:
+def clean_math_expression(
+    expr: str,
+    *,
+    is_display: bool = False,
+    _move_tags: bool = True,
+) -> Tuple[str, int]:
     """Normalize OCR spacing, chemical/unit formulas, and `\\tag` inside a single math expression."""
     changes = 0
     cur = expr
+    if "\u2009" in cur:
+        cur = re.sub(r"\u2009+", " ", cur)
+        changes += 1
 
-    if is_display:
+    if is_display and _move_tags:
         cur, moved = move_tag_outside_environments(cur)
         changes += moved
 
@@ -247,13 +323,8 @@ def clean_math_expression(expr: str, *, is_display: bool = False) -> Tuple[str, 
         changes += 1
         cur = new
 
-    # 2. Protect `\text{...}` / `\mathrm{...}` inner content (trimming stray edge spaces inside them)
-    cur_masked, saved_texts = _mask_text_commands(cur)
-    if any(orig != f"\\text{{{''}}}" for _, orig in saved_texts) and cur_masked != cur:
-        # Track if whitespace trimming inside `\text{...}` changed anything later
-        pass
-
-    work = cur_masked
+    # 2. Protect `\text{...}` / `\mathrm{...}` / `\texttt{...}` inner content (trimming stray edge spaces)
+    work, saved_texts = _mask_text_commands(cur)
 
     # 3. Remove OCR spaces between LaTeX command and its opening brace: `\frac {a}{b}` -> `\frac{a}{b}`
     work = re.sub(rf"\\({_LATEX_BRACE_CMDS})\s+\{{", r"\\\1{", work)
@@ -322,13 +393,6 @@ def clean_math_expression(expr: str, *, is_display: bool = False) -> Tuple[str, 
         return f"{m.group(1)}\\ \\mu\\mathrm{{{unit}}}"
 
     work = _num_mu_unit_re.sub(_repl_num_mu, work)
-    # Without a leading number, only convert unambiguous lowercase SI units (`\mu m`, `\mu s`),
-    # leaving algebraic variables (`\mu W`, `\mu V`, `\mu A`, `\mu F`) untouched.
-    work = re.sub(
-        r"(?<!\\mathrm\{)\\mu[ \t]+([ms])\b(?![_^])",
-        r"\\mu\\mathrm{\1}",
-        work,
-    )
 
     # Degree Celsius `^\circ C` / `^{\circ} C` -> `^\circ\mathrm{C}`
     work = re.sub(r"\^\s*\{?\s*\\circ\s*\}?\s*C\b", r"^\\circ\\mathrm{C}", work)
@@ -357,10 +421,29 @@ def clean_math_expression(expr: str, *, is_display: bool = False) -> Tuple[str, 
 _PURE_MATH_FRAC_RE = re.compile(
     r"^\s*\d+(?:[.,]\d+)?\s*/\s*(?:\d+(?:[.,]\d+)?|[A-Za-z](?:[A-Za-z0-9_^{}()+\-.*\\]*)|\([^)]+\))\s*$"
 )
-# - Numeric value + short SI/scientific unit right before closing `$`: `$300 K$`, `$10 M$`, `$4.2 K$`, `$1 T$`
+# - Numeric value + single-letter variable or SI/scientific unit right before closing `$`:
+#   `$300 K$`, `$10 M$`, `$4.2 K$`, `$1 T$`, `$2k$`, `$3t$`, `$4b$`
 _PURE_MATH_UNIT_RE = re.compile(
-    r"^\s*\d+(?:[.,]\d+)?\s*(?:[KMGTBVAWHsmF]|Hz|kHz|MHz|GHz|mV|mA|mW|ps|ns|us|ms|nm|um|mm|cm|Ω|kΩ)\s*$"
+    r"^\s*\d+(?:[.,]\d+)?\s*(?:[A-Za-z]|Hz|kHz|MHz|GHz|THz|mV|kV|uV|µV|μV|"
+    r"mA|uA|µA|μA|nA|pA|mW|uW|µW|μW|kW|MW|ps|ns|us|µs|μs|ms|fs|"
+    r"nm|um|µm|μm|mm|cm|km|fF|pF|nF|uF|µF|μF|mF|Ω|kΩ|MΩ|dB|dBm|bps|kbps|Mbps|Gbps)\s*$"
 )
+
+
+def _has_prose_words(between: str) -> bool:
+    """Return True if `between` contains natural-language prose words rather than math."""
+    # Catch currency per-unit suffix like `100/chip` (multi-letter lowercase word after `/`)
+    for w in re.findall(r"/([a-z]{2,})\b", between):
+        if w not in _MATH_IDENT_ALLOWLIST:
+            return True
+    words = re.findall(r"(?:^|\s)([A-Za-z]{2,})(?=\s|$|[,.;:?!])", between)
+    for w in words:
+        wl = w.lower()
+        if wl in _ENGLISH_PROSE_STOPWORDS:
+            return True
+        if wl not in _MATH_IDENT_ALLOWLIST and w.islower():
+            return True
+    return False
 
 
 def _looks_like_currency_dollar(line: str, pos: int, next_dollar: int) -> bool:
@@ -377,26 +460,45 @@ def _looks_like_currency_dollar(line: str, pos: int, next_dollar: int) -> bool:
     if rest_after_num.startswith("$"):
         return False
 
-    # Case 0 (GFM table cell boundary): `| A | $10 | ok | $20 |`
+    # Case 0a (HTML tag boundary): `<td>$10</td>`, `<b>$100</b>` -> ALWAYS currency!
+    # Prevents `<`/`>` inside `</td><td>` from fooling math-operator heuristics.
+    if re.match(r"^[ \t]*</[A-Za-z]", rest_after_num):
+        return True
+
+    # Case 0b (GFM table cell boundary): `| A | $10 | ok | $20 |`
     # If on a GFM table row and the number is immediately followed by `|` (cell separator), it is currency!
     if line.lstrip().startswith("|") and re.match(r"^[ \t]*\|(?:[ \t]|$)", rest_after_num):
         return True
 
     # If a closing `$` exists later on this line, FIRST check whether `$...$` is clearly valid inline math!
-    # This protects `$1/2$`, `$1/f$`, `$1/RC$`, `$300 K$`, `$10 M$` from being corrupted as currency.
+    # This protects `$1/2$`, `$1/2 + 1/4$`, `$2k + 1$`, `$2k$`, `$3t$`, `$4b$`, `$300 K$`, `$10 M$`.
     if next_dollar != -1:
         between = line[pos + 1 : next_dollar]
-        if not _VIETNAMESE_LETTER_RE.search(between):
+
+        # Valid inline math NEVER crosses HTML tags (e.g. `</td><td>`, `</b> or <b>`)
+        if _HTML_TAG_RE.search(between):
+            return True
+
+        crosses_table_cell = bool(
+            line.lstrip().startswith("|") and re.search(r"[ \t]\|[ \t]", between)
+        )
+        if not crosses_table_cell:
+            if _VIETNAMESE_LETTER_RE.search(between) and "\\" not in between:
+                return True
             if _PURE_MATH_FRAC_RE.match(between) or _PURE_MATH_UNIT_RE.match(between):
                 return False
-            # General balanced math with LaTeX commands (e.g. `$1.0\ \mathrm{V}$`, `$10^{7}$`)
-            if "\\" in between or re.search(r"[_^=<>]", between):
-                # Unless it crosses a table cell boundary ` | `
-                if not (line.lstrip().startswith("|") and re.search(r"[ \t]\|[ \t]", between)):
-                    return False
+            # Explicit LaTeX commands inside `$...$` (e.g. `$1.0\ \mathrm{V}$`, `$1 \text{ to } 2$`)
+            if "\\" in between:
+                return False
+            # Prose words between this `$` and next `$` (e.g. `$100 and runs at $f = 2$`) -> currency!
+            if _has_prose_words(between):
+                return True
+            # General balanced arithmetic/algebraic math (`$2k + 1$`, `$1/2 + 1/4$`, `$10^{7}$`, `$1 < x$`)
+            if re.search(r"[_^=<>+\-*/]", between):
+                return False
 
-    # Case 1: Followed by Vietnamese/English currency unit/scale (`$3 triệu`, `$100 USD`, `$50/chip`, `$10M`)
-    if _CURRENCY_FOLLOW_RE.match(rest_after_num):
+    # Case 1: Followed by Vietnamese/English currency unit or uppercase scale (`$3 triệu`, `$100 USD`, `$50/chip`, `$10M`)
+    if _CURRENCY_FOLLOW_RE.match(rest_after_num) or _CURRENCY_SCALE_CS_RE.match(rest_after_num):
         return True
 
     # Case 2: No closing `$` later on this line -> definitely standalone currency (`$100`, `$10.000`)
@@ -411,14 +513,13 @@ def _looks_like_currency_dollar(line: str, pos: int, next_dollar: int) -> bool:
         return True
 
     # Case 4: Text between this `$` and next `$` contains Vietnamese diacritics without LaTeX
-    # (e.g., `từ $100 đến $200`)
     if _VIETNAMESE_LETTER_RE.search(between) and "\\" not in between:
         return True
 
-    # Case 5: Next `$` also starts `$digits` and text between has spaces & letters without math ops
+    # Case 5: Next `$` also starts `$digits` and text between has spaces/punctuation without math ops
     after_next = line[next_dollar + 1 :]
     if re.match(r"\d", after_next) and not re.search(r"[\\^_=<>+\-*/{}]", between):
-        if re.search(r"\s+[A-Za-z]", between):
+        if re.search(r"\s+[A-Za-z]|[,;]\s+$", between):
             return True
 
     return False
@@ -522,7 +623,7 @@ def escape_currency_dollars(text: str) -> Tuple[str, int]:
 
                 if len(c_pos) % 2 == 1:
                     # Prefer escaping a currency-like `$digits` first; only fall back to last `$`
-                    target_cp: Optional[int] = None
+                    target_cp: int | None = None
                     for cp in c_pos:
                         if re.match(r"\d", cell[cp + 1 :]):
                             target_cp = cp
@@ -545,7 +646,7 @@ def escape_currency_dollars(text: str) -> Tuple[str, int]:
 
 
 _MD_LINK_OR_URL_RE = re.compile(
-    r"!?\[[^\]]*\]\([^)\n]*\)|!?\[\[[^\]\n]*\]\]|https?://[^\s<>)\]]+"
+    r"!?\[[^\]]*\]\([^)\n]*\)|!?\[\[[^\]\n]*\]\]|https?://[^\s<>)\]]+|<[A-Za-z][^>\n]*>"
 )
 
 
@@ -592,7 +693,11 @@ def _tighten_inline_math_punctuation(text: str) -> Tuple[str, int]:
     return disp_masker.unmask("".join(out)), count
 
 
-def normalize_prose_formulas_and_refs(text: str) -> Tuple[str, Dict[str, int]]:
+def normalize_prose_formulas_and_refs(
+    text: str,
+    *,
+    tighten_punctuation: bool = True,
+) -> Tuple[str, Dict[str, int]]:
     """Normalize split VLSI/unit/chemical OCR formulas and `EQ(X.y)` references outside code/math."""
     stats: Dict[str, int] = {
         "eq_refs_normalized": 0,
@@ -694,13 +799,13 @@ def normalize_prose_formulas_and_refs(text: str) -> Tuple[str, Dict[str, int]]:
 
     masked = re.sub(r"\bSiO_?2\b", _repl_sio2, masked)
 
-    # 6. `EQ(X.y)` / `Eq. (X.y)` / `Eq.(X.y)` -> `Phương trình (X.y)`
+    # 6. `EQ(X.y)` / `Eq. (X.y)` / `Eq.(X.y)` -> `Phương trình (X.y)` (skip 0-based `EQ(0)`)
     def _repl_eq(m: re.Match[str]) -> str:
         stats["eq_refs_normalized"] += 1
         return f"Phương trình ({m.group(1)})"
 
     masked = re.sub(
-        r"\b(?:EQ|Eq\.?)\s*\(\s*(\d+(?:\.\d+)*)\s*\)",
+        r"\b(?:EQ|Eq\.?)\s*\(\s*([1-9]\d*(?:\.\d+)*)\s*\)",
         _repl_eq,
         masked,
     )
@@ -711,8 +816,9 @@ def normalize_prose_formulas_and_refs(text: str) -> Tuple[str, Dict[str, int]]:
     work = math_masker.unmask(masked)
 
     # 7. Tighten spaces around inline `$...$` before punctuation and inside parentheses (backslash-safe)
-    work, n_tight = _tighten_inline_math_punctuation(work)
-    stats["punctuation_tightened"] += n_tight
+    if tighten_punctuation:
+        work, n_tight = _tighten_inline_math_punctuation(work)
+        stats["punctuation_tightened"] += n_tight
 
     return work, stats
 
@@ -751,7 +857,7 @@ def fix_math_and_ocr(text: str) -> MathFixResult:
         inner = raw_block[2:-2]
         body_moved, moved = move_tag_outside_environments(inner)
         stats["tags_moved"] += moved
-        cleaned, ch = clean_math_expression(body_moved, is_display=True)
+        cleaned, ch = clean_math_expression(body_moved, is_display=True, _move_tags=False)
         if ch or moved:
             stats["display_math_fixed"] += 1
         return f"$${cleaned}$$"
@@ -759,7 +865,7 @@ def fix_math_and_ocr(text: str) -> MathFixResult:
     work = replace_spans(work, iter_display_math_spans(work), _fix_display_span)
 
     # Step 3: Normalize split prose+math formulas (`C $^{2}$ MOS`, `0.25 $\mu$ m`, `SiO2`, `EQ(X.y)`)
-    work, prose_stats = normalize_prose_formulas_and_refs(work)
+    work, prose_stats = normalize_prose_formulas_and_refs(work, tighten_punctuation=False)
     for k, v in prose_stats.items():
         stats[k] = stats.get(k, 0) + v
 

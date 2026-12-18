@@ -11,6 +11,18 @@ import pytest
 from pypdf import PdfWriter
 
 
+@pytest.fixture(autouse=True)
+def _isolate_repo_root_dotenv(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Prevent unit/integration tests from reading host repo-root `.env` or `mineru-md.toml`."""
+    monkeypatch.setattr("mineru_md.config._repo_root", lambda: None)
+    try:
+        import mineru_md.extract.modal_backend as _mb
+
+        monkeypatch.setattr(_mb, "_repo_root", lambda: None)
+    except Exception:
+        pass
+
+
 @pytest.fixture
 def make_pdf(tmp_path: Path) -> Callable[..., Path]:
     """Factory fixture creating synthetic PDFs with optional outline bookmarks or encryption."""

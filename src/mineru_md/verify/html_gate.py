@@ -10,9 +10,20 @@ from urllib.parse import unquote
 
 from bs4 import BeautifulSoup, Comment, Doctype, NavigableString, Tag
 
+from mineru_md.html._md_parse import (
+    extract_md_image_srcs as _extract_md_image_srcs,
+    is_exercise_heading as _is_exercise_heading,
+    is_gfm_separator as _is_gfm_separator,
+    parse_exercise_prompt as _parse_exercise_prompt,
+    parse_figure_caption as _parse_figure_caption,
+    parse_img_markdown as _parse_img_markdown,
+    parse_sublabel_line as _parse_sublabel_line,
+    parse_table_caption as _parse_table_caption,
+    split_gfm_row as _split_gfm_row,
+)
 from mineru_md.html.katex_runner import check_js_syntax, resolve_js_runtime
+from mineru_md.logging_utils import nfc_path
 from mineru_md.verify.md_gate import (
-    _extract_md_image_srcs,
     _mask_escaped_dollars,
     _split_frontmatter,
     _strip_inline_code,
@@ -27,17 +38,43 @@ from mineru_md.verify.models import CheckItem, GateReport
 _SKIP_TEXT_TAGS = frozenset({"code", "pre", "script", "style", "annotation", "title", "math", "mtext"})
 
 _RAW_LATEX_CMD_RE = re.compile(
-    r"\\(?:lambda|overline|underline|frac|dfrac|tfrac|mathrm|mathbf|mathit|mathsf|"
-    r"mathbb|mathcal|operatorname|text|tag|begin|end|mu|Omega|omega|alpha|beta|gamma|"
+    r"\\(?:lambda|overline|underline|frac|dfrac|tfrac|binom|boxed|mathrm|mathbf|mathit|mathsf|"
+    r"mathbb|mathcal|mathfrak|mathscr|operatorname|text|textbf|texttt|textrm|textit|textsf|"
+    r"boldsymbol|bm|cancel|tag|begin|end|mu|Omega|omega|alpha|beta|gamma|"
     r"delta|Delta|epsilon|varepsilon|pi|sigma|tau|phi|theta|sqrt|sum|prod|int|cdot|"
-    r"times|approx|leq|geq|neq|pm|mp|circ|lvert|rvert|left|right|to|rightarrow|"
-    r"Rightarrow|infty|partial|nabla|propto|equiv|sim|simeq|hat|tilde|bar|vec|dot|"
+    r"times|approx|leq|geq|neq|le|ge|ne|pm|mp|circ|lvert|rvert|lVert|rVert|langle|rangle|"
+    r"left|right|to|rightarrow|Rightarrow|Leftarrow|leftrightarrow|Leftrightarrow|mapsto|"
+    r"xrightarrow|xleftarrow|implies|iff|overset|underset|stackrel|substack|"
+    r"infty|partial|nabla|propto|equiv|sim|simeq|cong|hat|tilde|bar|vec|dot|"
     r"limits|quad|qquad|hspace|vspace|displaystyle|textstyle|log|ln|exp|sin|cos|tan|"
-    r"max|min|lim|sup|inf|bigcup|bigcap|in|notin|subset|forall|exists|neg|land|lor|"
-    r"oplus|otimes|lfloor|rfloor|lceil|rceil)\b|\\text\s*\{|\\tag\s*\{"
+    r"max|min|lim|sup|inf|bigcup|bigcap|cup|cap|in|notin|subset|supset|subseteq|supseteq|"
+    r"emptyset|varnothing|forall|exists|neg|land|lor|oplus|otimes|lfloor|rfloor|lceil|rceil|"
+    r"ldots|cdots|vdots|ddots|therefore|because|angle|perp|parallel|uparrow|downarrow)\b"
+    r"|\\text(?:bf|tt|rm|it|sf)?\s*\{|\\tag\s*\{"
+)
+
+# Mask Windows drive paths (e.g. `C:\temp\log`, `D:\beta\test`) and UNC paths before raw-LaTeX scan
+_WIN_PATH_RE = re.compile(
+    r"(?:\b[A-Za-z]:\\[^\s,;\"'()<>]*|(?:^|(?<=\s))\\\\[A-Za-z0-9._-]+\\[A-Za-z0-9._$-]+(?:\\[^\s,;\"'()<>]*)?)"
 )
 
 _LEAKED_PLACEHOLDER_RE = re.compile(r"@@MINERU_[A-Z_]+_\d+@@|MINERULISTPH\d+END")
+
+_ESCAPED_HTML_TAG_RE = re.compile(
+    r"</?(?:small|em|strong|b|i|u|span|div|font|mark|center)(?:\s[^>]*)?>",
+    flags=re.IGNORECASE,
+)
+
+_NON_ORPHAN_P_CLASSES = frozenset(
+    {
+        "table-caption",
+        "table-footnote",
+        "doc-eyebrow",
+        "footnotes-title",
+        "lightbox-caption",
+        "exercise-prompt",
+    }
+)
 
 _MATH_CDN_RE = re.compile(r"(?:katex|mathjax)", flags=re.IGNORECASE)
 
@@ -47,75 +84,6 @@ _CSS_EXTERNAL_URL_RE = re.compile(
     r"(?:@import\s+(?:url\(\s*)?[\"']?(?:https?:)?//|url\(\s*[\"']?(?:https?:)?//)",
     flags=re.IGNORECASE,
 )
-
-
-def _split_gfm_row_independent(line: str) -> list[str]:
-    """Independent GFM table row splitter (decoupled from ``html.builder``)."""
-    s = line.strip()
-    if s.startswith("|"):
-        s = s[1:]
-    if s.endswith("|"):
-        bs = 0
-        k = len(s) - 2
-        while k >= 0 and s[k] == "\\":
-            bs += 1
-            k -= 1
-        if bs % 2 == 0:
-            s = s[:-1]
-
-    cells: list[str] = []
-    buf: list[str] = []
-    i = 0
-    code_ticks = 0
-    math_dollars = 0
-    n = len(s)
-    while i < n:
-        ch = s[i]
-        if ch == "\\" and i + 1 < n and code_ticks == 0:
-            buf.append(ch)
-            buf.append(s[i + 1])
-            i += 2
-            continue
-        if ch == "`" and math_dollars == 0:
-            j = i
-            while j < n and s[j] == "`":
-                j += 1
-            run = j - i
-            if code_ticks == 0:
-                code_ticks = run
-            elif run == code_ticks:
-                code_ticks = 0
-            buf.append(s[i:j])
-            i = j
-            continue
-        if ch == "$" and code_ticks == 0:
-            if i + 1 < n and s[i + 1] == "$":
-                if math_dollars == 0:
-                    math_dollars = 2
-                    buf.append("$$")
-                    i += 2
-                    continue
-                if math_dollars == 2:
-                    math_dollars = 0
-                    buf.append("$$")
-                    i += 2
-                    continue
-            if math_dollars == 0:
-                math_dollars = 1
-            elif math_dollars == 1:
-                math_dollars = 0
-            buf.append(ch)
-            i += 1
-            continue
-        if ch == "|" and code_ticks == 0 and math_dollars == 0:
-            cells.append("".join(buf).strip())
-            buf = []
-            i += 1
-            continue
-        buf.append(ch)
-        i += 1
-    cells.append("".join(buf).strip())
-    return cells
 
 
 def _has_skipped_ancestor(node: NavigableString, skip_tags: frozenset[str] = _SKIP_TEXT_TAGS) -> bool:
@@ -146,7 +114,8 @@ def _check_zero_raw_latex(soup: BeautifulSoup) -> CheckItem:
         if "$" in text:
             hits.append(f"Raw `$` in visible text: {text.strip()[:100]!r}")
         else:
-            m = _RAW_LATEX_CMD_RE.search(text)
+            masked_text = _WIN_PATH_RE.sub(" ", text)
+            m = _RAW_LATEX_CMD_RE.search(masked_text)
             if m:
                 hits.append(f"Raw LaTeX `{m.group(0)}` in visible text: {text.strip()[:100]!r}")
 
@@ -194,6 +163,83 @@ def _check_zero_leaked_placeholders(soup: BeautifulSoup) -> CheckItem:
         passed=True,
         severity="error",
         message="0 leaked internal placeholders.",
+    )
+
+
+def _check_no_escaped_html_tags(soup: BeautifulSoup) -> CheckItem:
+    """Reject visible escaped HTML tags (e.g. ``&lt;small&gt;``, ``&lt;em&gt;``) outside code/math."""
+    hits: list[str] = []
+    for node in soup.descendants:
+        if not isinstance(node, NavigableString) or isinstance(node, (Comment, Doctype)):
+            continue
+        text = str(node)
+        if "<" not in text:
+            continue
+        if _has_skipped_ancestor(node):
+            continue
+        for m in _ESCAPED_HTML_TAG_RE.finditer(text):
+            hits.append(f"Visible escaped HTML tag `{m.group(0)}` in: {text.strip()[:100]!r}")
+
+    if hits:
+        return CheckItem(
+            name="no_escaped_html_tags",
+            passed=False,
+            severity="error",
+            message=f"Found {len(hits)} visible escaped HTML tag(s) in rendered text.",
+            details=hits[:30],
+        )
+    return CheckItem(
+        name="no_escaped_html_tags",
+        passed=True,
+        severity="error",
+        message="0 visible escaped HTML tags outside code/math.",
+    )
+
+
+def _visible_p_text(p_tag: Tag) -> str:
+    """Extract normalized visible text of a ``<p>``, ignoring MathML ``<annotation>`` nodes."""
+    parts: list[str] = []
+    for node in p_tag.descendants:
+        if not isinstance(node, NavigableString) or isinstance(node, (Comment, Doctype)):
+            continue
+        if any(
+            isinstance(anc, Tag) and anc.name and anc.name.lower() == "annotation"
+            for anc in node.parents
+        ):
+            continue
+        parts.append(str(node))
+    return re.sub(r"\s+", " ", "".join(parts)).strip()
+
+
+def _check_no_orphan_p_captions(soup: BeautifulSoup) -> CheckItem:
+    """Detect orphan ``<p>`` elements whose text looks like an unpaired Figure/Table caption."""
+    article = soup.find("article") or soup.find("main") or soup.body or soup
+    orphans: list[str] = []
+    for p in article.find_all("p"):
+        classes = set(p.get("class") or [])
+        if classes & _NON_ORPHAN_P_CLASSES:
+            continue
+        if p.find_parent(class_="footnotes") is not None:
+            continue
+        txt = _visible_p_text(p)
+        if not txt:
+            continue
+        if _parse_figure_caption(txt) is not None or _parse_table_caption(txt) is not None:
+            orphans.append(f"Orphan `<p>` caption: {txt[:110]!r}")
+
+    if orphans:
+        return CheckItem(
+            name="no_orphan_p_captions",
+            passed=False,
+            severity="warning",
+            message=f"Found {len(orphans)} orphan `<p>` figure/table caption(s) not attached to `<figcaption>` or `.table-caption`.",
+            details=orphans[:30],
+        )
+    return CheckItem(
+        name="no_orphan_p_captions",
+        passed=True,
+        severity="warning",
+        message="0 orphan `<p>` figure/table captions.",
     )
 
 
@@ -245,15 +291,48 @@ def _check_zero_math_cdn(soup: BeautifulSoup) -> CheckItem:
 def _check_offline_strict_no_external(soup: BeautifulSoup) -> CheckItem:
     """When ``--offline-strict`` is enabled, reject ALL external network resource URLs."""
     refs: list[str] = []
-    for tag in soup.find_all(["script", "link", "img"]):
-        attr = "href" if tag.name == "link" else "src"
-        url = tag.get(attr) or ""
-        if isinstance(url, list):
-            url = " ".join(url)
-        url_s = str(url).strip()
-        if url_s and _EXTERNAL_URL_RE.match(url_s):
-            refs.append(f"<{tag.name} {attr}={url_s!r}>")
 
+    # 1. Direct external URL attributes on resource-loading HTML & SVG tags
+    tag_attr_pairs = (
+        ("script", ("src",)),
+        ("link", ("href",)),
+        ("img", ("src",)),
+        ("iframe", ("src",)),
+        ("video", ("src", "poster")),
+        ("audio", ("src",)),
+        ("source", ("src",)),
+        ("embed", ("src",)),
+        ("object", ("data",)),
+        ("track", ("src",)),
+        ("image", ("href", "xlink:href")),
+        ("use", ("href", "xlink:href")),
+    )
+    for tag_name, attrs in tag_attr_pairs:
+        for tag in soup.find_all(tag_name):
+            for attr in attrs:
+                url = tag.get(attr) or ""
+                if isinstance(url, list):
+                    url = " ".join(url)
+                url_s = str(url).strip()
+                if url_s and _EXTERNAL_URL_RE.match(url_s):
+                    refs.append(f"<{tag.name} {attr}={url_s!r}>")
+
+    # 2. srcset candidates on <img> and <source>
+    for tag in soup.find_all(["img", "source"], attrs={"srcset": True}):
+        raw_srcset = str(tag.get("srcset") or "")
+        for candidate in raw_srcset.split(","):
+            parts = candidate.strip().split()
+            if parts and _EXTERNAL_URL_RE.match(parts[0]):
+                refs.append(f"<{tag.name} srcset={parts[0]!r}>")
+
+    # 3. Inline style="...url(http...)..." on any element
+    for tag in soup.find_all(attrs={"style": True}):
+        inline_css = str(tag.get("style") or "")
+        css_no_comments = re.sub(r"/\*.*?\*/", "", inline_css, flags=re.DOTALL)
+        for m in _CSS_EXTERNAL_URL_RE.finditer(css_no_comments):
+            refs.append(f"<{tag.name} style=...>: external CSS resource {m.group(0).strip()!r}")
+
+    # 4. Embedded <style> blocks
     for idx, style in enumerate(soup.find_all("style"), start=1):
         css = style.string or style.get_text() or ""
         css_no_comments = re.sub(r"/\*.*?\*/", "", css, flags=re.DOTALL)
@@ -273,6 +352,31 @@ def _check_offline_strict_no_external(soup: BeautifulSoup) -> CheckItem:
         passed=True,
         severity="error",
         message="0 external network URLs (strict air-gapped offline HTML verified).",
+    )
+
+
+def _check_no_escaped_pipe_in_table_code(soup: BeautifulSoup) -> CheckItem:
+    """Reject literal ``\\|`` leaked inside ``<td><code>...</code></td>`` or ``<th><code>...</code></th>``."""
+    article = soup.find("article") or soup.find("main") or soup.body or soup
+    leaks: list[str] = []
+    for code in article.select("td code, th code"):
+        txt = code.get_text()
+        if r"\|" in txt:
+            leaks.append(f"Escaped pipe `\\|` leaked inside table `<code>`: {txt[:100]!r}")
+
+    if leaks:
+        return CheckItem(
+            name="no_escaped_pipe_in_table_code",
+            passed=False,
+            severity="error",
+            message=f"Found {len(leaks)} literal `\\|` leak(s) inside table `<code>` cell(s).",
+            details=leaks[:30],
+        )
+    return CheckItem(
+        name="no_escaped_pipe_in_table_code",
+        passed=True,
+        severity="error",
+        message="0 literal `\\|` leaks inside table `<code>` cells.",
     )
 
 
@@ -510,85 +614,8 @@ def _count_inline_math_on_line(line: str) -> int:
     return count
 
 
-_FIG_CAPTION_LINE_RE = re.compile(
-    r"^\*(?:Hình|HÌNH|Figure|Fig\.?)\s+[0-9A-Za-z]+(?:[.\-][0-9A-Za-z]+)*\s*[:.]?.*\*\s*$"
-)
-_TABLE_CAPTION_LINE_RE = re.compile(
-    r"^(?:\*\*(?:Bảng|BẢNG|Table)\s+[0-9A-Za-z]+(?:[.\-][0-9A-Za-z]+)*\s*[:.]?\*\*\s*[:.]?\s*.*"
-    r"|\*(?:Bảng|BẢNG|Table)\s+[0-9A-Za-z]+(?:[.\-][0-9A-Za-z]+)*\s*[:.]?.*\*)\s*$"
-)
-_HTML_GATE_EXERCISE_RE = re.compile(
-    r"^(?:"
-    r"\*\*(?:Bài\s+tập|Câu\s+hỏi|Exercise|Problem)\s+(?:[A-Z]|\d+)\.\d+[.:]?\*\*[.:]?(?:\s+\S|$)"
-    r"|"
-    r"\*\*(?:[A-Z]|\d+)\.\d+[.:]?\*\*[.:]?\s+\S"
-    r")",
-    flags=re.IGNORECASE,
-)
-
-
-def _is_standalone_md_image(line: str) -> bool:
-    """True iff ``line`` (stripped) is a single standalone Markdown image ``![alt](src)``."""
-    s = line.strip()
-    if not s.startswith("![") or not s.endswith(")") or s.startswith("![["):
-        return False
-    n = len(s)
-    j = 2
-    while j < n:
-        if s[j] == "\\" and j + 1 < n:
-            j += 2
-            continue
-        if s[j] == "]":
-            break
-        j += 1
-    if j >= n or s[j] != "]" or j + 1 >= n or s[j + 1] != "(":
-        return False
-    k = j + 2
-    while k < n and s[k] in (" ", "\t"):
-        k += 1
-    if k >= n:
-        return False
-    if s[k] == "<":
-        end_ang = s.find(">", k + 1)
-        if end_ang == -1:
-            return False
-        end_p = s.find(")", end_ang + 1)
-        return end_p == n - 1 and bool(s[k + 1 : end_ang].strip())
-    p = k
-    depth = 0
-    while p < n:
-        if s[p] == "\\" and p + 1 < n:
-            p += 2
-            continue
-        if s[p] == "(":
-            depth += 1
-        elif s[p] == ")":
-            if depth == 0:
-                break
-            depth -= 1
-        p += 1
-    return p == n - 1 and bool(s[k:p].strip())
-
-
-def _is_sublabel_line(line: str) -> bool:
-    """Match italicized (``*(a) Label*``) or short plain (``(a)``, ``(c) Label``) sub-label lines."""
-    s = line.strip()
-    if not s or _FIG_CAPTION_LINE_RE.match(s):
-        return False
-    if re.match(r"^\*\s*\([a-z0-9]{1,2}\)(?:\s+[^*]+)?\s*\*\s*$", s, flags=re.IGNORECASE):
-        return True
-    m_plain = re.match(r"^(\([a-z0-9]{1,2}\))(?:\s+(.+))?$", s, flags=re.IGNORECASE)
-    if m_plain:
-        rest = (m_plain.group(2) or "").strip()
-        if not rest:
-            return True
-        if len(rest) <= 80 and ". " not in rest and not re.search(r"[.!?]$", rest):
-            return True
-    return False
-
-
 def _count_md_parity_targets(md_path: Path) -> dict[str, int]:
-    """Independently count elements in source Markdown for MD <-> HTML parity verification."""
+    """Count elements in source Markdown for MD <-> HTML parity verification using shared parsers."""
     text = md_path.read_text(encoding="utf-8")
     _, body, _ = _split_frontmatter(text)
     lines = body.splitlines()
@@ -612,6 +639,9 @@ def _count_md_parity_targets(md_path: Path) -> dict[str, int]:
     fence_q_depth = 0
     fence_can_attach_fig = False
     in_display_math = False
+    display_math_q_depth = 0
+    display_math_has_content = False
+    display_math_can_attach_fig = False
     in_exercises = False
     in_html_table = False
     html_table_depth = 0
@@ -619,10 +649,18 @@ def _count_md_parity_targets(md_path: Path) -> dict[str, int]:
     in_gfm_table = False
     gfm_table_q_depth = 0
     gfm_table_expect_sep = False
+    gfm_table_is_fig = False
     # Quote depth of immediately preceding block that can attach `<figcaption>` in builder.py
     # (standalone image / image+sublabel, GFM figure grid or data table, closed raw HTML <table>,
-    # or non-list fenced code block); `None` when preceding block cannot attach a figcaption.
+    # non-list display math block, or non-list fenced code block); `None` when preceding block
+    # cannot attach a figcaption.
     last_fig_attachable_quote: Optional[int] = None
+    # True ONLY for image figures (standalone image / GFM figure grid) where builder.py allows
+    # consuming a 2nd+ consecutive trailing caption (`allow_multi=True`).
+    last_fig_allows_multi = False
+    last_was_fig_caption_quote: Optional[int] = None
+    pending_top_caption_quote: Optional[int] = None
+    last_block_had_top_caption = False
     last_was_image = False
     i = 0
 
@@ -641,29 +679,50 @@ def _count_md_parity_targets(md_path: Path) -> dict[str, int]:
         return depth, rest
 
     def _is_img_cell(cell: str) -> bool:
-        return _is_standalone_md_image(cell)
+        return _parse_img_markdown(cell) is not None
 
     def _is_sep(ln: str) -> bool:
-        if "|" not in ln:
-            return False
-        s = ln.strip()
-        if s.startswith("|"):
-            s = s[1:]
-        if s.endswith("|"):
-            s = s[:-1]
-        cells = [c.strip() for c in s.split("|")]
-        return bool(cells) and all(bool(re.match(r"^:?-{1,}:?$", c)) for c in cells)
+        return _is_gfm_separator(ln) is not None
 
-    def _next_nonblank_unquoted(start_idx: int, cur_q_depth: int) -> tuple[int, int, str]:
+    def _next_nonblank_unquoted(start_idx: int, cur_q_depth: int) -> tuple[int, int, str, str]:
         k = start_idx
         while k < n:
-            kq, ku = _quote_depth_and_unquote(lines[k])
+            kq, ku_raw = _quote_depth_and_unquote(lines[k])
             if cur_q_depth > 0 and kq < cur_q_depth:
-                return n, kq, ""
-            if ku.strip():
-                return k, kq, ku.strip()
+                return n, kq, "", ""
+            if ku_raw.strip():
+                return k, kq, ku_raw.strip(), ku_raw
             k += 1
-        return n, 0, ""
+        return n, 0, "", ""
+
+    def _is_followed_by_attachable_media(
+        start_idx: int,
+        cur_q_depth: int,
+        *,
+        allow_code: bool = False,
+    ) -> bool:
+        nxt_idx, nxt_q, nxt_u, nxt_raw = _next_nonblank_unquoted(start_idx, cur_q_depth)
+        if nxt_idx >= n or nxt_q != cur_q_depth:
+            return False
+        if _parse_img_markdown(nxt_u) is not None:
+            return True
+        if re.match(r"^<table\b", nxt_u, flags=re.IGNORECASE):
+            for k in range(nxt_idx, n):
+                kq, ku = _quote_depth_and_unquote(lines[k])
+                if cur_q_depth > 0 and kq < cur_q_depth:
+                    break
+                if "</table" in ku.lower():
+                    return True
+            return False
+        if "|" in nxt_u and nxt_idx + 1 < n:
+            nxt2_q, nxt2_u = _quote_depth_and_unquote(lines[nxt_idx + 1])
+            if nxt2_q == cur_q_depth and _is_sep(nxt2_u.strip()):
+                return True
+        if allow_code and not nxt_raw.startswith(("  ", "\t")) and re.match(
+            r"^(`{3,}|~{3,})\s*([^\s`~]*)\s*$", nxt_u
+        ):
+            return True
+        return False
 
     while i < n:
         raw = lines[i]
@@ -683,8 +742,12 @@ def _count_md_parity_targets(md_path: Path) -> dict[str, int]:
                 fence_len = flen
                 fence_q_depth = q_depth
                 fence_can_attach_fig = not unquoted_raw.startswith(("  ", "\t"))
+                last_block_had_top_caption = (pending_top_caption_quote == q_depth)
+                pending_top_caption_quote = None
                 in_gfm_table = False
                 last_fig_attachable_quote = None
+                last_fig_allows_multi = False
+                last_was_fig_caption_quote = None
                 last_was_image = False
                 code_blocks += 1
                 i += 1
@@ -696,6 +759,8 @@ def _count_md_parity_targets(md_path: Path) -> dict[str, int]:
                 fence_char = ""
                 fence_len = 0
                 last_fig_attachable_quote = fence_q_depth if fence_can_attach_fig else None
+                last_fig_allows_multi = False
+                last_was_fig_caption_quote = None
                 last_was_image = False
                 i += 1
                 continue
@@ -706,18 +771,42 @@ def _count_md_parity_targets(md_path: Path) -> dict[str, int]:
 
         # Multi-line display math block $$ ... $$
         if in_display_math:
-            if unquoted == "$$" or (unquoted.endswith("$$") and _mask_escaped_dollars(unquoted).endswith("$$")):
+            if unquoted == "$$":
                 in_display_math = False
+                last_fig_attachable_quote = (
+                    display_math_q_depth
+                    if (display_math_has_content and display_math_can_attach_fig)
+                    else None
+                )
+            elif unquoted.endswith("$$") and _mask_escaped_dollars(unquoted).endswith("$$"):
+                if unquoted[:-2].strip():
+                    display_math_has_content = True
+                in_display_math = False
+                last_fig_attachable_quote = (
+                    display_math_q_depth
+                    if (display_math_has_content and display_math_can_attach_fig)
+                    else None
+                )
+            else:
+                if unquoted:
+                    display_math_has_content = True
+                last_fig_attachable_quote = None
             in_gfm_table = False
-            last_fig_attachable_quote = None
+            last_fig_allows_multi = False
+            last_was_fig_caption_quote = None
             last_was_image = False
             i += 1
             continue
 
         if unquoted == "$$":
             in_display_math = True
+            display_math_q_depth = q_depth
+            display_math_has_content = False
+            display_math_can_attach_fig = not unquoted_raw.startswith(("  ", "\t"))
             in_gfm_table = False
             last_fig_attachable_quote = None
+            last_fig_allows_multi = False
+            last_was_fig_caption_quote = None
             last_was_image = False
             math_exprs += 1
             i += 1
@@ -728,17 +817,26 @@ def _count_md_parity_targets(md_path: Path) -> dict[str, int]:
             close_pos = masked_u.find("$$", 2)
             if close_pos == -1:
                 in_display_math = True
+                display_math_q_depth = q_depth
+                display_math_has_content = bool(unquoted[2:].strip())
+                display_math_can_attach_fig = not unquoted_raw.startswith(("  ", "\t"))
                 in_gfm_table = False
                 last_fig_attachable_quote = None
+                last_fig_allows_multi = False
+                last_was_fig_caption_quote = None
                 last_was_image = False
                 math_exprs += 1
                 i += 1
                 continue
             if close_pos != -1 and masked_u[close_pos + 2 :].strip() == "":
-                if unquoted[2:close_pos].strip():
+                has_body = bool(unquoted[2:close_pos].strip())
+                if has_body:
                     math_exprs += 1
                 in_gfm_table = False
-                last_fig_attachable_quote = None
+                can_attach = has_body and not unquoted_raw.startswith(("  ", "\t"))
+                last_fig_attachable_quote = q_depth if can_attach else None
+                last_fig_allows_multi = False
+                last_was_fig_caption_quote = None
                 last_was_image = False
                 i += 1
                 continue
@@ -749,10 +847,17 @@ def _count_md_parity_targets(md_path: Path) -> dict[str, int]:
             if last_fig_attachable_quote is not None:
                 if q_depth == 0 and last_fig_attachable_quote > 0:
                     last_fig_attachable_quote = None
+                    last_fig_allows_multi = False
                     last_was_image = False
                 elif q_depth > 0 and last_fig_attachable_quote > q_depth:
                     last_fig_attachable_quote = None
+                    last_fig_allows_multi = False
                     last_was_image = False
+            if last_was_fig_caption_quote is not None:
+                if q_depth == 0 and last_was_fig_caption_quote > 0:
+                    last_was_fig_caption_quote = None
+                elif q_depth > 0 and last_was_fig_caption_quote > q_depth:
+                    last_was_fig_caption_quote = None
             i += 1
             continue
 
@@ -763,29 +868,31 @@ def _count_md_parity_targets(md_path: Path) -> dict[str, int]:
         if not is_quoted and re.match(r"^\[\^[^\]]+\]:\s*", stripped):
             in_gfm_table = False
             last_fig_attachable_quote = None
+            last_fig_allows_multi = False
+            last_was_fig_caption_quote = None
             last_was_image = False
             footnotes += 1
             i += 1
             continue
 
         # Headings H1..H4 (both root and inside callouts/blockquotes)
-        hm = re.match(r"^(#{1,4})\s+\S", unquoted)
+        hm = re.match(r"^(#{1,4})\s+(.+?)(?:\s+#+)?\s*$", unquoted)
         if hm:
             in_gfm_table = False
             last_fig_attachable_quote = None
+            last_fig_allows_multi = False
+            last_was_fig_caption_quote = None
             last_was_image = False
             headings += 1
-            if not is_quoted and len(hm.group(1)) == 1:
+            lvl = len(hm.group(1))
+            if not is_quoted and lvl == 1:
                 h1_count += 1
             if not is_quoted:
-                if re.match(
-                    r"^##\s+(?:Bài tập|BÀI TẬP|Exercises|Problems)\b",
-                    stripped,
-                    flags=re.IGNORECASE,
-                ):
+                raw_title = hm.group(2).strip()
+                if lvl == 2:
+                    in_exercises = _is_exercise_heading(raw_title)
+                elif lvl == 3 and _is_exercise_heading(raw_title):
                     in_exercises = True
-                elif re.match(r"^##\s+", stripped):
-                    in_exercises = False
             i += 1
             continue
 
@@ -807,6 +914,8 @@ def _count_md_parity_targets(md_path: Path) -> dict[str, int]:
         if is_callout_header:
             in_gfm_table = False
             last_fig_attachable_quote = None
+            last_fig_allows_multi = False
+            last_was_fig_caption_quote = None
             last_was_image = False
             i += 1
             continue
@@ -818,6 +927,8 @@ def _count_md_parity_targets(md_path: Path) -> dict[str, int]:
             if html_table_depth <= 0:
                 in_html_table = False
                 last_fig_attachable_quote = html_table_q_depth
+                last_fig_allows_multi = False
+                last_was_fig_caption_quote = None
                 last_was_image = False
             i += 1
             continue
@@ -825,6 +936,8 @@ def _count_md_parity_targets(md_path: Path) -> dict[str, int]:
         if re.match(r"^<table\b", unquoted, flags=re.IGNORECASE):
             in_gfm_table = False
             tables += 1
+            last_block_had_top_caption = (pending_top_caption_quote == q_depth)
+            pending_top_caption_quote = None
             has_close = False
             for k in range(i, n):
                 kq, ku = _quote_depth_and_unquote(lines[k])
@@ -839,12 +952,18 @@ def _count_md_parity_targets(md_path: Path) -> dict[str, int]:
                 )
                 if html_table_depth <= 0:
                     last_fig_attachable_quote = q_depth
+                    last_fig_allows_multi = False
+                    last_was_fig_caption_quote = None
                     last_was_image = False
                 else:
                     in_html_table = True
                     html_table_q_depth = q_depth
+                    last_fig_allows_multi = False
+                    last_was_fig_caption_quote = None
             else:
                 last_fig_attachable_quote = None
+                last_fig_allows_multi = False
+                last_was_fig_caption_quote = None
                 last_was_image = False
             i += 1
             continue
@@ -854,11 +973,15 @@ def _count_md_parity_targets(md_path: Path) -> dict[str, int]:
             if gfm_table_expect_sep:
                 gfm_table_expect_sep = False
                 last_fig_attachable_quote = gfm_table_q_depth
+                last_fig_allows_multi = gfm_table_is_fig
+                last_was_fig_caption_quote = None
                 last_was_image = False
                 i += 1
                 continue
             if q_depth == gfm_table_q_depth and "|" in unquoted:
                 last_fig_attachable_quote = gfm_table_q_depth
+                last_fig_allows_multi = gfm_table_is_fig
+                last_was_fig_caption_quote = None
                 last_was_image = False
                 i += 1
                 continue
@@ -868,63 +991,106 @@ def _count_md_parity_targets(md_path: Path) -> dict[str, int]:
         if "|" in unquoted and i + 1 < n:
             nxt_q, nxt_unq_raw = _quote_depth_and_unquote(lines[i + 1])
             if nxt_q == q_depth and _is_sep(nxt_unq_raw.strip()):
-                hdr_cells = [c.strip() for c in _split_gfm_row_independent(unquoted) if c.strip()]
+                hdr_cells = [c.strip() for c in _split_gfm_row(unquoted) if c.strip()]
                 is_fig_tbl = bool(hdr_cells) and all(_is_img_cell(c) for c in hdr_cells)
                 if not is_fig_tbl:
                     tables += 1
                 in_gfm_table = True
                 gfm_table_q_depth = q_depth
                 gfm_table_expect_sep = True
+                gfm_table_is_fig = is_fig_tbl
+                last_block_had_top_caption = (pending_top_caption_quote == q_depth)
+                pending_top_caption_quote = None
                 last_fig_attachable_quote = q_depth
+                last_fig_allows_multi = is_fig_tbl
+                last_was_fig_caption_quote = None
                 last_was_image = False
                 i += 1
                 continue
 
         # Standalone image line -> attaches trailing sublabel / `<figcaption>`
-        if _is_standalone_md_image(unquoted):
+        if _parse_img_markdown(unquoted) is not None:
+            if not last_was_image:
+                last_block_had_top_caption = (pending_top_caption_quote == q_depth)
+                pending_top_caption_quote = None
             last_fig_attachable_quote = q_depth
+            last_fig_allows_multi = True
+            last_was_fig_caption_quote = None
             last_was_image = True
             i += 1
             continue
 
         # Sub-label line immediately following a standalone image keeps `<figcaption>` attachable
-        if last_fig_attachable_quote == q_depth and last_was_image and _is_sublabel_line(unquoted):
+        if (
+            last_fig_attachable_quote == q_depth
+            and last_was_image
+            and _parse_sublabel_line(unquoted) is not None
+        ):
             last_was_image = False
             i += 1
             continue
 
-        # Captions: *Hình X.y:...* (ONLY when preceded by an attachable figure/grid/table/code block)
-        # OR **Bảng X.y:** (when actually followed by a table)
-        if _FIG_CAPTION_LINE_RE.match(unquoted):
-            if last_fig_attachable_quote == q_depth:
+        # Captions:
+        # 1) Hình/Figure caption:
+        #    - Trailing after attachable media (image/grid/table/code/display-math) -> +1
+        #    - 2nd+ consecutive trailing caption (ONLY on image figures where `last_fig_allows_multi`):
+        #      if followed by media, pending for NEXT media (+1); otherwise joined via `<br>` (+0)
+        #    - Pending ABOVE attachable media (table/image/code) -> +1
+        if _parse_figure_caption(unquoted) is not None:
+            if last_fig_attachable_quote == q_depth and not (
+                last_block_had_top_caption
+                and _is_followed_by_attachable_media(i + 1, q_depth, allow_code=True)
+            ):
                 captions += 1
-            last_fig_attachable_quote = None
+                last_fig_attachable_quote = None
+                last_was_fig_caption_quote = q_depth if last_fig_allows_multi else None
+                last_fig_allows_multi = False
+                pending_top_caption_quote = None
+                last_block_had_top_caption = False
+            elif last_was_fig_caption_quote == q_depth:
+                if _is_followed_by_attachable_media(i + 1, q_depth, allow_code=True):
+                    captions += 1
+                    last_was_fig_caption_quote = None
+                    pending_top_caption_quote = q_depth
+                # else: merged with `<br>` inside previous `<figcaption>` -> +0, keep flag
+            else:
+                if _is_followed_by_attachable_media(i + 1, q_depth, allow_code=True):
+                    captions += 1
+                    pending_top_caption_quote = q_depth
+                else:
+                    pending_top_caption_quote = None
+                last_fig_attachable_quote = None
+                last_fig_allows_multi = False
+                last_was_fig_caption_quote = None
+                last_block_had_top_caption = False
             last_was_image = False
             i += 1
             continue
 
-        if _TABLE_CAPTION_LINE_RE.match(unquoted):
-            nxt_idx, nxt_q, nxt_u = _next_nonblank_unquoted(i + 1, q_depth)
-            is_followed_by_table = False
-            if nxt_idx < n and nxt_q == q_depth:
-                if re.match(r"^<table\b", nxt_u, flags=re.IGNORECASE):
-                    is_followed_by_table = True
-                elif "|" in nxt_u and nxt_idx + 1 < n:
-                    nxt2_q, nxt2_u = _quote_depth_and_unquote(lines[nxt_idx + 1])
-                    if nxt2_q == q_depth and _is_sep(nxt2_u.strip()):
-                        is_followed_by_table = True
-            if is_followed_by_table:
+        # 2) Bảng/Table caption: pending ABOVE GFM table, raw HTML `<table>`, or image -> +1
+        if _parse_table_caption(unquoted) is not None:
+            if _is_followed_by_attachable_media(i + 1, q_depth, allow_code=False):
                 captions += 1
+                pending_top_caption_quote = q_depth
+            else:
+                pending_top_caption_quote = None
             last_fig_attachable_quote = None
+            last_fig_allows_multi = False
+            last_was_fig_caption_quote = None
+            last_block_had_top_caption = False
             last_was_image = False
             i += 1
             continue
 
         # Exercise prompts under Bài tập / Exercises / Problems
-        if not is_quoted and in_exercises and _HTML_GATE_EXERCISE_RE.match(stripped):
+        if not is_quoted and in_exercises and _parse_exercise_prompt(stripped) is not None:
             exercises += 1
 
         last_fig_attachable_quote = None
+        last_fig_allows_multi = False
+        last_was_fig_caption_quote = None
+        pending_top_caption_quote = None
+        last_block_had_top_caption = False
         last_was_image = False
         i += 1
 
@@ -1014,15 +1180,18 @@ def verify_html(
     offline_strict: bool = False,
 ) -> GateReport:
     """Run the independent ``verify-html`` quality gate on a generated HTML file."""
-    path = Path(html_path).resolve()
+    path = nfc_path(html_path).resolve()
     raw_html = path.read_text(encoding="utf-8")
     soup = BeautifulSoup(raw_html, "html.parser")
 
     checks: list[CheckItem] = []
     checks.append(_check_zero_raw_latex(soup))
     checks.append(_check_zero_leaked_placeholders(soup))
+    checks.append(_check_no_escaped_html_tags(soup))
+    checks.append(_check_no_orphan_p_captions(soup))
     checks.append(_check_zero_merror(soup))
     checks.append(_check_zero_math_cdn(soup))
+    checks.append(_check_no_escaped_pipe_in_table_code(soup))
     if offline_strict:
         checks.append(_check_offline_strict_no_external(soup))
     checks.append(_check_html_images_exist(soup, path.parent))
@@ -1045,7 +1214,7 @@ def verify_html(
     }
 
     if md_path is not None:
-        md = Path(md_path).resolve()
+        md = nfc_path(md_path).resolve()
         parity_checks, md_counts, _ = _check_md_html_parity(soup, md)
         checks.extend(parity_checks)
         stats["md_file"] = str(md)

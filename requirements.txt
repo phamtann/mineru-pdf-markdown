@@ -6,3 +6,4 @@ beautifulsoup4>=4.12
 markdown-it-py>=3.0
 PyYAML>=6.0
 rich>=13.7
+tomli>=2.0; python_version < '3.11'

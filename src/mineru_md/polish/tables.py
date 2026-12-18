@@ -13,11 +13,17 @@ from __future__ import annotations
 import html as html_lib
 import re
 from dataclasses import dataclass, field
-from typing import Dict, List, Optional, Tuple
+from typing import Dict, List, Tuple
 
 from bs4 import BeautifulSoup, Tag
 
-from .spans import SpanMasker, is_escaped, iter_inline_math_spans, replace_spans
+from .spans import (
+    SpanMasker,
+    is_escaped,
+    iter_display_math_spans,
+    iter_inline_math_spans,
+    replace_spans,
+)
 
 
 @dataclass
@@ -30,11 +36,21 @@ class TableConvertResult:
 
 _TABLE_TAG_TOKEN_RE = re.compile(r"</?table\b[^>]*>", re.IGNORECASE)
 
-# Matches table caption lines like `BẢNG 10.1 Ký hiệu...`, `Bảng 10.1: ...`, `**BẢNG 10.1** ...`
+# Matches table caption lines like `BẢNG 10.1 Ký hiệu...`, `Bảng A.1: ...`, `**BẢNG 10.1:** ...`
 _TABLE_CAPTION_RE = re.compile(
-    r"^(?P<bq>(?:[ \t]*>[ \t]*)?)"
-    r"(?P<em_open>\*{1,2})?(?:BẢNG|Bảng|TABLE|Table)\s+(?P<num>\d+(?:\.\d+)*)(?P<em_mid>\*{1,2})?"
-    r"\s*(?::|\.|—|-)?\s*(?P<em_title>\*{1,2})?(?P<title>.+?)[ \t]*$"
+    r"^(?P<bq>(?:[ \t]*>[ \t]*)*)"
+    r"(?P<em_open>\*{1,2})?(?P<kw>BẢNG|Bảng|TABLE|Table)\s+"
+    r"(?P<num>(?:e?[A-Za-z]\.\d+(?:\.\d+)*|e\d+(?:\.\d+)*|\d+(?:\.\d+)*))"
+    r"(?P<sep_pre>\s*[:.—-])?(?P<em_mid>\*{1,2})?(?P<sep_post>\s*[:.—-])?"
+    r"[ \t]*(?P<title>.+?)[ \t]*$"
+)
+
+# Prose verbs indicating a narrative sentence referencing a table rather than a caption
+_PROSE_TABLE_REF_RE = re.compile(
+    r"^(?:\([a-zA-Z]\)\s+)?(?:minh họa|hiển thị|cho thấy|trình bày|mô tả|so sánh|"
+    r"chỉ ra|biểu diễn|liệt kê|cung cấp|tóm tắt|đưa ra|là\b|có\b|được\b|"
+    r"shows|illustrates|depicts|presents|compares|summarizes|lists|gives)\b",
+    re.IGNORECASE,
 )
 
 # Column-specifier environments whose `{c|c}` braces MUST NOT have `|` turned into `\mid`
@@ -81,12 +97,18 @@ def _sanitize_math_inner_pipes(inner: str) -> Tuple[str, int]:
 
     replaced = 0
 
-    # 1. Protect `\begin{array}{c|c}` / `\begin{tabular}{...}` column specifiers
+    # 1. Escape raw `|` -> `\|` inside `\begin{array}{c|c}` / `\begin{tabular}{...}` colspecs
+    #    so GFM never splits the table cell (and verify-md passes) without turning it into `\mid` or `\Vert`.
     saved_specs: List[Tuple[str, str]] = []
 
     def _mask_colspec(m: re.Match[str]) -> str:
+        nonlocal replaced
+        spec_inner = m.group(2)
+        escaped_spec = re.sub(r"(?<!\\)\|", r"\\|", spec_inner)
+        if escaped_spec != spec_inner:
+            replaced += 1
         tok = f"\uE022COLSPEC{len(saved_specs):03d}\uE023"
-        saved_specs.append((tok, m.group(0)))
+        saved_specs.append((tok, f"{m.group(1)}{escaped_spec}{m.group(3)}"))
         return tok
 
     work = _ARRAY_COLSPEC_RE.sub(_mask_colspec, inner)
@@ -115,10 +137,11 @@ def _sanitize_math_inner_pipes(inner: str) -> Tuple[str, int]:
     replaced += n_l + n_r + n_m
 
     # 4. Stack-based matcher for remaining raw `|` (handles simple pairs, multiple pairs,
-    #    nested `|a + |b||`, and conditional `P(A|B)` / `{x | x > 0}`)
+    #    nested `|a + |b||`, double-bar parallel/norm `$R_1 || R_2$` / `$||x||$`, and conditional `P(A|B)`)
     if "|" in work:
         tokens: List[str] = []
         open_stack: List[int] = []  # indices into `tokens` where `\lvert` was provisionally placed
+        norm_depth = 0
         m_len = len(work)
         pos = 0
 
@@ -163,6 +186,27 @@ def _sanitize_math_inner_pipes(inner: str) -> Tuple[str, int]:
                 prev_is_opener = True
                 prev_is_operand = False
 
+            # Handle double pipe `||` when not closing nested single `|...|`
+            if pos + 1 < m_len and work[pos + 1] == "|" and not open_stack:
+                after_double = _next_nonspace(pos + 1)
+                if norm_depth > 0 and prev_is_operand:
+                    norm_depth -= 1
+                    tokens.append(r" \Vert")
+                    replaced += 2
+                    pos += 2
+                    continue
+                if prev_is_opener and after_double != "" and after_double not in ")]},;":
+                    norm_depth += 1
+                    tokens.append(r"\Vert ")
+                    replaced += 2
+                    pos += 2
+                    continue
+                if prev_is_operand and after_double != "" and after_double not in ")]},;":
+                    tokens.append(r" \parallel ")
+                    replaced += 2
+                    pos += 2
+                    continue
+
             if open_stack and prev_is_operand and (
                 next_ch == ""
                 or next_ch in ")]}+-=<>*/,:;&|"
@@ -184,7 +228,7 @@ def _sanitize_math_inner_pipes(inner: str) -> Tuple[str, int]:
                 replaced += 1
             pos += 1
 
-        # Any unclosed provisional `\lvert` becomes `\mid` (if preceded by operand) or `\vert`
+        # Any unclosed provisional `\lvert` becomes `\vert`
         for tok_idx in open_stack:
             tokens[tok_idx] = r" \vert "
 
@@ -199,12 +243,19 @@ def _sanitize_math_inner_pipes(inner: str) -> Tuple[str, int]:
 
 
 def sanitize_math_pipes_in_cell(cell_text: str) -> Tuple[str, int]:
-    """Convert raw `|...|` inside `$...$` math within a table cell to `\\lvert...\\rvert`.
+    """Convert raw `|...|` inside `$...$` and `$$...$$` math within a table cell to GFM-safe LaTeX.
 
     Also escapes any remaining unescaped raw `|` outside math (INCLUDING inside inline code
     spans, as required by GFM table parsing) to `\\|` so GFM column boundaries never break.
     """
     replaced = 0
+
+    def _fix_display_math(raw_span: str) -> str:
+        nonlocal replaced
+        inner = raw_span[2:-2]
+        fixed_inner, count = _sanitize_math_inner_pipes(inner)
+        replaced += count
+        return f"$${fixed_inner}$$"
 
     def _fix_inline_math(raw_span: str) -> str:
         nonlocal replaced
@@ -213,7 +264,8 @@ def sanitize_math_pipes_in_cell(cell_text: str) -> Tuple[str, int]:
         replaced += count
         return f"${fixed_inner}$"
 
-    out = replace_spans(cell_text, iter_inline_math_spans(cell_text), _fix_inline_math)
+    out = replace_spans(cell_text, iter_display_math_spans(cell_text), _fix_display_math)
+    out = replace_spans(out, iter_inline_math_spans(out), _fix_inline_math)
 
     # Escape any remaining unescaped raw `|` outside `$...$` / `$$...$$`
     # IMPORTANT: Do NOT mask inline code (`mask_inline_code=False`) because GFM splits
@@ -315,6 +367,30 @@ def _render_cell_inline_markdown(cell: Tag) -> str:
             if src:
                 parts.append(f"![{alt}]({src})")
             return
+        if name == "a":
+            href = str(node.get("href") or "").strip()
+            label = _extract_inner(node).strip()
+            if href and label:
+                parts.append(f"[{label}]({href})")
+            elif label:
+                parts.append(label)
+            elif href:
+                parts.append(href)
+            return
+        if name == "table":
+            # Flatten simple nested <table> (without colspan/rowspan) inline for GFM compatibility
+            nested_rows: List[str] = []
+            for ntr in _direct_table_rows(node):
+                ncells = [
+                    _render_cell_inline_markdown(nc).strip()
+                    for nc in ntr.find_all(["th", "td"], recursive=False)
+                ]
+                ncells = [nc for nc in ncells if nc]
+                if ncells:
+                    nested_rows.append("; ".join(ncells))
+            if nested_rows:
+                parts.append("<br>".join(nested_rows))
+            return
         for child in node.children:
             _walk(child)
 
@@ -374,7 +450,25 @@ def _is_short_or_value_cell(cell: str) -> bool:
     return len(s) <= 16 and len(s.split()) <= 2
 
 
-def _choose_column_alignment(col_cells: List[str], header: str) -> str:
+def _direct_table_rows(table_tag: Tag) -> List[Tag]:
+    """Return direct `<tr>` children of `table_tag` (including under `thead`/`tbody`/`tfoot`),
+    excluding `<tr>` elements belonging to nested `<table>` blocks.
+    """
+    rows: List[Tag] = []
+    for child in table_tag.children:
+        if not isinstance(child, Tag):
+            continue
+        cname = child.name.lower()
+        if cname == "tr":
+            rows.append(child)
+        elif cname in ("thead", "tbody", "tfoot"):
+            rows.extend(child.find_all("tr", recursive=False))
+    if not rows:
+        rows = table_tag.find_all("tr")
+    return rows
+
+
+def _choose_column_alignment(col_cells: List[str]) -> str:
     """Auto-align column: `:---:` for short/numeric/value columns, `:---` for descriptive text."""
     non_empty = [c.strip() for c in col_cells if c.strip()]
     if not non_empty:
@@ -409,17 +503,7 @@ def _format_clean_html_table(table_tag: Tag) -> str:
             caption_html = f"  <caption>{cap_inner}</caption>\n"
 
     # Only iterate direct rows of this table (or rows under thead/tbody/tfoot of this table, not nested tables)
-    rows: List[Tag] = []
-    for child in table_tag.children:
-        if not isinstance(child, Tag):
-            continue
-        cname = child.name.lower()
-        if cname == "tr":
-            rows.append(child)
-        elif cname in ("thead", "tbody", "tfoot"):
-            rows.extend(child.find_all("tr", recursive=False))
-    if not rows:
-        rows = table_tag.find_all("tr")
+    rows = _direct_table_rows(table_tag)
 
     rows_html: List[str] = []
     for tr in rows:
@@ -427,7 +511,7 @@ def _format_clean_html_table(table_tag: Tag) -> str:
         for cell in tr.find_all(["th", "td"], recursive=False):
             tag_name = cell.name.lower()
             attrs = []
-            for attr in ("colspan", "rowspan", "align", "style"):
+            for attr in ("colspan", "rowspan", "align"):
                 val = cell.get(attr)
                 if val is not None:
                     val_str = " ".join(val) if isinstance(val, list) else str(val)
@@ -452,19 +536,20 @@ def html_table_to_gfm(html: str) -> Tuple[str, bool, int]:
     """Convert a single HTML `<table>...</table>` snippet to GFM Markdown.
 
     Returns `(rendered_text, converted_to_gfm, math_pipes_fixed)`.
-    If the table has `colspan > 1`, `rowspan > 1`, or a nested `<table>`, returns
-    clean centered HTML with `converted_to_gfm = False`.
+    If any cell (outer or nested) has `colspan > 1` or `rowspan > 1`, returns
+    clean centered HTML with `converted_to_gfm = False`. Simple nested tables
+    without merged cells are flattened cleanly into GFM so Gate 1 passes.
     """
     soup = BeautifulSoup(html, "html.parser")
     table = soup.find("table")
     if table is None:
         return html, False, 0
 
-    if _has_merged_cells(table) or table.find("table") is not None:
+    if _has_merged_cells(table):
         return _format_clean_html_table(table), False, 0
 
     raw_rows: List[Tuple[bool, List[str]]] = []
-    for tr in table.find_all("tr"):
+    for tr in _direct_table_rows(table):
         cells = tr.find_all(["th", "td"], recursive=False)
         if not cells:
             continue
@@ -497,7 +582,7 @@ def html_table_to_gfm(html: str) -> Tuple[str, bool, int]:
     alignments: List[str] = []
     for col_idx in range(num_cols):
         col_vals = [r[col_idx] for r in body_rows] if body_rows else [header[col_idx]]
-        alignments.append(_choose_column_alignment(col_vals, header[col_idx]))
+        alignments.append(_choose_column_alignment(col_vals))
 
     def _fmt_row(row: List[str]) -> str:
         # Clean formatting for bold section divider rows: `| **Section** | | ... |`
@@ -528,24 +613,153 @@ def html_table_to_gfm(html: str) -> Tuple[str, bool, int]:
     return "\n".join(lines), True, pipes_fixed
 
 
-def _fix_pipes_in_existing_gfm_tables(text: str) -> Tuple[str, int]:
-    """Scan pre-existing GFM Markdown tables (including inside callouts/blockquotes)
-    and convert `|...|` inside `$...$` to `\\lvert...\\rvert`.
+def _split_unescaped_pipes(s: str) -> List[str]:
+    """Split `s` on unescaped `|` characters (even-backslash safe)."""
+    parts: List[str] = []
+    start = 0
+    for idx, ch in enumerate(s):
+        if ch == "|" and not is_escaped(s, idx):
+            parts.append(s[start:idx])
+            start = idx + 1
+    parts.append(s[start:])
+    return parts
+
+
+def _split_gfm_row_cells(rest: str, expected_cols: int) -> Tuple[str, List[str], str]:
+    """Split a GFM table row body (after blockquote prefix) into `(lead, cells, trail)`
+    strictly per-cell, keeping raw `|` inside `$...$` / `$$...$$` math together ONLY when
+    the row has more `|` separators than `expected_cols`.
+    """
+    m_lead = re.match(r"^([ \t]*\|?)", rest)
+    lead = m_lead.group(1) if m_lead else ""
+    body = rest[len(lead) :]
+    trail = ""
+    if body:
+        m_trail = re.search(r"(\|[ \t]*)$", body)
+        if m_trail and not is_escaped(body, m_trail.start()):
+            trail = m_trail.group(1)
+            body = body[: m_trail.start()]
+
+    raw_parts = _split_unescaped_pipes(body)
+    if len(raw_parts) <= expected_cols:
+        return lead, raw_parts, trail
+
+    # Row has extra raw `|` characters (inside math spans): scan left-to-right keeping
+    # balanced non-currency `$...$` / `$$...$$` spans intact within a single cell.
+    cells: List[str] = []
+    start = 0
+    in_disp = False
+    in_inline = False
+    in_code_ticks = 0
+    i = 0
+    n = len(body)
+    while i < n:
+        ch = body[i]
+        if ch == "`" and not in_disp and not in_inline and not is_escaped(body, i):
+            j = i
+            while j < n and body[j] == "`":
+                j += 1
+            ticks = j - i
+            if in_code_ticks == 0:
+                in_code_ticks = ticks
+            elif in_code_ticks == ticks:
+                in_code_ticks = 0
+            i = j
+            continue
+        if in_code_ticks == 0 and ch == "$" and not is_escaped(body, i):
+            if i + 1 < n and body[i + 1] == "$":
+                if not in_inline:
+                    in_disp = not in_disp
+                i += 2
+                continue
+            if not in_disp:
+                if not in_inline:
+                    # Do NOT treat currency-at-cell-end (`$10 |`) as opening inline math!
+                    if not re.match(r"^\d+(?:[.,]\d+)*[ \t]*(?:\||$)", body[i + 1 :]):
+                        in_inline = True
+                else:
+                    in_inline = False
+            i += 1
+            continue
+        if (
+            ch == "|"
+            and not is_escaped(body, i)
+            and not in_disp
+            and not in_inline
+            and in_code_ticks == 0
+        ):
+            cells.append(body[start:i])
+            start = i + 1
+        i += 1
+
+    # If an unclosed stray `$` left math open at EOL, split the trailing segment on `|`
+    # so we never collapse unrelated columns together.
+    tail_seg = body[start:]
+    if in_inline or in_disp:
+        cells.extend(_split_unescaped_pipes(tail_seg))
+    else:
+        cells.append(tail_seg)
+    return lead, cells, trail
+
+
+def _fix_pipes_in_existing_gfm_tables(text: str) -> Tuple[str, int, int]:
+    """Scan pre-existing GFM Markdown tables (including inside nested callouts/blockquotes),
+    sanitize raw `|` inside `$...$` and `$$...$$` math strictly PER-CELL, and auto-align
+    all-bare `| --- | --- |` separator rows using `_choose_column_alignment()`.
     """
     lines = text.split("\n")
     out_lines: List[str] = []
     fixed = 0
+    aligned_tables = 0
 
     i = 0
     n = len(lines)
     sep_re = re.compile(
-        r"^(?P<bq>(?:[ \t]*>[ \t]*)?)[ \t]*\|?(?:[ \t]*:?-{2,}:?[ \t]*\|)+[ \t]*:?-{2,}:?[ \t]*\|?[ \t]*$"
+        r"^(?P<bq>(?:[ \t]*>[ \t]*)*)[ \t]*\|?(?:[ \t]*:?-{2,}:?[ \t]*\|)+[ \t]*:?-{2,}:?[ \t]*\|?[ \t]*$"
     )
-    bq_strip_re = re.compile(r"^(?P<bq>(?:[ \t]*>[ \t]*)?)(?P<rest>.*)$")
+    bq_strip_re = re.compile(r"^(?P<bq>(?:[ \t]*>[ \t]*)*)(?P<rest>.*)$")
 
     def _strip_bq(line: str) -> Tuple[str, str]:
         m = bq_strip_re.match(line)
         return (m.group("bq") or "", m.group("rest")) if m else ("", line)
+
+    def _split_sep_cells(sep_rest: str) -> List[str]:
+        s = sep_rest.strip()
+        if s.startswith("|"):
+            s = s[1:]
+        if s.endswith("|"):
+            s = s[:-1]
+        return s.split("|")
+
+    def _count_sep_cols(sep_rest: str) -> int:
+        return max(1, len(_split_sep_cells(sep_rest)))
+
+    def _fix_cell_math(cell: str) -> str:
+        nonlocal fixed
+        if "$" not in cell or "|" not in cell:
+            return cell
+
+        def _fix_disp(raw_span: str) -> str:
+            nonlocal fixed
+            inner = raw_span[2:-2]
+            if "|" not in inner:
+                return raw_span
+            fixed_inner, cnt = _sanitize_math_inner_pipes(inner)
+            fixed += cnt
+            return f"$${fixed_inner}$$"
+
+        def _fix_inline(raw_span: str) -> str:
+            nonlocal fixed
+            inner = raw_span[1:-1]
+            if "|" not in inner:
+                return raw_span
+            fixed_inner, cnt = _sanitize_math_inner_pipes(inner)
+            fixed += cnt
+            return f"${fixed_inner}$"
+
+        res = replace_spans(cell, iter_display_math_spans(cell), _fix_disp)
+        res = replace_spans(res, iter_inline_math_spans(res), _fix_inline)
+        return res
 
     while i < n:
         if i + 1 < n:
@@ -553,6 +767,9 @@ def _fix_pipes_in_existing_gfm_tables(text: str) -> Tuple[str, int]:
             bq0, rest0 = _strip_bq(lines[i])
             if m_sep and "|" in rest0 and (m_sep.group("bq") or "").count(">") == bq0.count(">"):
                 bq_depth = bq0.count(">")
+                sep_bq, sep_rest = _strip_bq(lines[i + 1])
+                sep_cells = _split_sep_cells(sep_rest)
+                expected_cols = max(1, len(sep_cells))
                 table_block = [lines[i], lines[i + 1]]
                 j = i + 2
                 while j < n:
@@ -563,39 +780,69 @@ def _fix_pipes_in_existing_gfm_tables(text: str) -> Tuple[str, int]:
                     else:
                         break
 
+                rebuilt_rows: List[str] = []
+                parsed_rows_cells: List[List[str]] = []
                 for idx, row in enumerate(table_block):
-                    if idx == 1 or "$" not in row:
-                        out_lines.append(row)
+                    if idx == 1:
+                        rebuilt_rows.append(row)
                         continue
+                    row_bq, row_rest = _strip_bq(row)
+                    lead, cells, trail = _split_gfm_row_cells(row_rest, expected_cols)
+                    if "$" in row:
+                        cells = [_fix_cell_math(c) for c in cells]
+                        rebuilt_rows.append(row_bq + lead + "|".join(cells) + trail)
+                    else:
+                        rebuilt_rows.append(row)
+                    padded = [c.strip() for c in cells] + [""] * max(0, expected_cols - len(cells))
+                    parsed_rows_cells.append(padded[:expected_cols])
 
-                    def _fix_row_math(raw_span: str) -> str:
-                        nonlocal fixed
-                        inner = raw_span[1:-1]
-                        if "|" not in inner:
-                            return raw_span
-                        # Guard against cross-cell currency `$10 | ok | $20`:
-                        # If inner starts with `<digits> | ` and has plain prose between pipes without
-                        # LaTeX commands, do NOT treat it as a single inline math expression!
-                        if (
-                            re.match(r"^\d+(?:[.,]\d+)*[ \t]*\|", inner)
-                            and "\\" not in inner
-                            and not re.search(r"[_^=<>]", inner)
-                        ):
-                            return raw_span
-                        fixed_inner, cnt = _sanitize_math_inner_pipes(inner)
-                        fixed += cnt
-                        return f"${fixed_inner}$"
+                # Auto-align all-bare `| --- | --- |` separator rows (no explicit `:` markers).
+                # Once aligned to `:---:` / `:---`, every cell has `:`, making this 100% idempotent.
+                if all(":" not in sc for sc in sep_cells):
+                    data_rows = parsed_rows_cells[1:] if len(parsed_rows_cells) > 1 else parsed_rows_cells[:1]
+                    alignments: List[str] = []
+                    for col_idx in range(expected_cols):
+                        col_vals = [r[col_idx] for r in data_rows]
+                        alignments.append(_choose_column_alignment(col_vals))
+                    indent_m = re.match(r"^[ \t]*", sep_rest)
+                    lead_ws = indent_m.group(0) if indent_m else ""
+                    new_sep = f"{sep_bq}{lead_ws}| " + " | ".join(alignments) + " |"
+                    if new_sep != rebuilt_rows[1]:
+                        rebuilt_rows[1] = new_sep
+                        aligned_tables += 1
 
-                    new_row = replace_spans(row, iter_inline_math_spans(row), _fix_row_math)
-                    out_lines.append(new_row)
-
+                out_lines.extend(rebuilt_rows)
                 i = j
                 continue
 
         out_lines.append(lines[i])
         i += 1
 
-    return "\n".join(out_lines), fixed
+    return "\n".join(out_lines), fixed, aligned_tables
+
+
+def _extract_table_caption_title(m: re.Match[str]) -> str:
+    """Extract caption title from `_TABLE_CAPTION_RE` without breaking trailing `**bold**` terms."""
+    raw = (m.group("title") or "").strip()
+    em_open = m.group("em_open") or ""
+    em_mid = m.group("em_mid") or ""
+    if em_open and not em_mid:
+        # Caption wrapper opened before keyword and was not closed after number (`**Bảng 10.1: Title**`)
+        if raw.endswith(em_open):
+            raw = raw[: -len(em_open)].strip()
+    else:
+        # Label is balanced or unemphasized: only unwrap if the ENTIRE title is a single outer emphasis pair
+        for marker in ("**", "*"):
+            mlen = len(marker)
+            if (
+                len(raw) > 2 * mlen
+                and raw.startswith(marker)
+                and raw.endswith(marker)
+                and marker not in raw[mlen:-mlen]
+            ):
+                raw = raw[mlen:-mlen].strip()
+                break
+    return raw
 
 
 def normalize_table_captions(text: str) -> Tuple[str, int]:
@@ -622,11 +869,22 @@ def normalize_table_captions(text: str) -> Tuple[str, int]:
         if m:
             bq = m.group("bq") or ""
             in_bq = ">" in bq
+            kw = m.group("kw")
             num = m.group("num")
-            raw_title = m.group("title").strip()
-            # Only strip trailing `*`/`**` if the caption itself was wrapped in emphasis
-            if m.group("em_open") or m.group("em_title"):
-                raw_title = re.sub(r"\*{1,2}$", "", raw_title).strip()
+            raw_title = _extract_table_caption_title(m)
+
+            # Guard against narrative prose sentences starting with `Bảng 10.1 trình bày ...`
+            is_strict_caption = (
+                kw in ("BẢNG", "TABLE")
+                or bool(m.group("em_open"))
+                or bool(m.group("sep_pre") or m.group("sep_post"))
+            )
+            if not is_strict_caption and (
+                _PROSE_TABLE_REF_RE.match(raw_title) or len(raw_title) > 160
+            ):
+                out.append(line)
+                i += 1
+                continue
 
             # Merge hard-break (`  \n`) wrapped multi-line table captions
             cap_end = i + 1
@@ -664,11 +922,12 @@ def normalize_table_captions(text: str) -> Tuple[str, int]:
 
 
 def convert_tables_in_markdown(text: str) -> TableConvertResult:
-    """Convert HTML `<table>` blocks to GFM (preserving colspan/rowspan/nested), sanitize math pipes, and format captions."""
+    """Convert HTML `<table>` blocks to GFM (preserving colspan/rowspan), sanitize math pipes, and format captions."""
     masker = SpanMasker(
         mask_frontmatter=True,
         mask_fenced_code=True,
         mask_inline_code=True,
+        mask_html_code=False,
         mask_html_comments=True,
     )
     masked = masker.mask(text)
@@ -677,6 +936,7 @@ def convert_tables_in_markdown(text: str) -> TableConvertResult:
         "html_tables_converted": 0,
         "html_tables_preserved": 0,
         "table_math_pipes_fixed": 0,
+        "gfm_tables_aligned": 0,
         "table_captions_normalized": 0,
     }
 
@@ -722,9 +982,10 @@ def convert_tables_in_markdown(text: str) -> TableConvertResult:
     else:
         work = masked
 
-    # Also sanitize math pipes in already-existing GFM tables (including inside callouts)
-    work, existing_pipes = _fix_pipes_in_existing_gfm_tables(work)
+    # Also sanitize math pipes and auto-align bare `---` separators in existing GFM tables
+    work, existing_pipes, aligned_tables = _fix_pipes_in_existing_gfm_tables(work)
     stats["table_math_pipes_fixed"] += existing_pipes
+    stats["gfm_tables_aligned"] = aligned_tables
 
     # Format captions immediately above tables as `**Bảng X.y:** <Title>`
     work, caps = normalize_table_captions(work)

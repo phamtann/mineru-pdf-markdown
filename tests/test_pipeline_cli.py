@@ -1137,18 +1137,19 @@ def test_polish_inserts_h1_for_h2_only_chapter_and_passes_md_html_gates(tmp_path
     assert main(["--no-color", "verify-md", str(polished_md)]) == 0
 
     # Stage 4 + Gate 2: build-html -> verify-html --md must PASS (100% heading parity)
-    if _has_js_and_katex():
-        html_out = tmp_path / "ch01_h2_only.html"
-        assert main([
-            "--no-color",
-            "build-html",
-            str(polished_md),
-            "-o",
-            str(html_out),
-            "--offline-strict",
-            "--no-auto-katex",
-        ]) == 0
-        assert main(["--no-color", "verify-html", str(html_out), "--md", str(polished_md)]) == 0
+    if not _has_js_and_katex():
+        pytest.skip("JS runtime or external KaTeX cache not readable in this environment")
+    html_out = tmp_path / "ch01_h2_only.html"
+    assert main([
+        "--no-color",
+        "build-html",
+        str(polished_md),
+        "-o",
+        str(html_out),
+        "--offline-strict",
+        "--no-auto-katex",
+    ]) == 0
+    assert main(["--no-color", "verify-html", str(html_out), "--md", str(polished_md)]) == 0
 
 
 # ---------------------------------------------------------------------------
@@ -1439,11 +1440,13 @@ def test_book_incremental_build_index_preserves_earlier_chapters_and_js_syntax(
     assert res.ok is True
     assert res.index_html_path is not None and res.index_html_path.is_file()
     idx_html = res.index_html_path.read_text(encoding="utf-8")
+    from urllib.parse import quote
+
     # Both Chapter 1 (previously built) and Chapter 2 (current run) are preserved with Vietnamese titles!
     assert "Chương 1: Trừu tượng hóa số" in idx_html
     assert "Chương 2: Mạch tổ hợp" in idx_html
-    assert "ch01_digital_abstraction/Chương 01 - Trừu tượng hóa số.html" in idx_html
-    assert "ch02_combinational_logic/Chương 02 - Mạch tổ hợp.html" in idx_html
+    assert f"ch01_digital_abstraction/{quote('Chương 01 - Trừu tượng hóa số.html', safe='')}" in idx_html
+    assert f"ch02_combinational_logic/{quote('Chương 02 - Mạch tổ hợp.html', safe='')}" in idx_html
 
     # Validate inline JS syntax in index.html if a JS runtime is installed
     try:
@@ -1716,9 +1719,10 @@ def test_cli_modal_status_deploy_run_and_error_handling(
     # 2. modal deploy (mocked -> rc=0)
     dep_calls = {}
 
-    def _fake_deploy(worker_path=None, token_id=None, token_secret=None, timeout=900):
+    def _fake_deploy(worker_path=None, token_id=None, token_secret=None, timeout=900, profile=None):
         dep_calls["worker_path"] = worker_path
         dep_calls["timeout"] = timeout
+        dep_calls["profile"] = profile
         return True, "App mineru-pdf-markdown deployed."
 
     monkeypatch.setattr("mineru_md.cli.deploy_modal_worker", _fake_deploy)
@@ -1921,5 +1925,914 @@ def test_book_run_modal_dry_run_parallel_and_partial_salvage(
     assert res_partial.chapters[0].status == "done"
     assert res_partial.chapters[1].status == "failed"
     assert "L4 container timeout" in res_partial.chapters[1].errors[0]
+
+
+# ---------------------------------------------------------------------------
+# 6. Wave 2 Regression Tests: Config Precedence, verify-html Parity, Vault
+#    Checkpoints, book publish, audit-images Contact Sheet, Unified CLI & Full Coverage
+# ---------------------------------------------------------------------------
+
+
+def test_cli_config_precedence_modal_book_convert_pipeline(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify CLI > env > toml > defaults on modal run, book run, convert, and pipeline."""
+    toml_path = tmp_path / "mineru-md.toml"
+    toml_path.write_text(
+        """
+[mineru]
+ocr = true
+enable_formula = false
+enable_table = false
+
+[modal]
+tier = "advanced"
+pages_per_split = 15
+max_parallel = 2
+function_name = "toml_fn"
+""".strip(),
+        encoding="utf-8",
+    )
+    pdf = _make_outlined_book_pdf(tmp_path / "prec.pdf")
+
+    # 1) modal run without --tier/--pages-per-split/--max-parallel inherits toml/env!
+    captured_modal = {}
+
+    def _fake_modal_run(pdf_paths, dest_dir, opts=None, *, progress_cb=None):
+        captured_modal["opts"] = opts
+        d = dest_dir / pdf_paths[0].stem
+        d.mkdir(parents=True, exist_ok=True)
+        md = d / f"{pdf_paths[0].stem}.md"
+        md.write_text("# OK\n", encoding="utf-8")
+        return ModalRemoteResult(
+            app_name=opts.app_name,
+            function_name=opts.function_name,
+            tier=opts.tier,
+            items=[(
+                pdf_paths[0],
+                ConsolidateResult(
+                    output_dir=d,
+                    markdown_files=[md],
+                    merged_markdown=md,
+                    images_dir=d / "images",
+                    parts_count=1,
+                    images_total=0,
+                    images_unique=0,
+                    images_deduplicated=0,
+                ),
+            )],
+            elapsed_seconds=0.5,
+        )
+
+    monkeypatch.setattr("mineru_md.cli.run_mineru_on_modal", _fake_modal_run)
+    rc = main([
+        "--no-color", "--config", str(toml_path),
+        "modal", "run", str(pdf), "-o", str(tmp_path / "m_out"),
+        "--password", "secret123",
+    ])
+    assert rc == 0
+    assert captured_modal["opts"].tier == "advanced"
+    assert captured_modal["opts"].pages_per_split == 15
+    assert captured_modal["opts"].max_parallel == 2
+    assert captured_modal["opts"].function_name == "toml_fn"
+    assert captured_modal["opts"].password == "secret123"
+
+    # Explicit CLI overrides win over toml
+    rc2 = main([
+        "--no-color", "--config", str(toml_path),
+        "modal", "run", str(pdf), "-o", str(tmp_path / "m_out2"),
+        "--tier", "basic", "--pages-per-split", "10", "--max-parallel", "3",
+        "--modal-function", "cli_fn",
+    ])
+    assert rc2 == 0
+    assert captured_modal["opts"].tier == "basic"
+    assert captured_modal["opts"].pages_per_split == 10
+    assert captured_modal["opts"].max_parallel == 3
+    assert captured_modal["opts"].function_name == "cli_fn"
+
+    # 2) book run --dry-run without --tier inherits cfg.modal.tier ("advanced")
+    dry_json = tmp_path / "book_prec.json"
+    rc_book = main([
+        "--no-color", "--config", str(toml_path),
+        "book", "run", str(pdf), "-o", str(tmp_path / "b_out"),
+        "--chapters", "1", "--no-appendix", "--backend", "modal",
+        "--dry-run", "--json-report", str(dry_json),
+    ])
+    assert rc_book == 0
+    bdata = json.loads(dry_json.read_text(encoding="utf-8"))
+    assert "L4/advanced" in bdata["chapters"][0]["message"]
+
+    # 3) convert & pipeline respect toml ocr=true, enable_formula=false, enable_table=false
+    seen_ex_opts = []
+
+    class _FakeBackend:
+        name = "cloud"
+
+        def extract(self, pdf_p, out_d, opts):
+            seen_ex_opts.append(opts)
+            out_d.mkdir(parents=True, exist_ok=True)
+            md = out_d / f"{pdf_p.stem}.md"
+            md.write_text("# Converted\n", encoding="utf-8")
+            from mineru_md.extract import ExtractResult
+
+            return ExtractResult(
+                backend="cloud",
+                input_path=pdf_p,
+                output_dir=out_d,
+                markdown_files=[md],
+                merged_markdown=md,
+                images_dir=out_d / "images",
+                total_pages=1,
+            )
+
+    monkeypatch.setattr("mineru_md.cli.extract_cmds.create_backend", lambda name, cfg: _FakeBackend())
+    monkeypatch.setattr("mineru_md.pipeline.single.create_backend", lambda name, cfg: _FakeBackend())
+
+    assert main([
+        "--no-color", "--config", str(toml_path),
+        "convert", str(pdf), "-o", str(tmp_path / "c_out"), "--backend", "cloud",
+    ]) == 0
+    assert seen_ex_opts[-1].ocr is True
+    assert seen_ex_opts[-1].enable_formula is False
+    assert seen_ex_opts[-1].enable_table is False
+
+    assert main([
+        "--no-color", "--config", str(toml_path),
+        "pipeline", str(pdf), "-o", str(tmp_path / "p_out"),
+        "--backend", "cloud", "--to", "convert",
+    ]) == 0
+    assert seen_ex_opts[-1].ocr is True
+    assert seen_ex_opts[-1].enable_formula is False
+    assert seen_ex_opts[-1].enable_table is False
+
+
+def test_book_run_from_verify_html_auto_pairs_md_and_preserves_state(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """P0: `book run --from verify-html` must pair sibling .md (all 10 parity checks) & preserve .pipeline_state.json."""
+    stub_katex = _StubKaTeXRenderer()
+    monkeypatch.setattr("mineru_md.pipeline._build_katex_renderer", lambda cfg, kdir, auto: stub_katex)
+
+    book_pdf = _make_outlined_book_pdf(tmp_path / "verify_html_book.pdf")
+    out_dir = tmp_path / "vh_work"
+    ch_dir = out_dir / "chapters" / "ch01_digital_abstraction"
+    ch_dir.mkdir(parents=True)
+
+    raw_md = ch_dir / "ch01_digital_abstraction.md"
+    raw_md.write_text("# Chapter 1\n\n## 1.1 Intro\n\nContent.\n", encoding="utf-8")
+    tr_md = ch_dir / "ch01_digital_abstraction.vi.md"
+    tr_md.write_text("# Chương 1: Trừu tượng hóa\n\n## 1.1 Giới thiệu\n\nNội dung.\n", encoding="utf-8")
+    pol_md = ch_dir / "Chương 01 - Trừu tượng hóa.md"
+    pol_md.write_text(
+        "---\ntitle: \"Chương 1: Trừu tượng hóa\"\ncssclasses: [textbook]\n---\n\n"
+        "# Chương 1: Trừu tượng hóa\n\n## 1.1 Giới thiệu\n\nNội dung với $V = IR$.\n",
+        encoding="utf-8",
+    )
+
+    # First build-html so HTML & .pipeline_state.json exist
+    res_build = run_book_pipeline(
+        BookPipelineOptions(
+            pdf_path=book_pdf,
+            output_dir=out_dir,
+            chapters_spec="1",
+            include_appendix=False,
+            from_stage="build-html",
+            to_stage="build-html",
+            offline_strict=True,
+            auto_install_katex=False,
+        )
+    )
+    assert res_build.ok is True
+    from mineru_md.pipeline import PIPELINE_STATE_FILENAME
+
+    # Seed full prior artifacts into .pipeline_state.json
+    state_path = ch_dir / PIPELINE_STATE_FILENAME
+    state_data = json.loads(state_path.read_text(encoding="utf-8"))
+    state_data["artifacts"]["raw_md"] = str(raw_md)
+    state_data["artifacts"]["translated_md"] = str(tr_md)
+    state_data["artifacts"]["polished_md"] = str(pol_md)
+    state_data["artifacts"]["active_md"] = str(pol_md)
+    state_path.write_text(json.dumps(state_data, ensure_ascii=False, indent=2), encoding="utf-8")
+
+    # 1. Run `--from verify-html` on healthy HTML: must PASS, run MD parity checks, and NOT wipe state!
+    res_vh = run_book_pipeline(
+        BookPipelineOptions(
+            pdf_path=book_pdf,
+            output_dir=out_dir,
+            chapters_spec="1",
+            include_appendix=False,
+            from_stage="verify-html",
+            to_stage="verify-html",
+            offline_strict=True,
+        )
+    )
+    assert res_vh.ok is True
+    vh_stage = res_vh.chapters[0].pipeline_result.stage_map()["verify-html"]
+    check_names = {c["name"] for c in vh_stage.details["checks"]}
+    # All 10 MD<->HTML parity checks only execute when md_path is paired!
+    parity_checks = {n for n in check_names if n.startswith("parity_")}
+    assert len(parity_checks) >= 10
+    assert "parity_headings" in parity_checks
+
+    # Prior artifacts in .pipeline_state.json MUST be preserved (not wiped to null!)
+    persisted = json.loads(state_path.read_text(encoding="utf-8"))
+    assert persisted["artifacts"]["raw_md"] == str(raw_md)
+    assert persisted["artifacts"]["translated_md"] == str(tr_md)
+    assert persisted["artifacts"]["polished_md"] == str(pol_md)
+    assert persisted["artifacts"]["active_md"] == str(pol_md)
+
+    # 2. Mutate polished .md to break heading parity -> `--from verify-html` MUST catch it and FAIL!
+    pol_md.write_text(
+        pol_md.read_text(encoding="utf-8") + "\n## 1.2 Mục mới chưa build HTML\n\nThêm đoạn.\n",
+        encoding="utf-8",
+    )
+    res_fail = run_book_pipeline(
+        BookPipelineOptions(
+            pdf_path=book_pdf,
+            output_dir=out_dir,
+            chapters_spec="1",
+            include_appendix=False,
+            from_stage="verify-html",
+            to_stage="verify-html",
+            offline_strict=True,
+        )
+    )
+    assert res_fail.ok is False
+
+
+def test_vault_safe_jsonl_checkpoints_redirected_outside_vault(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """P1: `.translate.jsonl`, `.fix.jsonl`, `.llm_polish.jsonl` must NEVER be created inside an Obsidian vault."""
+    from mineru_md.llm.client import ChatResponse
+    from mineru_md.pipeline import resolve_checkpoint_path
+
+    vault = tmp_path / "MyObsidianVault"
+    (vault / ".obsidian").mkdir(parents=True)
+    book_dir = vault / "Books" / "DDCA"
+    book_dir.mkdir(parents=True)
+    ext_cache = tmp_path / "ext_cache"
+    monkeypatch.setattr("mineru_md.pipeline.models.external_pipeline_state_dir", lambda: ext_cache)
+
+    out_md = book_dir / "ch01.vi.md"
+    for kind in ("translate", "fix", "llm_polish"):
+        ckpt = resolve_checkpoint_path(out_md, kind)
+        assert not str(ckpt.resolve()).startswith(str(vault.resolve()))
+        assert str(ckpt.resolve()).startswith(str(ext_cache.resolve()))
+
+    # Non-vault path stays local
+    work_md = tmp_path / "work" / "ch01.vi.md"
+    assert resolve_checkpoint_path(work_md, "translate").parent == work_md.parent.resolve()
+
+    # End-to-end CLI `fix --keep-checkpoint` inside vault writes zero .jsonl in vault
+    src_md = book_dir / "ch01.md"
+    src_md.write_text("# Chapter 1\n\nSimple paragraph for fixing.\n", encoding="utf-8")
+    fixed_md = book_dir / "ch01.fixed.md"
+
+    class _FakeClient:
+        provider = "deepseek"
+        model = "deepseek-flash"
+
+        def chat_response(self, system, user, **kw):
+            return ChatResponse(
+                text=user,
+                model="deepseek-flash",
+                finish_reason="stop",
+                prompt_tokens=20,
+                completion_tokens=20,
+            )
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr("mineru_md.cli.stage_cmds.build_llm_client_from_args", lambda args, cfg: _FakeClient())
+    rc = main([
+        "--no-color", "fix", str(src_md), "-o", str(fixed_md),
+        "--keep-checkpoint", "--workers", "2", "--max-cost-usd", "5.0",
+    ])
+    assert rc == 0
+    assert fixed_md.is_file()
+    assert list(vault.rglob("*.jsonl")) == []
+    assert any(ext_cache.rglob("*.fix.jsonl"))
+
+
+def test_book_publish_flat_layout_collision_resolution_dry_run_and_snippet_check(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """P1: `mineru-md book publish` handles flat layout, SHA-256 image collisions, dry-run, snippet/stale checks, and gates."""
+    from urllib.parse import quote
+
+    stub_katex = _StubKaTeXRenderer()
+    monkeypatch.setattr("mineru_md.pipeline._build_katex_renderer", lambda cfg, kdir, auto: stub_katex)
+
+    book_pdf = _make_outlined_book_pdf(tmp_path / "pub_book.pdf")
+    work_dir = tmp_path / "work_pub"
+    ch1_dir = work_dir / "chapters" / "ch01_digital_abstraction"
+    ch2_dir = work_dir / "chapters" / "ch02_combinational_logic"
+    ch1_dir.mkdir(parents=True)
+    ch2_dir.mkdir(parents=True)
+
+    # Identical shared image across ch1 & ch2 -> deduplicated cleanly
+    _make_png(ch1_dir / "images" / "shared.png", size=(320, 200), color=(30, 120, 200))
+    _make_png(ch2_dir / "images" / "shared.png", size=(320, 200), color=(30, 120, 200))
+
+    # Colliding filename `fig_1.png` with DIFFERENT content bytes!
+    _make_png(ch1_dir / "images" / "fig_1.png", size=(320, 200), color=(200, 40, 40))
+    _make_png(ch2_dir / "images" / "fig_1.png", size=(320, 200), color=(40, 200, 40))
+
+    ch1_md = ch1_dir / "Chương 01 - Trừu tượng hóa.md"
+    ch1_md.write_text(
+        "---\ntitle: \"Chương 1: Trừu tượng hóa\"\ncssclasses: [textbook]\n---\n\n"
+        "# Chương 1: Trừu tượng hóa\n\n"
+        "Giới thiệu với $V_{DD} = 1.2$.\n\n"
+        "![Hình 1.1](images/fig_1.png)\n\n"
+        "*Hình 1.1: Sơ đồ mạch chương 1.*\n\n"
+        "![Chung](images/shared.png)\n",
+        encoding="utf-8",
+    )
+    ch2_md = ch2_dir / "Chương 02 - Mạch tổ hợp.md"
+    ch2_md.write_text(
+        "---\ntitle: \"Chương 2: Mạch tổ hợp\"\ncssclasses: [textbook]\n---\n\n"
+        "# Chương 2: Mạch tổ hợp\n\n"
+        "Phân tích cổng logic với $Y = A + B$.\n\n"
+        "![Hình 2.1](images/fig_1.png)\n\n"
+        "*Hình 2.1: Sơ đồ mạch chương 2.*\n\n"
+        "![Chung](images/shared.png)\n",
+        encoding="utf-8",
+    )
+
+    # Build HTMLs & manifest in work_dir
+    res_build = run_book_pipeline(
+        BookPipelineOptions(
+            pdf_path=book_pdf,
+            output_dir=work_dir,
+            book_title="Digital Design RISC-V",
+            chapters_spec="1-2",
+            include_appendix=False,
+            from_stage="build-html",
+            to_stage="build-html",
+            offline_strict=True,
+            auto_install_katex=False,
+        )
+    )
+    assert res_build.ok is True
+
+    # Create mock Obsidian vault with missing CSS snippet and one stale file
+    vault = tmp_path / "ObsidianVault"
+    (vault / ".obsidian" / "snippets").mkdir(parents=True)
+    vault_book = vault / "Books" / "DDCA"
+    vault_book.mkdir(parents=True)
+    stale_file = vault_book / "Old_Stale_Chapter.md"
+    stale_file.write_text("# Old\n", encoding="utf-8")
+
+    # 1. --dry-run must NOT write any published files or images/
+    dry_report = tmp_path / "pub_dry.json"
+    rc_dry = main([
+        "--no-color", "book", "publish", str(work_dir), str(vault_book),
+        "--theme", "dark", "--offline-strict", "--dry-run", "--json-report", str(dry_report),
+    ])
+    assert rc_dry == 0
+    assert not (vault_book / "index.html").exists()
+    assert not (vault_book / "images").exists()
+    dry_data = json.loads(dry_report.read_text(encoding="utf-8"))
+    assert dry_data["dry_run"] is True
+    assert dry_data["image_collisions_resolved"] == 1
+    assert dry_data["snippet_status"] == "missing"
+    assert len(dry_data["stale_files"]) == 1
+
+    # 2. Live publish: copies flat .md/.html/images/, renames ch2 collision, rebuilds ch2 HTML, builds flat index.html, passes gates!
+    pub_report = tmp_path / "pub_live.json"
+    rc_pub = main([
+        "--no-color", "book", "publish", str(work_dir), str(vault_book),
+        "--theme", "dark", "--offline-strict", "--no-auto-katex",
+        "--json-report", str(pub_report),
+    ])
+    assert rc_pub == 0
+    pub_data = json.loads(pub_report.read_text(encoding="utf-8"))
+    assert pub_data["ok"] is True
+    assert pub_data["image_collisions_resolved"] == 1
+    assert pub_data["images_deduplicated_total"] == 1
+    assert (vault_book / "images" / "fig_1.png").is_file()
+    assert (vault_book / "images" / "ch02_combinational_logic_fig_1.png").is_file()
+    assert (vault_book / "images" / "shared.png").is_file()
+
+    # Ch2 published MD and rebuilt HTML must point to renamed image
+    pub_ch2_md = (vault_book / ch2_md.name).read_text(encoding="utf-8")
+    assert "images/ch02_combinational_logic_fig_1.png" in pub_ch2_md
+    assert "images/fig_1.png" not in pub_ch2_md
+    pub_ch2_html = (vault_book / f"{ch2_md.stem}.html").read_text(encoding="utf-8")
+    assert "images/ch02_combinational_logic_fig_1.png" in pub_ch2_html
+
+    # Flat index.html uses `./<encoded>.html` links
+    idx_html = (vault_book / "index.html").read_text(encoding="utf-8")
+    assert f"./{quote(f'{ch1_md.stem}.html', safe='')}" in idx_html
+    assert f"./{quote(f'{ch2_md.stem}.html', safe='')}" in idx_html
+    assert "chapters/" not in idx_html
+
+    # 3. Post-publish verify-html --offline-strict catches external URLs when not skipped
+    bad_html_src = ch1_dir / f"{ch1_md.stem}.html"
+    bad_html_src.write_text(
+        bad_html_src.read_text(encoding="utf-8").replace(
+            "</head>",
+            '<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Inter"></head>',
+        ),
+        encoding="utf-8",
+    )
+    rc_fail_gate = main([
+        "--no-color", "book", "publish", str(work_dir), str(vault_book),
+        "--theme", "dark", "--offline-strict", "--no-auto-katex",
+    ])
+    assert rc_fail_gate == 1
+    rc_skip = main([
+        "--no-color", "book", "publish", str(work_dir), str(vault_book),
+        "--theme", "dark", "--offline-strict", "--skip-verify", "--no-auto-katex",
+    ])
+    assert rc_skip == 0
+
+
+def test_cli_audit_images_contact_sheet_and_flagged_only(tmp_path: Path) -> None:
+    """P1: `audit-images --flagged-only --contact-sheet <path>` filters JSON and renders Pillow sheet."""
+    md_path = tmp_path / "chapter.md"
+    _make_png(tmp_path / "images" / "diagram.png", size=(480, 320), color=(40, 120, 210))
+    _make_png(tmp_path / "images" / "tiny.png", size=(20, 20), color=(255, 255, 255))
+    md_path.write_text(
+        "# Chương 1\n\n![Diagram](images/diagram.png)\n\n![Tiny](images/tiny.png)\n",
+        encoding="utf-8",
+    )
+    sheet_path = tmp_path / "review" / "sheet.jpg"
+    rep_path = tmp_path / "audit_flagged.json"
+
+    rc = main([
+        "--no-color", "audit-images", str(md_path),
+        "--flagged-only", "--contact-sheet", str(sheet_path),
+        "--json-report", str(rep_path),
+    ])
+    assert rc == 0
+    assert sheet_path.is_file() and sheet_path.stat().st_size > 100
+    data = json.loads(rep_path.read_text(encoding="utf-8"))
+    assert data["flagged_only"] is True
+    assert len(data["items"]) == 1
+    assert data["items"][0]["rel_path"] == "images/tiny.png"
+    assert data["contact_sheet_path"] == str(sheet_path.resolve())
+
+
+def test_modal_run_partial_failure_writes_json_report(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """P1: `modal run` catching ModalRunnerError with partial_result must still write --json-report and exit 1."""
+    p1 = _make_outlined_book_pdf(tmp_path / "m1.pdf")
+    p2 = _make_outlined_book_pdf(tmp_path / "m2.pdf")
+    out_dir = tmp_path / "modal_partial_out"
+    rep_path = tmp_path / "modal_partial_report.json"
+
+    def _partial_boom(pdf_paths, dest_dir, opts=None, *, progress_cb=None):
+        d1 = dest_dir / pdf_paths[0].stem
+        d1.mkdir(parents=True, exist_ok=True)
+        md1 = d1 / f"{pdf_paths[0].stem}.md"
+        md1.write_text("# Salvaged\n", encoding="utf-8")
+        con1 = ConsolidateResult(
+            output_dir=d1,
+            markdown_files=[md1],
+            merged_markdown=md1,
+            images_dir=d1 / "images",
+            parts_count=1,
+            images_total=0,
+            images_unique=0,
+            images_deduplicated=0,
+        )
+        partial = ModalRemoteResult(
+            app_name=opts.app_name,
+            function_name=opts.function_name,
+            tier=opts.tier,
+            items=[(pdf_paths[0], con1)],
+            failed_items=[(pdf_paths[1], "TimeoutError: container OOM")],
+            elapsed_seconds=3.2,
+        )
+        raise ModalRunnerError("1/2 PDFs failed", partial_result=partial)
+
+    monkeypatch.setattr("mineru_md.cli.run_mineru_on_modal", _partial_boom)
+    rc = main([
+        "--no-color", "modal", "run", str(p1), str(p2), "-o", str(out_dir),
+        "--json-report", str(rep_path),
+    ])
+    assert rc == 1
+    assert rep_path.is_file()
+    data = json.loads(rep_path.read_text(encoding="utf-8"))
+    assert data["ok"] is False
+    assert len(data["items"]) == 1
+    assert len(data["failed_items"]) == 1
+    assert "container OOM" in data["failed_items"][0]["error"]
+
+
+def test_cli_untested_subcommands_and_unified_flags_exit_codes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Cover split, merge, clean, fix (reject->exit 1), polish --llm (reject->exit 1), process, convert, and unified flags."""
+    from mineru_md.llm.client import ChatResponse
+
+    # 1. Unified parser flags check
+    parser = build_parser()
+    ns_crun = parser.parse_args([
+        "colab", "run", "a.pdf", "-o", "out",
+        "--password", "pw", "--provision-max-wait", "300",
+    ])
+    assert ns_crun.password == "pw"
+    assert ns_crun.provision_max_wait == 300
+
+    ns_pipe = parser.parse_args([
+        "pipeline", "a.pdf", "--backend", "colab", "--remote",
+        "--provision-max-wait", "120", "--modal-function", "fn_x",
+        "--max-cost-usd", "2.5",
+    ])
+    assert ns_pipe.colab_remote is True
+    assert ns_pipe.provision_max_wait == 120
+    assert ns_pipe.modal_function == "fn_x"
+    assert ns_pipe.max_cost_usd == pytest.approx(2.5)
+
+    ns_book = parser.parse_args([
+        "book", "run", "a.pdf", "-o", "out", "--backend", "colab", "--remote",
+        "--provision-max-wait", "180", "--modal-function", "fn_b",
+        "--max-cost-usd", "4.0",
+    ])
+    assert ns_book.colab_remote is True
+    assert ns_book.provision_max_wait == 180
+    assert ns_book.modal_function == "fn_b"
+    assert ns_book.max_cost_usd == pytest.approx(4.0)
+
+    ns_pol = parser.parse_args([
+        "polish", "ch.md", "--llm",
+        "--thinking-level", "low", "--rpm", "30", "--workers", "3",
+        "--max-cost-usd", "1.5", "--keep-checkpoint",
+    ])
+    assert ns_pol.thinking_level == "low"
+    assert ns_pol.rpm == 30
+    assert ns_pol.workers == 3
+    assert ns_pol.max_cost_usd == pytest.approx(1.5)
+    assert ns_pol.keep_checkpoint is True
+
+    # 2. Top-level `split` and `merge`
+    pdf = _make_outlined_book_pdf(tmp_path / "src.pdf")
+    split_dir = tmp_path / "split_out"
+    assert main(["--no-color", "split", str(pdf), "--pages-per-split", "4", "-o", str(split_dir)]) == 0
+    split_parts = sorted(split_dir.glob("*.pdf"))
+    assert len(split_parts) >= 2
+
+    merged_pdf = tmp_path / "merged.pdf"
+    assert main(["--no-color", "merge", str(split_parts[0]), str(split_parts[1]), "-o", str(merged_pdf)]) == 0
+    assert merged_pdf.is_file()
+
+    # 3. `clean --no-llm`
+    dirty_md = tmp_path / "dirty.md"
+    dirty_md.write_text(
+        "Copyright 2025 Publisher\n\nAll rights reserved.\n\n"
+        "# Table of Contents\n\n1. Chapter One\n\n# Chapter 1\n\nBody.\n",
+        encoding="utf-8",
+    )
+    cleaned_md = tmp_path / "cleaned.md"
+    assert main(["--no-color", "clean", str(dirty_md), "-o", str(cleaned_md), "--no-llm"]) == 0
+    assert cleaned_md.read_text(encoding="utf-8").startswith("# Table of Contents")
+
+    # 4. `fix` and `polish --llm` return exit code 1 when a chunk is rejected by no-loss guard!
+    rich_md = tmp_path / "rich.md"
+    rich_md.write_text(
+        "# Chương 1: Mạch số\n\n"
+        "Đoạn văn dài giải thích nguyên lý hoạt động của mạch tổ hợp và cổng NAND CMOS trong thiết kế VLSI hiện đại.\n\n"
+        "![Hình 1.1](images/fig.png)\n",
+        encoding="utf-8",
+    )
+
+    class _DroppingClient:
+        provider = "deepseek"
+        model = "deepseek-flash"
+
+        def chat_response(self, system, user, **kw):
+            # Drops the image & most text -> guaranteed rejection by preservation guard
+            return ChatResponse(
+                text="# Chương 1\n\nRút gọn.\n",
+                model="deepseek-flash",
+                finish_reason="stop",
+                prompt_tokens=30,
+                completion_tokens=10,
+            )
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr("mineru_md.cli.stage_cmds.build_llm_client_from_args", lambda args, cfg: _DroppingClient())
+    fix_rep = tmp_path / "fix_rep.json"
+    rc_fix = main([
+        "--no-color", "fix", str(rich_md), "-o", str(tmp_path / "rich.fixed.md"),
+        "--thinking-level", "low", "--rpm", "20", "--workers", "1", "--max-cost-usd", "1.0",
+        "--json-report", str(fix_rep),
+    ])
+    assert rc_fix == 1
+    assert json.loads(fix_rep.read_text(encoding="utf-8"))["chunks_rejected"] >= 1
+
+    pol_rep = tmp_path / "pol_llm_rep.json"
+    rc_pol = main([
+        "--no-color", "polish", str(rich_md), "-o", str(tmp_path / "rich.pol.md"),
+        "--llm", "--workers", "1", "--max-cost-usd", "1.0",
+        "--json-report", str(pol_rep),
+    ])
+    assert rc_pol == 1
+    assert json.loads(pol_rep.read_text(encoding="utf-8"))["llm_polish"]["chunks_rejected"] >= 1
+
+    # 5. `process` (deterministic path without LLM + --polish)
+    proc_out = tmp_path / "processed.md"
+    proc_rep = tmp_path / "proc_rep.json"
+    rc_proc = main([
+        "--no-color", "process", str(rich_md), "-o", str(proc_out),
+        "--no-clean", "--no-fix", "--no-translate", "--polish",
+        "--json-report", str(proc_rep),
+    ])
+    assert rc_proc == 0
+    assert proc_out.is_file()
+    assert "polish" in json.loads(proc_rep.read_text(encoding="utf-8"))["steps"]
+
+    # 6. `convert --backend local` and `--backend modal` via CLI (mocked backend)
+    dispatched_backends = []
+
+    class _MockConvertBackend:
+        def __init__(self, name: str):
+            self.name = name
+
+        def extract(self, pdf_p, out_d, opts):
+            dispatched_backends.append(self.name)
+            out_d.mkdir(parents=True, exist_ok=True)
+            md = out_d / f"{pdf_p.stem}.md"
+            md.write_text(f"# {self.name}\n", encoding="utf-8")
+            from mineru_md.extract import ExtractResult
+
+            return ExtractResult(
+                backend=self.name,
+                input_path=pdf_p,
+                output_dir=out_d,
+                markdown_files=[md],
+                merged_markdown=md,
+                images_dir=out_d / "images",
+                total_pages=1,
+            )
+
+    monkeypatch.setattr(
+        "mineru_md.cli.extract_cmds.create_backend",
+        lambda name, cfg: _MockConvertBackend(name),
+    )
+    for b_name in ("cloud", "local", "modal"):
+        assert main([
+            "--no-color", "convert", str(pdf), "-o", str(tmp_path / f"conv_{b_name}"),
+            "--backend", b_name,
+        ]) == 0
+    assert dispatched_backends == ["cloud", "local", "modal"]
+
+    # 7. `--debug` re-raises instead of swallowing errors
+    with pytest.raises(FileNotFoundError):
+        main(["--no-color", "--debug", "clean", str(tmp_path / "nonexistent.md"), "--no-llm"])
+
+
+def test_modal_profile_config_cli_doctor_and_pipeline_propagation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    from mineru_md.doctor import run_doctor
+
+    # 1. Parser accepts --profile / --modal-profile on modal status|deploy|run
+    #    and --modal-profile on convert|pipeline|book run
+    parser = build_parser()
+    assert parser.parse_args(["modal", "status", "--profile", "hackgv-pt"]).modal_profile == "hackgv-pt"
+    assert parser.parse_args(["modal", "status", "--modal-profile", "hackgv-pt"]).modal_profile == "hackgv-pt"
+    assert parser.parse_args(["modal", "deploy", "--profile", "hackgv-pt"]).modal_profile == "hackgv-pt"
+    assert parser.parse_args(["modal", "deploy", "--modal-profile", "acct2"]).modal_profile == "acct2"
+    assert (
+        parser.parse_args(["modal", "run", "a.pdf", "-o", "out", "--profile", "hackgv-pt"]).modal_profile
+        == "hackgv-pt"
+    )
+    assert (
+        parser.parse_args(["modal", "run", "a.pdf", "-o", "out", "--modal-profile", "acct2"]).modal_profile
+        == "acct2"
+    )
+    assert (
+        parser.parse_args(["convert", "a.pdf", "--backend", "modal", "--modal-profile", "hackgv-pt"]).modal_profile
+        == "hackgv-pt"
+    )
+    assert (
+        parser.parse_args(["pipeline", "a.pdf", "--backend", "modal", "--modal-profile", "hackgv-pt"]).modal_profile
+        == "hackgv-pt"
+    )
+    assert (
+        parser.parse_args(
+            ["book", "run", "b.pdf", "-o", "out", "--backend", "modal", "--modal-profile", "hackgv-pt"]
+        ).modal_profile
+        == "hackgv-pt"
+    )
+
+    # 2. AppConfig precedence: CLI > env/.env > mineru-md.toml
+    toml_file = tmp_path / "mineru-md.toml"
+    toml_file.write_text('[modal]\nprofile = "from-toml"\n', encoding="utf-8")
+    cfg_toml = AppConfig.load(config_file=toml_file, env={}, load_dotenv_files=False)
+    assert cfg_toml.modal.profile == "from-toml"
+
+    cfg_env = AppConfig.load(
+        config_file=toml_file,
+        env={"MODAL_PROFILE": "from-env"},
+        load_dotenv_files=False,
+    )
+    assert cfg_env.modal.profile == "from-env"
+
+    cfg_cli = AppConfig.load(
+        config_file=toml_file,
+        env={"MODAL_PROFILE": "from-env"},
+        cli_overrides={"modal_profile": "from-cli"},
+        load_dotenv_files=False,
+    )
+    assert cfg_cli.modal.profile == "from-cli"
+
+    # 3. CLI modal status / deploy / run propagate --profile AND suppress .env cfg tokens
+    monkeypatch.setattr(
+        "mineru_md.cli._load_cfg",
+        lambda args, overrides=None: AppConfig.load(
+            env={"MODAL_TOKEN_ID": "ak-acct1", "MODAL_TOKEN_SECRET": "as-acct1"},
+            cli_overrides=overrides,
+            load_dotenv_files=False,
+        ),
+    )
+
+    status_seen: Dict[str, Any] = {}
+
+    def _fake_status(**kw: Any) -> ModalAuthStatus:
+        status_seen.update(kw)
+        return ModalAuthStatus(
+            sdk_installed=True,
+            sdk_version="0.74.0",
+            auth_source=f"modal.toml:{kw['profile']}",
+            has_token_id=True,
+            has_token_secret=True,
+            profile=kw["profile"],
+            available_profiles=["default", "hackgv-pt"],
+        )
+
+    monkeypatch.setattr("mineru_md.cli.check_modal_status", _fake_status)
+    assert main(["--no-color", "modal", "status", "--profile", "hackgv-pt", "--json"]) == 0
+    assert status_seen["profile"] == "hackgv-pt"
+    assert status_seen["token_id"] is None
+    assert status_seen["token_secret"] is None
+    st_payload = json.loads(capsys.readouterr().out)
+    assert st_payload["profile"] == "hackgv-pt"
+    assert st_payload["available_profiles"] == ["default", "hackgv-pt"]
+    assert "ak-acct1" not in json.dumps(st_payload)
+
+    # Also verify non-JSON table output renders profile names without secrets
+    assert main(["--no-color", "modal", "status", "--profile", "hackgv-pt"]) == 0
+    table_out = capsys.readouterr().out
+    assert "hackgv-pt" in table_out
+    assert "default" in table_out
+    assert "ak-acct1" not in table_out
+
+    deploy_seen: Dict[str, Any] = {}
+
+    def _fake_deploy_prof(worker_path=None, token_id=None, token_secret=None, timeout=900, profile=None):
+        deploy_seen.update(
+            {"token_id": token_id, "token_secret": token_secret, "profile": profile}
+        )
+        return True, "ok"
+
+    monkeypatch.setattr("mineru_md.cli.deploy_modal_worker", _fake_deploy_prof)
+    fake_worker = tmp_path / "w.py"
+    fake_worker.write_text("# w", encoding="utf-8")
+    assert main(["--no-color", "modal", "deploy", "--worker", str(fake_worker), "--profile", "hackgv-pt"]) == 0
+    assert deploy_seen == {"token_id": None, "token_secret": None, "profile": "hackgv-pt"}
+
+    pdf = _make_outlined_book_pdf(tmp_path / "chap.pdf")
+    run_seen: Dict[str, Any] = {}
+
+    def _fake_modal_run(pdf_paths, dest_dir, opts=None, *, progress_cb=None):
+        run_seen["opts"] = opts
+        items = []
+        for p in pdf_paths:
+            d = dest_dir / p.stem
+            d.mkdir(parents=True, exist_ok=True)
+            md = d / f"{p.stem}.md"
+            md.write_text("# ok\n", encoding="utf-8")
+            items.append((
+                p,
+                ConsolidateResult(
+                    output_dir=d,
+                    markdown_files=[md],
+                    merged_markdown=md,
+                    images_dir=d / "images",
+                    parts_count=1,
+                    images_total=0,
+                    images_unique=0,
+                    images_deduplicated=0,
+                ),
+            ))
+        return ModalRemoteResult(
+            app_name=opts.app_name,
+            function_name=opts.function_name,
+            tier=opts.tier,
+            items=items,
+        )
+
+    monkeypatch.setattr("mineru_md.cli.run_mineru_on_modal", _fake_modal_run)
+    assert main([
+        "--no-color", "modal", "run", str(pdf), "-o", str(tmp_path / "mrun_out"),
+        "--profile", "hackgv-pt",
+    ]) == 0
+    assert run_seen["opts"].profile == "hackgv-pt"
+    assert run_seen["opts"].token_id is None
+    assert run_seen["opts"].token_secret is None
+
+    # 4. convert / pipeline / book run propagate --modal-profile cleanly
+    conv_extra_seen: Dict[str, Any] = {}
+
+    class _MockModalBackend:
+        name = "modal"
+
+        def extract(self, pdf_p, out_d, opts):
+            conv_extra_seen.update(opts.extra)
+            out_d.mkdir(parents=True, exist_ok=True)
+            md = out_d / f"{pdf_p.stem}.md"
+            md.write_text("# ok\n", encoding="utf-8")
+            from mineru_md.extract import ExtractResult
+
+            return ExtractResult(
+                backend="modal",
+                input_path=pdf_p,
+                output_dir=out_d,
+                markdown_files=[md],
+                merged_markdown=md,
+                images_dir=out_d / "images",
+                total_pages=1,
+            )
+
+    monkeypatch.setattr("mineru_md.cli.extract_cmds.create_backend", lambda name, cfg: _MockModalBackend())
+    assert main([
+        "--no-color", "convert", str(pdf), "-o", str(tmp_path / "conv_prof"),
+        "--backend", "modal", "--modal-profile", "hackgv-pt",
+    ]) == 0
+    assert conv_extra_seen["modal_profile"] == "hackgv-pt"
+    assert conv_extra_seen["token_id"] is None
+    assert conv_extra_seen["token_secret"] is None
+
+    pipe_opts_seen: Dict[str, Any] = {}
+
+    def _fake_run_pipeline(opts: PipelineOptions):
+        pipe_opts_seen["modal_profile"] = opts.modal_profile
+        from mineru_md.pipeline import PipelineResult
+
+        return PipelineResult(ok=True, dry_run=True, output_dir=tmp_path)
+
+    monkeypatch.setattr("mineru_md.cli.stage_cmds.run_pipeline", _fake_run_pipeline)
+    assert main([
+        "--no-color", "pipeline", str(pdf), "--backend", "modal",
+        "--modal-profile", "hackgv-pt", "--dry-run",
+    ]) == 0
+    assert pipe_opts_seen["modal_profile"] == "hackgv-pt"
+
+    book_opts_seen: Dict[str, Any] = {}
+    monkeypatch.setattr("mineru_md.pipeline.run_mineru_on_modal", _fake_modal_run)
+    run_seen.clear()
+    assert main([
+        "--no-color", "book", "run", str(pdf), "-o", str(tmp_path / "book_prof"),
+        "--backend", "modal", "--modal-profile", "hackgv-pt", "--to", "convert",
+    ]) == 0
+    book_opts_seen["profile"] = run_seen["opts"].profile
+    assert book_opts_seen["profile"] == "hackgv-pt"
+    assert run_seen["opts"].token_id is None
+    assert run_seen["opts"].token_secret is None
+
+    # 5. doctor shows available ~/.modal.toml profiles (names only) in Modal check
+    monkeypatch.setattr(
+        "mineru_md.doctor.discover_js_runtime",
+        lambda preferred=None: {"kind": "node", "path": "node", "version": "v22.0.0", "npm_path": None},
+    )
+    monkeypatch.setattr("mineru_md.doctor.probe_gpu_vram", lambda: None)
+    monkeypatch.setattr("mineru_md.extract.colab.find_colab_cli", lambda: None)
+    monkeypatch.setattr(
+        "mineru_md.extract.colab.check_colab_auth",
+        lambda bin_path=None, **kw: ColabAuthStatus(installed=False, logged_in=False),
+    )
+    monkeypatch.setattr(
+        "mineru_md.extract.modal_backend.check_modal_status",
+        lambda **kw: ModalAuthStatus(
+            sdk_installed=True,
+            sdk_version="0.74.0",
+            auth_source="modal.toml:hackgv-pt",
+            has_token_id=True,
+            has_token_secret=True,
+            profile="hackgv-pt",
+            available_profiles=["default", "hackgv-pt"],
+        ),
+    )
+    doc_cfg = AppConfig.load(
+        env={"MINERU_BACKEND": "modal", "MODAL_PROFILE": "hackgv-pt", "DEEPSEEK_API_KEY": "sk-test"},
+        load_dotenv_files=False,
+    )
+    doc_rep = run_doctor(check_network=False, install_katex=False, config=doc_cfg)
+    modal_chk = {c.name: c for c in doc_rep.checks}["modal"]
+    assert modal_chk.status == "ok"
+    assert "default, hackgv-pt" in modal_chk.summary
+    assert modal_chk.details["profile"] == "hackgv-pt"
+    assert modal_chk.details["available_profiles"] == ["default", "hackgv-pt"]
+
+
 
 

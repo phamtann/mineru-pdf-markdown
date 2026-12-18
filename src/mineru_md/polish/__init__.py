@@ -19,6 +19,7 @@ from .images import (
     VLMImageClassifier,
     VLMVerdict,
     audit_images,
+    build_audit_contact_sheet,
     build_multipart_figure_grids,
     compute_dhash,
     compute_display_width,
@@ -54,7 +55,6 @@ from .rules import (
 from .spans import (
     MaskedSpan,
     SpanMasker,
-    extract_protected_spans,
     is_escaped,
     iter_display_math_spans,
     iter_inline_math_spans,
@@ -72,7 +72,6 @@ __all__ = [
     # spans
     "MaskedSpan",
     "SpanMasker",
-    "extract_protected_spans",
     "is_escaped",
     "iter_display_math_spans",
     "iter_inline_math_spans",
@@ -105,6 +104,7 @@ __all__ = [
     "VLMImageClassifier",
     "VLMVerdict",
     "audit_images",
+    "build_audit_contact_sheet",
     "build_multipart_figure_grids",
     "compute_dhash",
     "compute_display_width",

@@ -1,5 +1,7 @@
 """Stage 2 High-Concurrency Markdown Translation engine."""
 
+from mineru_md.llm.checkpoint import is_vietnamese_lang
+
 from .chunker import (
     DEFAULT_MAX_CHARS,
     MIN_CHUNK_CHARS,
@@ -33,6 +35,7 @@ __all__ = [
     "TranslationEstimate",
     "build_translate_system_prompt",
     "estimate_translation",
+    "is_vietnamese_lang",
     "split_markdown_chunks",
     "strip_outer_fence",
     "translate_markdown",

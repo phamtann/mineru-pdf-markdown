@@ -659,3 +659,173 @@ def test_filter_chapters_supports_numeric_appendices_and_windows_reserved_slugs(
     assert [c.slug for c in manifest.filter_chapters("app1")] == ["app1_math"]
     assert [c.slug for c in manifest.filter_chapters("app1-2")] == ["app1_math", "app2_tables"]
     assert [c.slug for c in manifest.filter_chapters("1,appendix 2")] == ["ch01_intro", "app2_tables"]
+
+
+# --------------------------------------------------------------------------- #
+# Wave 1 Stage 1 Regression Tests (TOC Regexes, Negative Offset, Brief+Detailed, Outline Dedup)
+# --------------------------------------------------------------------------- #
+def test_tier2a_numbered_dotted_digit_start_cs_symbols_and_two_line_toc() -> None:
+    from mineru_md.extract.book import _parse_toc_lines
+
+    toc1 = "\n".join(
+        [
+            "1. Introduction ..................... 1",
+            "2. Combinational Logic .............. 55",
+            "3 32-bit RISC-V ISA ................. 120",
+            "4 C/C++ & x86-64 (ISA) .............. 180",
+            "5 Memory Systems .................... 240",
+        ]
+    )
+    parsed = _parse_toc_lines(toc1, total_pages=300)
+    assert [(c.number, c.title, c.book_page) for c in parsed] == [
+        ("1", "Introduction", 1),
+        ("2", "Combinational Logic", 55),
+        ("3", "32-bit RISC-V ISA", 120),
+        ("4", "C/C++ & x86-64 (ISA)", 180),
+        ("5", "Memory Systems", 240),
+    ]
+
+    # 2-line TOC entries
+    toc_2line = "\n".join(
+        [
+            "Chapter 1",
+            "Digital Abstraction ................. 1",
+            "Chapter 2:",
+            "Sequential Logic .................... 42",
+        ]
+    )
+    parsed_2 = _parse_toc_lines(toc_2line, total_pages=100)
+    assert [(c.number, c.title, c.book_page) for c in parsed_2] == [
+        ("1", "Digital Abstraction", 1),
+        ("2", "Sequential Logic", 42),
+    ]
+
+
+def test_tier2a_volume2_negative_offset_book_page_gt_total_pages(tmp_path: Path) -> None:
+    pages = [""] * 25
+    pages[0] = "Computer Architecture Volume 2"
+    pages[1] = "\n".join(
+        [
+            "Table of Contents",
+            "Chapter 6: Memory Hierarchy ......... 501",
+            "Chapter 7: Storage Systems .......... 508",
+            "Chapter 8: Multiprocessors .......... 515",
+        ]
+    )
+    pages[3] = "Chapter 6\nMemory Hierarchy\nCaches and DRAM."
+    pages[10] = "Chapter 7\nStorage Systems\nDisks and SSDs."
+    pages[17] = "Chapter 8\nMultiprocessors\nCoherence protocols."
+
+    pdf_path = _make_text_pdf(tmp_path / "vol2_neg_offset.pdf", pages)
+    manifest = plan_book_chapters(pdf_path)
+    assert manifest.detection_method == "toc_text"
+    chapters = [c for c in manifest.chapters if c.kind == "chapter"]
+    assert [(c.number, c.start_page_1based) for c in chapters] == [
+        ("6", 4),
+        ("7", 11),
+        ("8", 18),
+    ]
+    assert any("pdf_offset=-497" in w for w in manifest.warnings)
+
+
+def test_filter_monotonic_toc_brief_plus_detailed_preserves_appendices() -> None:
+    from mineru_md.extract.book import _parse_toc_lines
+
+    toc_both = "\n".join(
+        [
+            "Brief Contents",
+            "Chapter 1: Intro .................... 1",
+            "Chapter 2: Logic .................... 50",
+            "Index ............................... 500",
+            "Contents in Detail",
+            "Chapter 1: Intro .................... 1",
+            "Chapter 2: Logic .................... 50",
+            "Appendix A: Verilog ................. 400",
+            "Appendix B: RISC-V .................. 450",
+            "Index ............................... 500",
+        ]
+    )
+    parsed = _parse_toc_lines(toc_both, total_pages=520)
+    assert [(c.kind, c.number, c.book_page) for c in parsed] == [
+        ("chapter", "1", 1),
+        ("chapter", "2", 50),
+        ("appendix", "A", 400),
+        ("appendix", "B", 450),
+        ("back_matter", None, 500),
+    ]
+
+
+def test_outline_classification_appendix_roman_chapter_words_ambiguous_and_same_page_cover(
+    tmp_path: Path,
+) -> None:
+    from mineru_md.extract.book import _classify_outline_title
+
+    # 1) "App Development" must NOT be classified as appendix
+    assert _classify_outline_title("App Development", "", seen_chapter=True, near_end=False) == (
+        "chapter",
+        None,
+        "App Development",
+    )
+    # 2) Multi-char Roman appendix numeral
+    assert _classify_outline_title("Appendix II: Advanced", "", seen_chapter=True, near_end=False) == (
+        "appendix",
+        "II",
+        "Advanced",
+    )
+    # 3) "About the Authors" position-sensitive (front before Ch1, back after Ch1)
+    assert _classify_outline_title("About the Authors", "", seen_chapter=False, near_end=False)[0] == "front_matter"
+    assert _classify_outline_title("About the Authors", "", seen_chapter=True, near_end=True)[0] == "back_matter"
+    # 4) "Chapter dim lighting" must NOT treat 'dim' as a Roman numeral, and "Ch 1.1 Signals" must NOT split 1.1
+    assert _classify_outline_title("Chapter dim lighting", "", seen_chapter=False, near_end=False) == (
+        "chapter",
+        None,
+        "Chapter dim lighting",
+    )
+    assert _classify_outline_title("Ch 1.1 Signals", "", seen_chapter=True, near_end=False) == (
+        "chapter",
+        None,
+        "Ch 1.1 Signals",
+    )
+
+    # 5) BookManifest.filter_chapters("I") matches Roman chapter "I", NOT appendix
+    chapters = [
+        ChapterSpec(1, "chapter", "I", "Foundations", 1, 5, 5, "ch01_foundations", "ch01.pdf", "ch01.md", "ch01.html"),
+        ChapterSpec(2, "chapter", "II", "Circuits", 6, 10, 5, "ch02_circuits", "ch02.pdf", "ch02.md", "ch02.html"),
+        ChapterSpec(3, "appendix", "I", "Tables", 11, 12, 2, "appI_tables", "appI.pdf", "appI.md", "appI.html"),
+    ]
+    manifest = BookManifest(
+        pdf_path=tmp_path / "roman.pdf",
+        book_title="Roman Book",
+        authors=[],
+        total_pages=12,
+        detection_method="outline",
+        chapters=chapters,
+    )
+    assert [c.slug for c in manifest.filter_chapters("I")] == ["ch01_foundations"]
+    assert [c.slug for c in manifest.filter_chapters("II")] == ["ch02_circuits"]
+    assert [c.slug for c in manifest.filter_chapters("app I")] == ["appI_tables"]
+
+    # 6) Same-page Cover + Chapter 1 dedup preserves Chapter 1 (does not drop it behind Cover!)
+    writer = PdfWriter()
+    for _ in range(20):
+        writer.add_blank_page(width=595, height=842)
+    writer.add_outline_item(title="Cover", page_number=0)
+    writer.add_outline_item(title="Chapter 1 Introduction", page_number=0)
+    writer.add_outline_item(title="Chapter 2 Logic", page_number=10)
+    same_pg_pdf = tmp_path / "cover_same_page.pdf"
+    with open(same_pg_pdf, "wb") as f:
+        writer.write(f)
+
+    entries = get_pdf_chapters(same_pg_pdf)
+    assert entries == [
+        ("Chapter 1 Introduction", 0, 10),
+        ("Chapter 2 Logic", 10, 20),
+    ]
+
+    # 7) Atomic split_book_from_manifest leaves zero .pdf.tmp files
+    m = plan_book_chapters(same_pg_pdf)
+    split_dir = tmp_path / "atomic_split"
+    outs = split_book_from_manifest(m, split_dir)
+    assert len(outs) == 2
+    assert not list(split_dir.glob("*.tmp"))
+

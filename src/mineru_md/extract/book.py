@@ -18,6 +18,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 import json
+import os
 import re
 import unicodedata
 from pathlib import Path
@@ -59,7 +60,6 @@ _FRONT_MATTER_RE = re.compile(
     r"|copyright(?:\s+page)?|dedication|dedicated\s+to.*|all\s+rights\s+reserved"
     r"|(?:brief\s+|table\s+of\s+)?contents(?:\s+in\s+detail)?|mục\s+lục|muc\s+luc"
     r"|preface|foreword|lời\s+nói\s+đầu|loi\s+noi\s+dau|tóm\s+tắt|tom\s+tat"
-    r"|about\s+the\s+(?:author|authors|technical\s+reviewer)"
     r"|web\s*site\s+for\s+the\s+book"
     r"|list\s+of\s+(?:figures|tables|illustrations|examples|abbreviations)"
     r"|danh\s+sách\s+(?:hình(?:\s+vẽ)?|bảng)"
@@ -84,18 +84,25 @@ _BACK_MATTER_RE = re.compile(
 )
 
 _AMBIGUOUS_MATTER_RE = re.compile(
-    r"^(?:acknowledgm?ents?|lời\s+cảm\s+ơn|about\s+the\s+authors?)(?:\s*[:.\-–—].*)?$",
+    r"^(?:acknowledgm?ents?|lời\s+cảm\s+ơn|about\s+the\s+(?:authors?|technical\s+reviewer))(?:\s*[:.\-–—].*)?$",
     re.IGNORECASE,
 )
 
+_STRICT_ROMAN_RE = re.compile(
+    r"^M{0,3}(?:CM|CD|D?C{0,3})(?:XC|XL|L?X{0,3})(?:IX|IV|V?I{0,3})$"
+)
+
 _APPENDIX_TITLE_RE = re.compile(
-    r"^(?:appendix|app\.?|phụ\s*lục|phu\s*luc)(?:\s+([A-Za-z]|\d+))?(?:(?:\s*[:.\-–—•]\s*|\s+)(.*)|$)",
+    r"^(?:appendix|app\.|phụ\s*lục|phu\s*luc)(?:\s+([IVXLCDM]+|[A-Za-z]|\d+)(?=\s*[:.\-–—•]|\s|$))?(?:(?:\s*[:.\-–—•]\s*|\s+)(.*)|$)",
     re.IGNORECASE,
+)
+_APP_SHORT_CASE_RE = re.compile(
+    r"^App\s+([IVXLCDM]+|[A-Z]|\d+)(?:(?:\s*[:.\-–—•]\s*|\s+)(.*)|$)"
 )
 _BARE_LETTER_APPENDIX_RE = re.compile(r"^([A-Z])\s*[:.\-–—]\s+(\S.*)$")
 
 _CHAPTER_TITLE_RE = re.compile(
-    r"^(?:chapter|chương|chuong|ch\.?|bài|bai)\s+(\d+|[IVXLCDM]+)(?:(?:\s*[:.\-–—•]\s*|\s+)(.*)|$)",
+    r"^(?:chapter|chương|chuong|ch\.?|bài|bai)\s+(\d+|[IVXLCDM]+)(?!\.\d)(?:(?:\s*[:.\-–—•]\s*|\s+)(.*)|$)",
     re.IGNORECASE,
 )
 _NUMERIC_CHAPTER_TITLE_RE = re.compile(
@@ -119,21 +126,31 @@ _TOC_STOP_HEADER_RE = re.compile(
     re.IGNORECASE,
 )
 _TOC_CHAPTER_LINE_RE = re.compile(
-    r"^\s*(?:chapter|chương|chuong|ch\.?|bài|bai)\s+(\d{1,2}|[IVXLCDM]+)\s*[:.\-–—•]?\s+(.+?)\s*(?:[.\-–—_·•:]{2,}|\s{2,}|\s+)\s*(\d{1,4})\s*$",
+    r"^\s*(?:chapter|chương|chuong|ch\.?|bài|bai)\s+(\d{1,2}|[IVXLCDM]+)(?!\.\d)\s*[:.\-–—•]?\s+(.+?)\s*(?:[.\-–—_·•:]{2,}|\s{2,}|\s+)\s*(\d{1,4})\s*$",
     re.IGNORECASE,
 )
 _TOC_APPENDIX_LINE_RE = re.compile(
-    r"^\s*(?:appendix|app\.?|phụ\s*lục|phu\s*luc)\s+([A-Z]|\d{1,2})(?:\s*[:.\-–—•]?\s+(.*?))?\s*(?:[.\-–—_·•:]{2,}|\s{2,}|\s+)\s*(\d{1,4})\s*$",
+    r"^\s*(?:appendix|app\.|phụ\s*lục|phu\s*luc)\s+([IVXLCDM]+|[A-Z]|\d{1,2})(?:\s*[:.\-–—•]?\s+(.*?))?\s*(?:[.\-–—_·•:]{2,}|\s{2,}|\s+)\s*(\d{1,4})\s*$",
     re.IGNORECASE,
 )
 _TOC_NUMBERED_CHAPTER_LINE_RE = re.compile(
-    r"^\s*(\d{1,2})\s+(?![.\-/\d])([^\n]{3,}?)\s*(?:[.\-–—_·•:]{2,}|\s+[:\-]?\s*)\s*(\d{1,4})\s*$"
+    r"^\s*(\d{1,2})(?!\.\d)(?:[.:]\s+|\s+)(?![.\-/])([^\n]{3,}?)\s*(?:[.\-–—_·•:]{2,}|\s+[:\-]?\s*)\s*(\d{1,4})\s*$"
 )
 _TOC_BACK_MATTER_LINE_RE = re.compile(
     r"^\s*(references|bibliography|tài\s+liệu\s+tham\s+khảo|further\s+reading|glossary|index|chỉ\s+mục)\b(?:\s*[.\-–—_·•:]*\s*|\s+)(\d{1,4})\s*$",
     re.IGNORECASE,
 )
+_TOC_BARE_HEAD_RE = re.compile(
+    r"^(?:(?:chapter|chương|chuong|ch\.?|bài|bai)\s+(?:\d{1,2}|[IVXLCDM]+)(?!\.\d)\s*[:.\-–—•]?|(?:appendix|app\.|phụ\s*lục|phu\s*luc)\s+(?:[IVXLCDM]+|[A-Za-z]|\d{1,2})\s*[:.\-–—•]?|\d{1,2}[.:]?)$",
+    re.IGNORECASE,
+)
+_TOC_TWO_LINE_HEAD_RE = re.compile(
+    r"^(?:(?:chapter|chương|chuong|ch\.?|bài|bai)\s+(?:\d{1,2}|[IVXLCDM]+)(?!\.\d)(?:\s*[:.\-–—•]?\s*.*)?|(?:appendix|app\.|phụ\s*lục|phu\s*luc)\s+(?:[IVXLCDM]+|[A-Za-z]|\d{1,2})(?:\s*[:.\-–—•]?\s*.*)?|\d{1,2}[.:]?)$",
+    re.IGNORECASE,
+)
+_TOC_TRAILING_PAGE_RE = re.compile(r"\s\d{1,4}\s*$")
 _SUBSECTION_LINE_RE = re.compile(r"^\s*(?:\d+\s*[./]\s*\d+|[A-Z]\.\d+)\b")
+_TOC_TITLE_VALID_SYMBOLS = frozenset("+/#&()-:,.'’_")
 
 
 # --------------------------------------------------------------------------- #
@@ -141,7 +158,7 @@ _SUBSECTION_LINE_RE = re.compile(r"^\s*(?:\d+\s*[./]\s*\d+|[A-Z]\.\d+)\b")
 # --------------------------------------------------------------------------- #
 def _roman_to_int(token: str) -> Optional[int]:
     s = (token or "").strip().upper()
-    if not s or not all(ch in _ROMAN_MAP for ch in s):
+    if not s or not _STRICT_ROMAN_RE.match(s):
         return None
     total = 0
     prev = 0
@@ -153,6 +170,14 @@ def _roman_to_int(token: str) -> Optional[int]:
             total += val
             prev = val
     return total if 1 <= total <= 100 else None
+
+
+def _is_valid_roman_token(raw_token: str) -> bool:
+    """Return True if ``raw_token`` is a canonical uppercase Roman numeral (rejecting words like 'dim')."""
+    tok = (raw_token or "").strip()
+    if not tok or not tok.isupper():
+        return False
+    return _roman_to_int(tok) is not None
 
 
 def _parse_chapter_number_int(number: Optional[str]) -> Optional[int]:
@@ -475,6 +500,21 @@ class BookManifest:
             # Appendix letter/number or range (e.g. "A", "A-C", "appA", "appendix A", "app1", "app1-3")
             has_app_prefix = bool(re.match(r"^(?:appendix|app)\b|^(?:appendix|app)(?=[A-Za-z0-9])", tok, flags=re.IGNORECASE))
             app_norm = re.sub(r"^(?:appendix|app)\s*", "", tok, flags=re.IGNORECASE).strip()
+
+            # Prefer Roman-numeral chapters (e.g. "I", "II", "IV") when no explicit appendix prefix is given
+            # and a chapter in the manifest actually uses that Roman numeral.
+            if not has_app_prefix and _roman_to_int(tok) is not None:
+                roman_upper = tok.strip().upper()
+                matching_roman_chapters = [
+                    ch
+                    for ch in body_chapters
+                    if ch.number and ch.number.strip().upper() == roman_upper
+                ]
+                if matching_roman_chapters:
+                    for ch in matching_roman_chapters:
+                        selected_indices.add(ch.index)
+                    continue
+
             m_app_range = re.fullmatch(r"([A-Za-z])\s*-\s*([A-Za-z])", app_norm)
             if m_app_range:
                 lo_c, hi_c = m_app_range.group(1).upper(), m_app_range.group(2).upper()
@@ -493,6 +533,15 @@ class BookManifest:
                         selected_indices.add(ch.index)
                 continue
             if has_app_prefix:
+                if _roman_to_int(app_norm) is not None:
+                    target_rom = app_norm.upper()
+                    matched_rom = False
+                    for ch in self.chapters:
+                        if ch.kind == "appendix" and ch.number and ch.number.strip().upper() == target_rom:
+                            selected_indices.add(ch.index)
+                            matched_rom = True
+                    if matched_rom:
+                        continue
                 m_app_num_range = re.fullmatch(r"(\d+)\s*-\s*(\d+)", app_norm)
                 if m_app_num_range:
                     lo_n, hi_n = int(m_app_num_range.group(1)), int(m_app_num_range.group(2))
@@ -591,11 +640,18 @@ def _classify_outline_title(
     if _FRONT_MATTER_RE.match(cleaned):
         return "front_matter", None, cleaned
 
-    # Explicit appendix ("Appendix A Digital System Implementation", "Appendix: OS Support")
-    m_app = _APPENDIX_TITLE_RE.match(cleaned)
+    # Explicit appendix ("Appendix A Digital System Implementation", "Appendix II: Advanced", "Appendix: OS Support")
+    m_app = _APPENDIX_TITLE_RE.match(cleaned) or _APP_SHORT_CASE_RE.match(cleaned)
     if m_app:
-        num = m_app.group(1).upper() if m_app.group(1) else None
+        raw_num = m_app.group(1)
         sub = (m_app.group(2) or "").strip()
+        num: Optional[str] = None
+        if raw_num:
+            if raw_num.isdigit() or len(raw_num) == 1 or _is_valid_roman_token(raw_num):
+                num = raw_num.upper()
+            else:
+                # Non-Roman multi-char word after "Appendix" is part of the title, not an ID
+                sub = f"{raw_num} {sub}".strip()
         final_title = sub if sub else cleaned
         return "appendix", num, final_title
 
@@ -616,12 +672,13 @@ def _classify_outline_title(
         if m_bare_app:
             return "appendix", m_bare_app.group(1).upper(), m_bare_app.group(2).strip()
 
-    # Explicit "Chapter N Title" / "Chương N Title"
+    # Explicit "Chapter N Title" / "Chương N Title" (guard against lowercase non-Roman words like "dim")
     m_ch = _CHAPTER_TITLE_RE.match(cleaned)
     if m_ch:
-        num = m_ch.group(1).strip()
-        sub = (m_ch.group(2) or "").strip()
-        return "chapter", num, (sub if sub else cleaned)
+        num_cand = m_ch.group(1).strip()
+        if num_cand.isdigit() or _is_valid_roman_token(num_cand):
+            sub = (m_ch.group(2) or "").strip()
+            return "chapter", num_cand, (sub if sub else cleaned)
 
     # Numbered chapter "1 From Zero to One", "9 Embedded I/O Systems"
     m_num = _NUMERIC_CHAPTER_TITLE_RE.match(cleaned)
@@ -873,11 +930,52 @@ def _find_toc_pages(
     return toc_pages
 
 
+def _join_two_line_toc_entries(raw_lines: List[str]) -> List[str]:
+    """Merge 2-line TOC entries where a chapter/appendix opener wraps onto the next line with the page number."""
+    cleaned_lines = [clean_bookmark_title(ln) for ln in raw_lines]
+    merged: List[str] = []
+    i = 0
+    n = len(cleaned_lines)
+    while i < n:
+        line = cleaned_lines[i]
+        if not line:
+            i += 1
+            continue
+        is_two_line_head = bool(_TOC_BARE_HEAD_RE.match(line)) or (
+            not _TOC_TRAILING_PAGE_RE.search(line) and bool(_TOC_TWO_LINE_HEAD_RE.match(line))
+        )
+        if (
+            i + 1 < n
+            and is_two_line_head
+            and not _SUBSECTION_LINE_RE.match(line)
+        ):
+            nxt = cleaned_lines[i + 1]
+            if (
+                nxt
+                and _TOC_TRAILING_PAGE_RE.search(nxt)
+                and not _TOC_BARE_HEAD_RE.match(nxt)
+                and not _TOC_STOP_HEADER_RE.match(nxt)
+                and not _SUBSECTION_LINE_RE.match(nxt)
+                and not _TOC_CHAPTER_LINE_RE.match(nxt)
+                and not _TOC_APPENDIX_LINE_RE.match(nxt)
+            ):
+                merged.append(f"{line} {nxt}")
+                i += 2
+                continue
+        merged.append(line)
+        i += 1
+    return merged
+
+
 def _parse_toc_lines(toc_text: str, total_pages: int) -> List[_TocCandidate]:
-    """Parse top-level chapter/appendix/back-matter rows from extracted TOC text."""
+    """Parse top-level chapter/appendix/back-matter rows from extracted TOC text.
+
+    Allows ``book_page > total_pages`` before offset alignment so Volume 2 / excerpt PDFs
+    (with negative ``pdf_offset``) align cleanly in :func:`_align_toc_offset`.
+    """
+    max_book_page = max(total_pages * 5, 9999)
     candidates: List[_TocCandidate] = []
-    for raw_line in toc_text.splitlines():
-        line = clean_bookmark_title(raw_line)
+    for line in _join_two_line_toc_entries(toc_text.splitlines()):
         if not line or len(line) < 4:
             continue
         if _TOC_STOP_HEADER_RE.match(line):
@@ -889,67 +987,69 @@ def _parse_toc_lines(toc_text: str, total_pages: int) -> List[_TocCandidate]:
         m_ch = _TOC_CHAPTER_LINE_RE.match(line)
         if m_ch:
             num_str = m_ch.group(1).strip()
-            title = re.sub(r"[.\-–—_·•:]+$", "", m_ch.group(2)).strip()
-            pg = int(m_ch.group(3))
-            if title and 1 <= pg <= total_pages:
-                candidates.append(_TocCandidate("chapter", num_str, title, pg))
-            continue
+            if num_str.isdigit() or _is_valid_roman_token(num_str):
+                title = re.sub(r"[.\-–—_·•:]+$", "", m_ch.group(2)).strip()
+                pg = int(m_ch.group(3))
+                if title and 1 <= pg <= max_book_page:
+                    candidates.append(_TocCandidate("chapter", num_str, title, pg))
+                continue
 
         # 2. Explicit Appendix / Phụ lục line
         m_app = _TOC_APPENDIX_LINE_RE.match(line)
         if m_app:
-            num_str = m_app.group(1).strip().upper()
-            sub = re.sub(r"[.\-–—_·•:]+$", "", (m_app.group(2) or "")).strip()
-            pg = int(m_app.group(3))
-            if 1 <= pg <= total_pages:
-                candidates.append(
-                    _TocCandidate("appendix", num_str, sub or f"Appendix {num_str}", pg)
-                )
-            continue
+            raw_num = m_app.group(1).strip()
+            if raw_num.isdigit() or len(raw_num) == 1 or _is_valid_roman_token(raw_num):
+                num_str = raw_num.upper()
+                sub = re.sub(r"[.\-–—_·•:]+$", "", (m_app.group(2) or "")).strip()
+                pg = int(m_app.group(3))
+                if 1 <= pg <= max_book_page:
+                    candidates.append(
+                        _TocCandidate("appendix", num_str, sub or f"Appendix {num_str}", pg)
+                    )
+                continue
 
         # 3. Known Back Matter line (References, Bibliography, Index, Tài liệu tham khảo)
         m_bm = _TOC_BACK_MATTER_LINE_RE.match(line)
         if m_bm:
             title = m_bm.group(1).strip()
             pg = int(m_bm.group(2))
-            if 1 <= pg <= total_pages:
+            if 1 <= pg <= max_book_page:
                 candidates.append(_TocCandidate("back_matter", None, title, pg))
             continue
 
-        # 4. Numbered top-level chapter line ("1 From Zero to One .... 1", "4 Bộ xử lý 137")
+        # 4. Numbered top-level chapter line ("1. Introduction ... 1", "3 32-bit RISC-V ISA ... 120", "4 C/C++ & x86-64 (ISA) ... 180")
         m_num = _TOC_NUMBERED_CHAPTER_LINE_RE.match(line)
         if m_num:
             num_int = int(m_num.group(1))
             if 0 <= num_int <= 40:
                 title = re.sub(r"[.\-–—_·•:]+$", "", m_num.group(2)).strip()
                 pg = int(m_num.group(3))
-                # Reject OCR garbage lines with excessive non-letter punctuation/symbols
-                letter_count = sum(1 for ch in title if ch.isalpha() or ch.isspace())
-                clean_ratio = (letter_count / len(title)) if title else 0.0
+                # Allow alphanumeric + common CS/technical symbols while still rejecting OCR garbage
+                valid_count = sum(
+                    1
+                    for ch in title
+                    if ch.isalnum() or ch.isspace() or ch in _TOC_TITLE_VALID_SYMBOLS
+                )
+                clean_ratio = (valid_count / len(title)) if title else 0.0
                 if (
                     title
                     and len(title) >= 3
                     and clean_ratio >= 0.72
                     and re.search(r"[A-Za-zÀ-ỹ]{2,}", title)
-                    and 1 <= pg <= total_pages
+                    and 1 <= pg <= max_book_page
                 ):
                     candidates.append(_TocCandidate("chapter", str(num_int), title, pg))
 
     return _filter_monotonic_toc(candidates)
 
 
-def _filter_monotonic_toc(candidates: List[_TocCandidate]) -> List[_TocCandidate]:
-    """Deduplicate and enforce strictly increasing chapter page & chapter numbers (dropping OCR outliers)."""
-    if not candidates:
-        return []
-
+def _filter_single_toc_pass(candidates: List[_TocCandidate]) -> List[_TocCandidate]:
+    """Enforce strictly increasing pages & chapter numbers within one TOC pass."""
     filtered: List[_TocCandidate] = []
+    back_matter_entries: List[_TocCandidate] = []
     seen_chapter_nums: set[str] = set()
     last_chapter_num_int: Optional[int] = None
 
-    # Precompute chapter numeric list so Volume 2 textbooks starting at Chapter 6+
-    # (e.g., Chapters 6, 7, 8, 9) are preserved while stray OCR outliers (e.g. "3.3" -> 33 before Ch 1)
-    # are still rejected.
     chapter_nums_seq: List[Tuple[int, int]] = [
         (idx, _parse_chapter_number_int(c.number))
         for idx, c in enumerate(candidates)
@@ -957,27 +1057,32 @@ def _filter_monotonic_toc(candidates: List[_TocCandidate]) -> List[_TocCandidate
     ]
 
     for idx, cand in enumerate(candidates):
+        if cand.kind == "back_matter":
+            # Keep back_matter separately so an early "Index ... 500" from Brief Contents
+            # never blocks an "Appendix A ... 400" appearing later in Detailed Contents.
+            if not any(
+                b.book_page == cand.book_page and b.title.lower() == cand.title.lower()
+                for b in back_matter_entries
+            ):
+                back_matter_entries.append(cand)
+            continue
+
         if cand.kind == "chapter" and cand.number is not None:
             if cand.number in seen_chapter_nums:
                 continue
             num_int = _parse_chapter_number_int(cand.number)
             if num_int is not None:
                 if last_chapter_num_int is None and num_int > 5:
-                    # Accept Volume 2 start (Ch 6+) if followed by a consecutive chapter (num_int+1 or +2)
-                    # and no earlier low chapter (1..5) appears after it.
                     following_nums = [n for j, n in chapter_nums_seq if j > idx]
                     has_consecutive_follower = any(
                         n in (num_int + 1, num_int + 2) for n in following_nums
                     )
                     has_low_chapter_later = any(1 <= n <= 5 for n in following_nums)
                     if not (has_consecutive_follower and not has_low_chapter_later):
-                        # Drop stray high numbers (e.g. OCR turning "3.3" into "33") before Chapter 1
                         continue
                 if last_chapter_num_int is not None and num_int <= last_chapter_num_int:
-                    # Non-monotonic chapter number (e.g. 33 -> 4)
                     continue
         if filtered and cand.book_page <= filtered[-1].book_page:
-            # Skip non-monotonic outlier (e.g. stray figure number or OCR glitch)
             continue
         if cand.kind == "chapter" and cand.number is not None:
             seen_chapter_nums.add(cand.number)
@@ -985,7 +1090,59 @@ def _filter_monotonic_toc(candidates: List[_TocCandidate]) -> List[_TocCandidate
             if num_int is not None:
                 last_chapter_num_int = num_int
         filtered.append(cand)
+
+    # Re-attach monotonic back_matter entries strictly after the last chapter/appendix page.
+    last_body_page = filtered[-1].book_page if filtered else 0
+    for bm in sorted(back_matter_entries, key=lambda c: c.book_page):
+        if bm.book_page > last_body_page:
+            if not filtered or bm.book_page > filtered[-1].book_page:
+                filtered.append(bm)
     return filtered
+
+
+def _filter_monotonic_toc(candidates: List[_TocCandidate]) -> List[_TocCandidate]:
+    """Deduplicate and enforce strictly increasing chapter page & chapter numbers.
+
+    Handles textbooks containing both a Brief Contents and a Detailed Contents section
+    without letting Brief Contents' trailing ``Index`` drop Detailed Contents' appendices.
+    """
+    if not candidates:
+        return []
+
+    # Split into passes if a previously seen chapter number reappears at an earlier/equal page
+    # (classic Brief Contents followed by Detailed Contents).
+    passes: List[List[_TocCandidate]] = [[]]
+    seen_ch_in_pass: set[str] = set()
+    max_page_in_pass = 0
+    for cand in candidates:
+        if (
+            cand.kind == "chapter"
+            and cand.number is not None
+            and cand.number in seen_ch_in_pass
+            and cand.book_page <= max_page_in_pass
+        ):
+            passes.append([])
+            seen_ch_in_pass = set()
+            max_page_in_pass = 0
+        passes[-1].append(cand)
+        if cand.kind == "chapter" and cand.number is not None:
+            seen_ch_in_pass.add(cand.number)
+        if cand.book_page > max_page_in_pass:
+            max_page_in_pass = cand.book_page
+
+    if len(passes) == 1:
+        return _filter_single_toc_pass(passes[0])
+
+    filtered_passes = [_filter_single_toc_pass(p) for p in passes]
+    # Choose the richest pass (preferring more total entries, then more appendices+chapters)
+    best = max(
+        filtered_passes,
+        key=lambda seq: (
+            len(seq),
+            sum(1 for c in seq if c.kind in ("chapter", "appendix")),
+        ),
+    )
+    return best
 
 
 def _title_match_score(page_text: str, cand: _TocCandidate) -> float:
@@ -1251,7 +1408,8 @@ def _parse_llm_toc_json(raw_text: str, total_pages: int) -> List[_TocCandidate]:
             pg_int = int(raw_pg)
         except (TypeError, ValueError):
             continue
-        if pg_int < 1 or pg_int > total_pages:
+        max_pg = total_pages if is_pdf_page else max(total_pages * 5, 9999)
+        if pg_int < 1 or pg_int > max_pg:
             continue
 
         candidates.append(
@@ -1532,8 +1690,18 @@ def split_book_from_manifest(
         if not safe_name or safe_name in (".", ".."):
             raise ValueError(f"Invalid chapter pdf_filename: {ch.pdf_filename!r}")
         out_path = dest / safe_name
-        with open(out_path, "wb") as f:
-            writer.write(f)
+        tmp_path = out_path.with_suffix(".pdf.tmp")
+        try:
+            with open(tmp_path, "wb") as f:
+                writer.write(f)
+            os.replace(tmp_path, out_path)
+        except BaseException:
+            try:
+                if tmp_path.exists():
+                    tmp_path.unlink()
+            except OSError:
+                pass
+            raise
         outputs.append((ch, out_path))
 
     return outputs

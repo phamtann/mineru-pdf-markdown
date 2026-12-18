@@ -6,11 +6,15 @@ GLM, and generic custom OpenAI-compatible endpoints) without OpenAI/Claude bias.
 
 from __future__ import annotations
 
+import math
 import os
 from dataclasses import dataclass
-from typing import Dict, List, Mapping, Optional, Tuple
+from typing import Dict, Mapping, Optional, Tuple
+
+from mineru_md.logging_utils import log_warn
 
 DEFAULT_PROVIDER = "deepseek"
+MAX_WORKERS = 64
 
 VALID_THINKING_LEVELS: Tuple[str, ...] = ("minimal", "low", "medium", "high")
 
@@ -34,6 +38,7 @@ class ProviderPreset:
     model_max_output_tokens: Tuple[Tuple[str, int], ...] = ()
     input_cost_per_1m: float = 0.0
     output_cost_per_1m: float = 0.0
+    model_costs_per_1m: Tuple[Tuple[str, float, float], ...] = ()
     supports_thinking_level: bool = False
     default_thinking_level: Optional[str] = None
     thinking_levels: Tuple[str, ...] = ()
@@ -125,10 +130,25 @@ class ProviderPreset:
                 return cap
         return self.max_output_tokens
 
-    def estimate_cost(self, input_tokens: int, output_tokens: int) -> float:
-        """Estimate USD cost for given input and output token counts."""
-        in_cost = (max(0, input_tokens) / 1_000_000.0) * self.input_cost_per_1m
-        out_cost = (max(0, output_tokens) / 1_000_000.0) * self.output_cost_per_1m
+    def estimate_cost(
+        self,
+        input_tokens: int,
+        output_tokens: int,
+        *,
+        model: Optional[str] = None,
+    ) -> float:
+        """Estimate USD cost for given input and output token counts (model-aware when configured)."""
+        in_rate = self.input_cost_per_1m
+        out_rate = self.output_cost_per_1m
+        if model and self.model_costs_per_1m:
+            norm = self.normalize_model(model).lower()
+            for m_id, m_in, m_out in self.model_costs_per_1m:
+                if norm == m_id.lower():
+                    in_rate = m_in
+                    out_rate = m_out
+                    break
+        in_cost = (max(0, input_tokens) / 1_000_000.0) * in_rate
+        out_cost = (max(0, output_tokens) / 1_000_000.0) * out_rate
         return in_cost + out_cost
 
 
@@ -164,6 +184,10 @@ PROVIDER_PRESETS: Dict[str, ProviderPreset] = {
         model_max_output_tokens=(("deepseek-chat", 8192),),
         input_cost_per_1m=0.30,
         output_cost_per_1m=1.20,
+        model_costs_per_1m=(
+            ("deepseek-chat", 0.27, 1.10),
+            ("deepseek-v4-pro", 0.55, 2.19),
+        ),
         notes=(
             "Default translation provider (DeepSeek-V4.1-Flash live model ID 'deepseek-flash'; "
             "also accepts 'deepseek-chat' and 'deepseek-v4-pro', and normalizes legacy "
@@ -266,9 +290,21 @@ def get_preset(name: Optional[str] = None) -> ProviderPreset:
     raise ValueError(f"Unknown LLM provider preset {name!r}. Available presets: {available}")
 
 
-def list_presets() -> List[ProviderPreset]:
-    """Return all registered provider presets in canonical display order."""
-    return list(PROVIDER_PRESETS.values())
+def estimate_provider_cost(
+    provider: Optional[str],
+    input_tokens: int,
+    output_tokens: int,
+    *,
+    model: Optional[str] = None,
+) -> float:
+    """Estimate USD cost using the actual provider preset and optional per-model rates."""
+    if not provider:
+        return 0.0
+    try:
+        preset = get_preset(provider)
+    except ValueError:
+        return 0.0
+    return preset.estimate_cost(input_tokens, output_tokens, model=model)
 
 
 def resolve_provider_settings(
@@ -287,15 +323,58 @@ def resolve_provider_settings(
     preset = get_preset(provider)
     resolved_key = preset.resolve_api_key(override=api_key, env=env)
     resolved_url = preset.resolve_base_url(override=base_url, env=env)
-    resolved_model = preset.resolve_model(override=model, env=env)
+
+    # If the caller selected a provider via a model-named alias (e.g. "deepseek-chat",
+    # "deepseek-v4-pro", "deepseek-v4.1-flash-1214") without an explicit model override,
+    # resolve that alias as the model ID rather than silently reverting to default_model.
+    effective_model_override = model
+    if not (effective_model_override and effective_model_override.strip()) and provider:
+        prov_key = provider.strip().lower()
+        if prov_key != preset.name.lower() and any(
+            prov_key == alias.lower() for alias in preset.aliases
+        ):
+            effective_model_override = provider.strip()
+
+    resolved_model = preset.resolve_model(override=effective_model_override, env=env)
+
     resolved_temp = preset.default_temperature if temperature is None else float(temperature)
-    resolved_workers = preset.default_workers if workers is None else max(1, int(workers))
+    if not math.isfinite(resolved_temp) or resolved_temp < 0.0 or resolved_temp > 2.0:
+        raise ValueError(
+            f"Invalid temperature {temperature!r}: expected a finite float in [0.0, 2.0]."
+        )
+
+    if workers is None:
+        resolved_workers = preset.default_workers
+    else:
+        raw_workers = int(workers)
+        if raw_workers > MAX_WORKERS:
+            log_warn(
+                f"Clamping workers from {raw_workers} to safety cap {MAX_WORKERS} "
+                f"for provider '{preset.name}'."
+            )
+            resolved_workers = MAX_WORKERS
+        else:
+            resolved_workers = max(1, raw_workers)
+
     resolved_thinking = preset.resolve_thinking_level(override=thinking_level)
-    resolved_max_tokens = (
-        int(max_tokens)
-        if (max_tokens is not None and max_tokens > 0)
-        else preset.default_max_tokens_for(resolved_model)
-    )
+
+    model_cap = preset.default_max_tokens_for(resolved_model)
+    if max_tokens is None:
+        resolved_max_tokens = model_cap
+    else:
+        requested_max = int(max_tokens)
+        if requested_max <= 0:
+            raise ValueError(
+                f"Invalid max_tokens {max_tokens!r}: must be a positive integer."
+            )
+        if model_cap is not None and requested_max > model_cap:
+            log_warn(
+                f"Clamping max_tokens from {requested_max} to model cap {model_cap} "
+                f"for '{preset.name}/{resolved_model}'."
+            )
+            resolved_max_tokens = model_cap
+        else:
+            resolved_max_tokens = requested_max
 
     return ResolvedProviderConfig(
         preset=preset,

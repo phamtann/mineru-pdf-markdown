@@ -14,18 +14,33 @@ import pytest
 
 from mineru_md.llm import (
     DEFAULT_PROVIDER,
+    MAX_WORKERS,
     PROVIDER_PRESETS,
     ChatResponse,
     CheckpointStore,
     LLMAuthError,
+    LLMBudgetExceededError,
+    LLMCancelledError,
     LLMClient,
+    LLMContextLengthError,
+    LLMError,
     LLMRateLimitError,
     TokenBucketRateLimiter,
     build_salt,
     get_preset,
+    is_vietnamese_lang,
     resolve_provider_settings,
 )
+from mineru_md.polish.llm_polish import (
+    LLMPolishOptions,
+    build_semantic_polish_system_prompt,
+    clean_before_toc,
+    llm_polish_markdown,
+    validate_chunk_preservation,
+)
 from mineru_md.translate import (
+    BUILTIN_DOMAINS,
+    PROMPT_VERSION,
     Glossary,
     TranslateOptions,
     build_translate_system_prompt,
@@ -434,9 +449,19 @@ class TestGlossaryAndPrompts:
     def test_builtin_vlsi_glossary_contains_key_terms(self) -> None:
         g = Glossary.builtin("vlsi")
         sources = {e.normalized_key() for e in g.entries}
+        keeps = {t.lower() for t in g.keep_terms}
         for term in (
             "latch",
             "flip-flop",
+            "pipeline",
+            "contamination delay",
+            "logical effort",
+            "electrical effort",
+            "branching effort",
+        ):
+            assert term in keeps
+            assert term not in sources
+        for term in (
             "setup time",
             "hold time",
             "clock skew",
@@ -448,8 +473,13 @@ class TestGlossaryAndPrompts:
         ):
             assert term in sources
         block = g.prompt_block("Vietnamese")
-        assert "mạch chốt (latch)" in block
+        assert "KEEP IN ENGLISH — NEVER TRANSLATE TO VIETNAMESE" in block
+        assert "FORBIDDEN CALQUES:" in block
         assert "thời gian thiết lập (setup time)" in block
+        assert "mạch chốt (latch)" not in block
+        assert "đường ống (pipeline)" not in block
+        assert "trễ nhiễm (contamination delay)" not in block
+        assert "nỗ lực logic (logical effort)" not in block
 
     def test_load_yaml_json_markdown_and_fingerprint_stability(self, tmp_path: Path) -> None:
         json_path = tmp_path / "g.json"
@@ -885,7 +915,8 @@ class TestStage2Regressions:
     def test_glossary_non_vietnamese_gate_and_flat_reserved_keys(self, tmp_path: Path) -> None:
         g_vlsi = Glossary.builtin("vlsi")
         fr_block = g_vlsi.prompt_block("French")
-        assert "mạch chốt" not in fr_block
+        assert "thời gian thiết lập" not in fr_block
+        assert "FORBIDDEN CALQUES:" not in fr_block
         assert "French" in fr_block
 
         # Flat glossary with literal keys "rules", "terms", "entries" must NOT be wiped
@@ -897,3 +928,908 @@ class TestStage2Regressions:
         g_flat = Glossary.from_file(flat_path)
         keys = {e.normalized_key() for e in g_flat.entries}
         assert keys == {"rules", "terms", "latch"}
+
+
+# --------------------------------------------------------------------------- #
+# 8. Audit #7 Wave 1 P0/P1/P2 Regression Tests
+# --------------------------------------------------------------------------- #
+class TestAuditWave1Fixes:
+    def test_cjk_terminal_punctuation_prevents_abrupt_truncation_split_loop(
+        self, tmp_path: Path
+    ) -> None:
+        # Repro from Audit #7 P0-1: English -> Chinese faithful translation must complete in 1 call.
+        src = (
+            "## 10.1 Sequential Circuits\n\n"
+            + " ".join(
+                f"Sentence {i}: The CMOS latch maintains stable output voltage across the entire clock phase without metastability."
+                for i in range(1, 15)
+            )
+        )
+        zh_out = (
+            "## 10.1 时序电路\n\n"
+            + "".join(
+                f"第{i}句：CMOS锁存器在整个时钟相位期间保持稳定的输出电压并且不会发生亚稳态现象。"
+                for i in range(1, 15)
+            )
+        )
+        # Verify all CJK terminal punctuation characters pass validation
+        for punct in ("。", "！", "？", "：", "；", "》", "」", "』", "）"):
+            issues = validate_chunk_translation(
+                "This circuit ensures reliable sequential operation under heavy load.",
+                "该电路确保在重载条件下实现高度可靠的时序操作与稳定电压保持状态" + punct,
+                "stop",
+            )
+            assert "abrupt_truncation" not in {i.code for i in issues}, f"Failed for {punct!r}"
+
+        calls = {"n": 0}
+
+        def handler(req: httpx.Request) -> httpx.Response:
+            calls["n"] += 1
+            return _ok_json_response(zh_out, finish_reason="stop")
+
+        client = LLMClient(
+            api_key="sk-test",
+            model="deepseek-flash",
+            base_url="https://api.deepseek.com/v1",
+            provider="deepseek",
+            transport=httpx.MockTransport(handler),
+        )
+        ckpt = tmp_path / "cjk.jsonl"
+        res = translate_markdown(
+            src,
+            TranslateOptions(
+                target_lang="Chinese",
+                max_chars=20000,
+                min_chunk_chars=600,
+                max_split_depth=4,
+                checkpoint_path=ckpt,
+                keep_checkpoint=True,
+            ),
+            llm_client=client,
+        )
+        assert calls["n"] == 1
+        assert res.incomplete_chunks == 0
+        assert res.split_retries == 0
+        assert len(CheckpointStore(ckpt)) == 1
+        client.close()
+
+    def test_budget_circuit_breakers_max_calls_and_max_cost_usd(self) -> None:
+        doc = "\n\n".join(
+            f"## Section {i}\n\n" + (f"Unique VLSI paragraph {i} explaining timing margin cleanly. " * 6)
+            for i in range(1, 6)
+        )
+
+        # 1. max_calls circuit breaker stops at <= 2 calls
+        calls = {"n": 0}
+
+        def handler(req: httpx.Request) -> httpx.Response:
+            calls["n"] += 1
+            body = json.loads(req.content.decode("utf-8"))
+            return _ok_json_response(body["messages"][1]["content"], prompt_tokens=100_000, completion_tokens=100_000)
+
+        client = LLMClient(
+            api_key="sk-test",
+            model="deepseek-flash",
+            base_url="https://api.deepseek.com/v1",
+            provider="deepseek",
+            transport=httpx.MockTransport(handler),
+        )
+        with pytest.raises(LLMBudgetExceededError):
+            translate_markdown(
+                doc,
+                TranslateOptions(max_chars=350, workers=1, max_calls=2),
+                llm_client=client,
+            )
+        assert calls["n"] == 2
+
+        # 2. max_cost_usd circuit breaker trips after first expensive chunk ($0.15 > $0.05)
+        calls["n"] = 0
+        cancel_ev = threading.Event()
+        with pytest.raises(LLMBudgetExceededError):
+            translate_markdown(
+                doc,
+                TranslateOptions(
+                    max_chars=350,
+                    workers=1,
+                    max_cost_usd=0.05,
+                    cancel_event=cancel_ev,
+                ),
+                llm_client=client,
+            )
+        assert calls["n"] == 1
+        assert cancel_ev.is_set()
+        client.close()
+
+    def test_cancel_event_interrupts_backoff_and_parallel_workers_promptly(self) -> None:
+        # 1. LLMClient retry sleep wakes immediately on cancel_event.set() (using real time.sleep / ev.wait)
+        ev = threading.Event()
+        started = threading.Event()
+
+        def retry_handler(req: httpx.Request) -> httpx.Response:
+            started.set()
+            return httpx.Response(503, text="overloaded")
+
+        client = LLMClient(
+            api_key="sk-test",
+            model="deepseek-flash",
+            base_url="https://api.deepseek.com/v1",
+            provider="deepseek",
+            max_retries=5,
+            base_backoff=30.0,
+            transport=httpx.MockTransport(retry_handler),
+            cancel_event=ev,
+        )
+
+        def trigger_cancel() -> None:
+            started.wait(timeout=2.0)
+            time.sleep(0.05)
+            ev.set()
+
+        t = threading.Thread(target=trigger_cancel, daemon=True)
+        t.start()
+        t0 = time.monotonic()
+        with pytest.raises(LLMCancelledError):
+            client.chat_response("sys", "hello")
+        elapsed = time.monotonic() - t0
+        t.join(timeout=1.0)
+        assert elapsed < 2.0
+        client.close()
+
+        # 2. Parallel workers: HTTP 401 in one worker immediately cancels sleeping 503 sibling
+        doc = "\n\n".join(
+            f"## Sec {i}\n\n" + (f"Independent chunk {i} with sufficient length for splitting. " * 6)
+            for i in range(1, 5)
+        )
+        call_num = {"n": 0}
+        lock = threading.Lock()
+
+        def mixed_handler(req: httpx.Request) -> httpx.Response:
+            with lock:
+                call_num["n"] += 1
+                idx = call_num["n"]
+            if idx == 1:
+                return httpx.Response(503, text="slow retry")
+            return httpx.Response(401, text="bad key")
+
+        c2 = LLMClient(
+            api_key="sk-bad",
+            model="deepseek-flash",
+            base_url="https://api.deepseek.com/v1",
+            provider="deepseek",
+            max_retries=5,
+            base_backoff=30.0,
+            transport=httpx.MockTransport(mixed_handler),
+        )
+        t0 = time.monotonic()
+        with pytest.raises(LLMAuthError):
+            translate_markdown(
+                doc,
+                TranslateOptions(max_chars=300, workers=4),
+                llm_client=c2,
+            )
+        assert time.monotonic() - t0 < 2.5
+        c2.close()
+
+    def test_chunker_html_inline_code_multiline_table_blockquote_fence_math_and_gfm_table(
+        self,
+    ) -> None:
+        # 1. Inline code `</table>` inside real <table> must NOT prematurely drop html_depth
+        html_with_code = (
+            "Before.\n\n"
+            "<table>\n"
+            + "\n".join(
+                f"<tr><td>Row {i} mentions `</table>` tag safely</td></tr>" for i in range(15)
+            )
+            + "\n</table>\n\nAfter."
+        )
+        chunks_html = split_markdown_chunks(html_with_code, max_chars=200)
+        assert any("<table>" in c and "</table>" in c and "Row 14" in c for c in chunks_html)
+        for c in chunks_html:
+            assert c.count("<table>") == c.count("</table>") - c.count("`</table>`")
+
+        # 2. Multiline <table\n border="1"> open tag must NOT split
+        multiline_tbl = (
+            "Intro.\n\n"
+            "<table\n border=\"1\"\n class=\"wide\">\n"
+            + "\n".join(f"<tr><td>Cell {i} data content here</td></tr>" for i in range(12))
+            + "\n</table>\n\nOutro."
+        )
+        chunks_ml = split_markdown_chunks(multiline_tbl, max_chars=180)
+        assert any("<table\n" in c and "</table>" in c and "Cell 11" in c for c in chunks_ml)
+
+        # 3. Blockquote-prefixed fenced code (`> ```python ... > ``` `) must NOT split mid-fence
+        bq_fence = (
+            "Before quote.\n\n"
+            "> Here is quoted code:\n"
+            "> ```python\n"
+            + "\n".join(f"> x_{i} = {i} * 2  # quoted line {i}" for i in range(18))
+            + "\n> ```\n\nAfter quote."
+        )
+        chunks_bq = split_markdown_chunks(bq_fence, max_chars=200)
+        assert any("> ```python" in c and "x_17" in c and c.count("```") == 2 for c in chunks_bq)
+
+        # 4. `~~~` inside multiline `$$...$$` display math must NOT split display math
+        math_tilde = (
+            "Intro.\n\n"
+            "$$\n"
+            "a ~~~ b \\\\\n"
+            + "\n".join(f"x_{i} = y_{i} + z_{i} \\\\" for i in range(15))
+            + "\n$$\n\nAfter math."
+        )
+        chunks_math = split_markdown_chunks(math_tilde, max_chars=180)
+        assert all(c.count("$$") % 2 == 0 for c in chunks_math)
+        assert any("a ~~~ b" in c and "x_14" in c for c in chunks_math)
+
+        # 5. GFM pipe table exceeding max_chars must NOT split mid-table
+        gfm_tbl = (
+            "Intro paragraph before table.\n\n"
+            "| Signal | Description | Delay |\n"
+            "| --- | --- | --- |\n"
+            + "\n".join(f"| sig_{i} | Timing description for signal {i} | {i} ps |" for i in range(20))
+            + "\n\nTrailing paragraph after table."
+        )
+        chunks_gfm = split_markdown_chunks(gfm_tbl, max_chars=220)
+        assert any("| Signal |" in c and "| sig_19 |" in c for c in chunks_gfm)
+
+    def test_llm_polish_consolidated_fixes(self, tmp_path: Path) -> None:
+        # 1. Corrupted JSONL cache ([1, 2, 3] + invalid UTF-8) does NOT crash
+        ckpt = tmp_path / "corrupt_polish.jsonl"
+        ckpt.write_bytes(b"[1, 2, 3]\n\xff\xfe invalid utf8\n{\"hash\": \"x\"}\n")
+        sample = "## 1.1 Intro\n\nComplete technical paragraph describing CMOS timing clearly."
+        client = LLMClient(
+            api_key="sk-test",
+            model="deepseek-flash",
+            base_url="https://api.deepseek.com/v1",
+            provider="deepseek",
+            transport=httpx.MockTransport(lambda req: _ok_json_response(sample, prompt_tokens=50, completion_tokens=60)),
+        )
+        res = llm_polish_markdown(
+            client,
+            sample,
+            LLMPolishOptions(checkpoint_path=ckpt, keep_checkpoint=True),
+        )
+        assert res.chunks_accepted == 1
+        assert res.chunks_rejected == 0
+        assert res.prompt_tokens == 50
+        assert res.completion_tokens == 60
+        assert res.estimated_cost_usd > 0.0
+        client.close()
+
+        # 2. Case-insensitive MAX_TOKENS and content_filter are rejected
+        for fr in ("MAX_TOKENS", "content_filter", "LENGTH"):
+            c_trunc = LLMClient(
+                api_key="sk-test",
+                model="deepseek-flash",
+                base_url="https://api.deepseek.com/v1",
+                provider="deepseek",
+                transport=httpx.MockTransport(lambda req, _fr=fr: _ok_json_response(sample, finish_reason=_fr)),
+            )
+            r_trunc = llm_polish_markdown(c_trunc, sample, LLMPolishOptions())
+            assert r_trunc.chunks_rejected == 1
+            assert r_trunc.chunks_accepted == 0
+            c_trunc.close()
+
+        # 3. Dynamic target_lang templating (no hardcoded Vietnamese for French)
+        captured_sys: List[str] = []
+
+        def cap_handler(req: httpx.Request) -> httpx.Response:
+            body = json.loads(req.content.decode("utf-8"))
+            captured_sys.append(body["messages"][0]["content"])
+            return _ok_json_response(body["messages"][1]["content"])
+
+        c_fr = LLMClient(
+            api_key="sk-test",
+            model="deepseek-flash",
+            base_url="https://api.deepseek.com/v1",
+            provider="deepseek",
+            transport=httpx.MockTransport(cap_handler),
+        )
+        llm_polish_markdown(c_fr, sample, LLMPolishOptions(target_lang="French"))
+        assert captured_sys and "French" in captured_sys[0]
+        assert "Vietnamese" not in captured_sys[0]
+        c_fr.close()
+
+        # 4. Separate start/end code fences are NOT corrupted by llm_polish
+        fenced_doc = (
+            "```markdown\n# Example\n```\n\n"
+            "Explanation paragraph with sufficient details.\n\n"
+            "```python\nprint('ok')\n```"
+        )
+        c_fence = LLMClient(
+            api_key="sk-test",
+            model="deepseek-flash",
+            base_url="https://api.deepseek.com/v1",
+            provider="deepseek",
+            transport=httpx.MockTransport(lambda req: _ok_json_response(fenced_doc)),
+        )
+        r_fence = llm_polish_markdown(c_fence, fenced_doc, LLMPolishOptions())
+        assert r_fence.chunks_accepted == 1
+        assert "```markdown\n# Example\n```" in r_fence.text
+        assert "```python\nprint('ok')\n```" in r_fence.text
+        c_fence.close()
+
+        # 5. Unclosed $$ does NOT lock llm_polish chunker into 1 giant chunk
+        unclosed_doc = "$$x = 1$\n\n" + "\n\n".join(
+            f"Paragraph {i} with plenty of prose content to split across chunks." for i in range(30)
+        )
+        c_unclosed = LLMClient(
+            api_key="sk-test",
+            model="deepseek-flash",
+            base_url="https://api.deepseek.com/v1",
+            provider="deepseek",
+            transport=httpx.MockTransport(
+                lambda req: _ok_json_response(json.loads(req.content.decode("utf-8"))["messages"][1]["content"])
+            ),
+        )
+        r_unclosed = llm_polish_markdown(c_unclosed, unclosed_doc, LLMPolishOptions(max_chars=300, workers=3))
+        assert r_unclosed.chunks_total >= 4
+        assert r_unclosed.chunks_accepted == r_unclosed.chunks_total
+        c_unclosed.close()
+
+        # 6. Counter multiplicity check catches swapped duplicate images
+        orig_imgs = "![](images/a.png)\n\n![](images/a.png)\n\n![](images/b.png)"
+        swapped_imgs = "![](images/a.png)\n\n![](images/b.png)\n\n![](images/b.png)"
+        ok, reasons = validate_chunk_preservation(orig_imgs, swapped_imgs)
+        assert ok is False
+        assert any("Missing image" in r for r in reasons)
+
+        # 7. clean_before_toc propagates LLMAuthError instead of swallowing it
+        c_auth = LLMClient(
+            api_key="sk-bad",
+            model="deepseek-flash",
+            base_url="https://api.deepseek.com/v1",
+            provider="deepseek",
+            transport=httpx.MockTransport(lambda req: httpx.Response(401, text="Unauthorized")),
+        )
+        with pytest.raises(LLMAuthError):
+            clean_before_toc(c_auth, "# Cover\n\n## Table of Contents\n\nCh 1\n")
+        c_auth.close()
+
+    def test_presets_validation_reasoning_gating_and_dead_code_removed(self) -> None:
+        import mineru_md.llm as llm_mod
+        import mineru_md.llm.presets as presets_mod
+
+        assert not hasattr(llm_mod, "list_presets")
+        assert not hasattr(presets_mod, "list_presets")
+
+        # Alias resolves to exact model & cap
+        cfg_chat = resolve_provider_settings("deepseek-chat")
+        assert cfg_chat.provider == "deepseek"
+        assert cfg_chat.model == "deepseek-chat"
+        assert cfg_chat.max_tokens == 8192
+
+        cfg_legacy = resolve_provider_settings("deepseek-v4.1-flash-1214")
+        assert cfg_legacy.model == "deepseek-flash"
+        assert cfg_legacy.max_tokens == 65536
+
+        # Clamping max_tokens to model cap & workers to MAX_WORKERS
+        cfg_clamped = resolve_provider_settings("deepseek", model="deepseek-chat", max_tokens=65536, workers=500)
+        assert cfg_clamped.max_tokens == 8192
+        assert cfg_clamped.workers == MAX_WORKERS
+
+        # Invalid max_tokens<=0 and invalid temperature raise ValueError
+        with pytest.raises(ValueError, match="max_tokens"):
+            resolve_provider_settings("deepseek", max_tokens=0)
+        with pytest.raises(ValueError, match="temperature"):
+            resolve_provider_settings("deepseek", temperature=-5.0)
+        with pytest.raises(ValueError, match="temperature"):
+            LLMClient(api_key="sk", model="m", base_url="https://x.test/v1", temperature=3.0)
+        with pytest.raises(ValueError, match="max_tokens"):
+            LLMClient(api_key="sk", model="m", base_url="https://x.test/v1", max_tokens=0)
+
+        # reasoning_effort gated by supports_thinking_level + per-call "none" omitted
+        captured: List[Dict[str, Any]] = []
+
+        def handler(req: httpx.Request) -> httpx.Response:
+            captured.append(json.loads(req.content.decode("utf-8")))
+            return _ok_json_response("ok")
+
+        transport = httpx.MockTransport(handler)
+        c_ds = LLMClient.from_preset(
+            "deepseek", api_key="sk-test", reasoning_effort="high", transport=transport
+        )
+        c_ds.chat_response("sys", "hi")
+        assert "reasoning_effort" not in captured[-1]
+        c_ds.close()
+
+        c_gem = LLMClient.from_preset("gemini", api_key="sk-test", transport=transport)
+        c_gem.chat_response("sys", "hi", thinking_level="none")
+        assert "reasoning_effort" not in captured[-1]
+        c_gem.close()
+
+    def test_http_200_error_json_context_length_autosplit_and_shared_transport_close(
+        self,
+    ) -> None:
+        # 1. HTTP 200 {"error": {"code": 401}} raises LLMAuthError immediately (1 call, 0 retries)
+        calls = {"n": 0}
+
+        def auth200(req: httpx.Request) -> httpx.Response:
+            calls["n"] += 1
+            return httpx.Response(200, json={"error": {"code": 401, "message": "Invalid API key"}})
+
+        with LLMClient(
+            api_key="sk-test",
+            model="m",
+            base_url="https://x.test/v1",
+            max_retries=4,
+            transport=httpx.MockTransport(auth200),
+            sleep_fn=lambda _: None,
+        ) as client:
+            with pytest.raises(LLMAuthError):
+                client.chat_response("sys", "hi")
+        assert calls["n"] == 1
+
+        # 2. HTTP 400 context_length_exceeded raises LLMContextLengthError & triggers auto-split
+        p1 = "## Part 1\n\n" + ("Sentence about CMOS transistor delay modeling. " * 20)
+        p2 = "## Part 2\n\n" + ("Sentence about sequential clocking and skew. " * 20)
+        big = f"{p1}\n\n{p2}"
+
+        def ctx_handler(req: httpx.Request) -> httpx.Response:
+            u = json.loads(req.content.decode("utf-8"))["messages"][1]["content"]
+            if len(u) > 1500:
+                return httpx.Response(
+                    400,
+                    json={"error": {"code": "context_length_exceeded", "message": "Maximum context length exceeded"}},
+                )
+            return _ok_json_response(u.replace("Part", "Phần"))
+
+        c_ctx = LLMClient(
+            api_key="sk-test",
+            model="deepseek-flash",
+            base_url="https://api.deepseek.com/v1",
+            provider="deepseek",
+            transport=httpx.MockTransport(ctx_handler),
+        )
+        res = translate_markdown(
+            big,
+            TranslateOptions(max_chars=20000, min_chunk_chars=600, workers=1),
+            llm_client=c_ctx,
+        )
+        assert res.incomplete_chunks == 0
+        assert res.split_retries >= 1
+        assert "## Phần 1" in res.text and "## Phần 2" in res.text
+        c_ctx.close()
+
+        # 3. Caller-owned injected transport is NOT closed N times on client.close()
+        close_count = {"n": 0}
+
+        class _CountingTransport(httpx.BaseTransport):
+            def handle_request(self, request: httpx.Request) -> httpx.Response:
+                return _ok_json_response("ok")
+
+            def close(self) -> None:
+                close_count["n"] += 1
+
+        ct = _CountingTransport()
+        c_multi = LLMClient(
+            api_key="sk-test",
+            model="m",
+            base_url="https://x.test/v1",
+            transport=ct,
+        )
+        with ThreadPoolExecutor(max_workers=4) as ex:
+            list(ex.map(lambda _: c_multi.chat_response("sys", "hi"), range(4)))
+        c_multi.close()
+        assert close_count["n"] == 0
+
+    def test_checkpoint_dry_run_read_only_and_atomic_put_on_oserror(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        # 1. dry_run / estimate_translation MUST NOT mutate checkpoint file missing trailing newline
+        ckpt = tmp_path / "no_newline.jsonl"
+        raw_bytes = b'{"i": 1, "hash": "dummy", "result": "ok"}'  # intentionally no trailing \n
+        ckpt.write_bytes(raw_bytes)
+
+        est = estimate_translation("# Hello\n\nWorld.", TranslateOptions(checkpoint_path=ckpt, dry_run=True))
+        assert est.chunk_count == 1
+        assert ckpt.read_bytes() == raw_bytes
+
+        ro_store = CheckpointStore(ckpt, salt="s", read_only=True)
+        with pytest.raises(RuntimeError, match="read-only"):
+            ro_store.put("a", "b")
+
+        # 2. put() writes to disk BEFORE mutating _entries on OSError
+        ckpt2 = tmp_path / "fail_write.jsonl"
+        store = CheckpointStore(ckpt2, salt="s")
+
+        real_open = open
+
+        def failing_open(file: Any, mode: str = "r", *args: Any, **kwargs: Any) -> Any:
+            if Path(file) == ckpt2 and "a" in mode:
+                raise OSError("disk full")
+            return real_open(file, mode, *args, **kwargs)
+
+        monkeypatch.setattr("builtins.open", failing_open)
+        with pytest.raises(OSError, match="disk full"):
+            store.put("chunk-x", "result-x")
+        assert store.get("chunk-x") is None
+
+    def test_validation_guards_frontmatter_pricing_subchunk_cache_rejoin_and_salt(
+        self, tmp_path: Path
+    ) -> None:
+        # 1. Unified Vietnamese detector + salt normalization
+        assert is_vietnamese_lang("vi")
+        assert is_vietnamese_lang("vi-VN")
+        assert is_vietnamese_lang("Tiếng Việt")
+        assert not is_vietnamese_lang("French")
+        s_vi = build_salt(op="translate", provider="deepseek", model="m", target_lang="vi")
+        s_full = build_salt(op="translate", provider="deepseek", model="m", target_lang="Vietnamese")
+        assert s_vi == s_full
+
+        # 2. Inline math wipe caught, currency $ NOT false positive, wikilink image caught, hallucination caught
+        src_wipe = "Here $a = 1$, $b = 2$, $c = 3$, and $d = 4$ hold."
+        out_wipe = "Ở đây a = 1, b = 2, c = 3, và d = 4 đều đúng."
+        assert "inline_math_wiped" in {i.code for i in validate_chunk_translation(src_wipe, out_wipe, "stop")}
+
+        src_curr = "The chip costs $5 in volume and $20 in retail."
+        out_curr = "Con chip có giá 5 USD số lượng lớn và $20 bán lẻ."
+        assert "inline_math_unbalanced" not in {
+            i.code for i in validate_chunk_translation(src_curr, out_curr, "stop")
+        }
+
+        src_wiki = "See schematic below.\n\n![[images/fig1.png|480]]\n\nEnd."
+        out_wiki = "Xem sơ đồ bên dưới.\n\nKết thúc."
+        assert "missing_images" in {i.code for i in validate_chunk_translation(src_wiki, out_wiki, "stop")}
+
+        src_normal = " ".join(f"Distinct sentence number {i} explains transistor sizing." for i in range(1, 10))
+        out_10x = (" ".join(f"Câu khác biệt số {i} giải thích kích thước bóng bán dẫn." for i in range(1, 10)) + " ") * 10
+        codes_hall = {i.code for i in validate_chunk_translation(src_normal, out_10x, "stop")}
+        assert "hallucination_expansion" in codes_hall
+        assert "repetition_loop" in codes_hall
+
+        # 3. Leading YAML frontmatter preserved verbatim & actual llm_client.provider pricing used
+        doc_fm = "---\ntitle: Chapter 10\ntags: [vlsi]\n---\n\n# Heading\n\nBody paragraph here."
+        seen_users: List[str] = []
+
+        def gem_handler(req: httpx.Request) -> httpx.Response:
+            u = json.loads(req.content.decode("utf-8"))["messages"][1]["content"]
+            seen_users.append(u)
+            return _ok_json_response(
+                u.replace("Heading", "Tiêu đề").replace("Body paragraph here.", "Đoạn nội dung ở đây."),
+                prompt_tokens=1_000_000,
+                completion_tokens=1_000_000,
+            )
+
+        gem_client = LLMClient(
+            api_key="sk-gem",
+            model="gemini-4-hydrogen",
+            base_url="https://generativelanguage.googleapis.com/v1beta/openai",
+            provider="gemini",
+            transport=httpx.MockTransport(gem_handler),
+        )
+        res_fm = translate_markdown(
+            doc_fm,
+            TranslateOptions(provider="deepseek"),  # intentionally differs from gem_client.provider!
+            llm_client=gem_client,
+        )
+        assert res_fm.text.startswith("---\ntitle: Chapter 10\ntags: [vlsi]\n---\n\n")
+        assert all("title: Chapter 10" not in u for u in seen_users)
+        # Must use Gemini pricing ($1.50 + $7.50 = $9.00), NOT DeepSeek ($1.50)!
+        assert res_fm.provider == "gemini"
+        assert res_fm.estimated_cost_usd == pytest.approx(9.00)
+        gem_client.close()
+
+        # 4. Recursive split sub-chunks cached individually + clean single-\n rejoin on force_line_split
+        dense_list = "\n".join(
+            f"- Item {i:02d}: Detailed timing note for sequential element number {i:02d}."
+            for i in range(1, 25)
+        )
+        ckpt_sub = tmp_path / "subchunk.jsonl"
+        run_state = {"fail_second": True, "calls": 0}
+
+        def sub_handler(req: httpx.Request) -> httpx.Response:
+            run_state["calls"] += 1
+            u = json.loads(req.content.decode("utf-8"))["messages"][1]["content"]
+            if len(u) > 1000:
+                return _ok_json_response("truncated", finish_reason="length")
+            if run_state["fail_second"] and "Item 24" in u:
+                return _ok_json_response("truncated", finish_reason="length")
+            return _ok_json_response(u.replace("Item", "Mục"), finish_reason="stop")
+
+        c_sub = LLMClient(
+            api_key="sk-test",
+            model="deepseek-flash",
+            base_url="https://api.deepseek.com/v1",
+            provider="deepseek",
+            transport=httpx.MockTransport(sub_handler),
+        )
+        opts_sub = TranslateOptions(
+            max_chars=20000,
+            min_chunk_chars=600,
+            max_split_depth=1,
+            workers=1,
+            checkpoint_path=ckpt_sub,
+            keep_checkpoint=True,
+        )
+        res_r1 = translate_markdown(dense_list, opts_sub, llm_client=c_sub)
+        assert res_r1.incomplete_chunks == 1  # sub-chunk 2 failed, but sub-chunk 1 was cached!
+        assert len(CheckpointStore(ckpt_sub)) >= 1
+
+        # Second run fixes sub-chunk 2 -> sub-chunk 1 MUST come from cache (only parent + sub2 called)
+        run_state["fail_second"] = False
+        run_state["calls"] = 0
+        res_r2 = translate_markdown(dense_list, opts_sub, llm_client=c_sub)
+        assert res_r2.incomplete_chunks == 0
+        assert run_state["calls"] == 2  # parent (triggers split) + sub2 only (sub1 hit cache!)
+        # Clean force_line_split rejoin: NO spurious blank line injected inside dense list!
+        assert "\n\n- Mục " not in res_r2.text
+        c_sub.close()
+
+    def test_glossary_merge_preserves_lang_hint_flat_rules_and_md_bullets(
+        self, tmp_path: Path
+    ) -> None:
+        # 1. Glossary.builtin("vlsi").merge(custom) MUST NOT leak Vietnamese into French
+        custom_path = tmp_path / "custom.json"
+        custom_path.write_text(
+            json.dumps({"rules": ["Preserve signal names."], "custom term": "terme personnalisé"}),
+            encoding="utf-8",
+        )
+        custom = Glossary.from_file(custom_path)
+        # Flat entry alongside "rules" list MUST NOT be dropped!
+        assert len(custom.rules) == 1
+        assert any(e.source == "custom term" for e in custom.entries)
+
+        merged = Glossary.builtin("vlsi").merge(custom)
+        assert merged.target_lang_hint == "Vietnamese"
+        fr_block = merged.prompt_block("French")
+        assert "thời gian thiết lập" not in fr_block
+        vi_block = merged.prompt_block("Vietnamese")
+        assert "thời gian thiết lập" in vi_block
+        assert "custom term" in vi_block
+
+        # 2. Markdown bullet parser handles `**term:**`, ignores prose bullets, and skips `English Term` header
+        md_g = tmp_path / "bullets.md"
+        md_g.write_text(
+            "| English Term | Vietnamese |\n"
+            "| --- | --- |\n"
+            "| setup time | thời gian thiết lập |\n\n"
+            "- **hold time:** thời gian giữ\n"
+            "- Note that when translating this textbook chapter carefully: keep formulas unchanged.\n",
+            encoding="utf-8",
+        )
+        g_md = Glossary.from_file(md_g)
+        keys = {e.normalized_key() for e in g_md.entries}
+        assert "setup time" in keys
+        assert "hold time" in keys
+        assert "english term" not in keys
+        assert not any("note that" in k for k in keys)
+
+
+# --------------------------------------------------------------------------- #
+# 9. Terminology Engine, Digital Domain & Translation Cache Invalidation
+# --------------------------------------------------------------------------- #
+class TestTerminologyEngineAndCacheInvalidation:
+    def test_builtin_digital_domain_and_all_domains_consistency(self) -> None:
+        assert BUILTIN_DOMAINS == ("digital", "vlsi", "cs", "general")
+
+        g = Glossary.builtin("digital")
+        assert g.domain == "digital"
+        assert g.target_lang_hint == "Vietnamese"
+
+        keeps = {t.lower() for t in g.keep_terms}
+        required_keep = (
+            "minterm",
+            "maxterm",
+            "implicant",
+            "prime implicant",
+            "don't care",
+            "k-map",
+            "sop",
+            "pos",
+            "glitch",
+            "bubble pushing",
+            "one-hot",
+            "flip-flop",
+            "latch",
+            "mux",
+            "demux",
+            "pipeline",
+            "hazard",
+            "stall",
+            "flush",
+            "forwarding",
+            "datapath",
+            "register file",
+            "opcode",
+            "immediate",
+            "little-endian",
+            "big-endian",
+            "cache",
+            "hit",
+            "miss",
+            "miss penalty",
+            "dirty bit",
+            "write-through",
+            "write-back",
+            "tlb",
+            "testbench",
+            "netlist",
+            "blocking",
+            "nonblocking",
+            "sensitivity list",
+            "wordline",
+            "bitline",
+            "tristate",
+            "metastability",
+            "setup time",
+            "hold time",
+            "propagation delay",
+            "contamination delay",
+            "clock skew",
+            "fsm",
+            "alu",
+            "rtl",
+            "hdl",
+            "lut",
+            "fpga",
+            "asic",
+            "dma",
+            "mmio",
+            "stack",
+            "heap",
+            ".text",
+            ".data",
+            "breadboard",
+        )
+        for term in required_keep:
+            assert term in keeps, f"Missing Tier A keep_term {term!r} in digital domain"
+
+        entry_map = {e.normalized_key(): e.target for e in g.entries}
+        expected_entries = {
+            "truth table": "bảng chân trị",
+            "rising edge": "cạnh lên",
+            "falling edge": "cạnh xuống",
+            "asserted": "tích cực (asserted)",
+            "deasserted": "không tích cực (deasserted)",
+            "ripple-carry adder": "bộ cộng ripple-carry",
+            "carry-lookahead adder": "bộ cộng carry-lookahead",
+            "critical path": "đường tới hạn (critical path)",
+            "sign extension": "mở rộng dấu (sign extension)",
+            "branch prediction": "dự đoán rẽ nhánh (branch prediction)",
+            "virtual memory": "bộ nhớ ảo (virtual memory)",
+            "synthesis": "tổng hợp phần cứng (synthesis)",
+        }
+        for src, tgt in expected_entries.items():
+            assert entry_map.get(src) == tgt
+
+        # Verify CS domain no longer forces awkward calques
+        g_cs = Glossary.builtin("cs")
+        cs_keeps = {t.lower() for t in g_cs.keep_terms}
+        for term in ("cache coherence", "mutex", "semaphore", "heuristic"):
+            assert term in cs_keeps
+        cs_block = g_cs.prompt_block("Vietnamese")
+        assert "khóa loại trừ tương hỗ (mutex)" not in cs_block
+        assert "đèn hiệu (semaphore)" not in cs_block
+        assert "thuật toán kinh nghiệm (heuristic)" not in cs_block
+
+        # No built-in domain should have contradictory overlap between keep_terms and entries
+        for dom in BUILTIN_DOMAINS:
+            dg = Glossary.builtin(dom)
+            overlap = {t.lower() for t in dg.keep_terms} & {e.normalized_key() for e in dg.entries}
+            assert not overlap, f"Domain {dom!r} has overlapping keep_terms/entries: {overlap}"
+
+    def test_keep_terms_banned_calques_prompt_block_fingerprint_and_merge(
+        self, tmp_path: Path
+    ) -> None:
+        g_dig = Glossary.builtin("digital")
+        vi_block = g_dig.prompt_block("Vietnamese")
+        assert "KEEP IN ENGLISH — NEVER TRANSLATE TO VIETNAMESE" in vi_block
+        assert "FORBIDDEN CALQUES:" in vi_block
+        assert "minterm" in vi_block
+        assert "tiểu hạng" in vi_block
+        assert "asserted != khẳng định" in vi_block
+        assert "first occurrence in a section only" in vi_block
+
+        # Non-Vietnamese target must NOT leak Vietnamese banned calques or entries
+        fr_block = g_dig.prompt_block("French")
+        assert "NEVER TRANSLATE TO VIETNAMESE" not in fr_block
+        assert "tiểu hạng" not in fr_block
+        assert "bảng chân trị" not in fr_block
+
+        # Fingerprint sensitivity & order-independence for keep_terms and banned_calques
+        g1 = Glossary(
+            domain="custom",
+            keep_terms=["minterm", "maxterm"],
+            banned_calques=[("asserted", "khẳng định"), ("minterm", "tiểu hạng")],
+        )
+        g2 = Glossary(
+            domain="custom",
+            keep_terms=["maxterm", "minterm"],
+            banned_calques=[("minterm", "tiểu hạng"), ("asserted", "khẳng định")],
+        )
+        g3 = Glossary(
+            domain="custom",
+            keep_terms=["minterm", "maxterm", "hazard"],
+            banned_calques=[("asserted", "khẳng định"), ("minterm", "tiểu hạng")],
+        )
+        g4 = Glossary(
+            domain="custom",
+            keep_terms=["minterm", "maxterm"],
+            banned_calques=[("asserted", "khẳng định"), ("minterm", "tiểu hạng"), ("maxterm", "đại hạng")],
+        )
+        assert g1.fingerprint() == g2.fingerprint()
+        assert g1.fingerprint() != g3.fingerprint()
+        assert g1.fingerprint() != g4.fingerprint()
+
+        # Merge preserves keep_terms & banned_calques from both sides and supports JSON loading
+        custom_json = tmp_path / "extra_terms.json"
+        custom_json.write_text(
+            json.dumps(
+                {
+                    "keep_terms": ["warp", "SIMD"],
+                    "banned_calques": [["dirty bit", "bit bẩn"]],
+                    "clock tree": "cây xung nhịp",
+                },
+                ensure_ascii=False,
+            ),
+            encoding="utf-8",
+        )
+        custom = Glossary.from_file(custom_json)
+        assert "warp" in custom.keep_terms
+        assert ("dirty bit", "bit bẩn") in custom.banned_calques
+
+        merged = g1.merge(custom)
+        merged_keeps = {t.lower() for t in merged.keep_terms}
+        assert {"minterm", "maxterm", "warp", "simd"} <= merged_keeps
+        assert ("asserted", "khẳng định") in merged.banned_calques
+        assert ("dirty bit", "bit bẩn") in merged.banned_calques
+        assert any(e.normalized_key() == "clock tree" for e in merged.entries)
+
+    def test_prompt_version_v2_1_and_loanword_rules_in_translate_and_polish(self) -> None:
+        assert PROMPT_VERSION == "v2.1"
+
+        t_prompt_vi = build_translate_system_prompt("Vietnamese", Glossary.builtin("digital"))
+        assert "STANDARD TECHNICAL LOANWORDS" in t_prompt_vi
+        for calque in (
+            "minterm != tiểu hạng",
+            "maxterm != đại hạng",
+            "asserted != khẳng định",
+            "hazard != hiểm họa",
+            "testbench != bàn kiểm thử",
+            "dirty bit != bit bẩn",
+            "pipeline != đường ống hóa",
+            "register file != tệp thanh ghi",
+        ):
+            assert calque in t_prompt_vi
+
+        p_prompt_vi = build_semantic_polish_system_prompt("Vietnamese")
+        assert "STANDARD TECHNICAL LOANWORDS" in p_prompt_vi
+        assert "minterm != tiểu hạng" in p_prompt_vi
+        assert "asserted != khẳng định" in p_prompt_vi
+
+        p_prompt_fr = build_semantic_polish_system_prompt("French")
+        assert "STANDARD TECHNICAL LOANWORDS" in p_prompt_fr
+        assert "Vietnamese" not in p_prompt_fr
+        assert "tiểu hạng" not in p_prompt_fr
+
+    def test_stage_options_key_translate_invalidates_on_domain_glossary_and_prompt(
+        self, tmp_path: Path
+    ) -> None:
+        from mineru_md.config import AppConfig
+        from mineru_md.pipeline.models import PipelineOptions
+        from mineru_md.pipeline.single import _stage_options_key
+
+        cfg = AppConfig()
+        k_default = _stage_options_key("translate", PipelineOptions(), cfg)
+        k_vlsi = _stage_options_key("translate", PipelineOptions(domain="vlsi"), cfg)
+        k_digital = _stage_options_key("translate", PipelineOptions(domain="digital"), cfg)
+
+        assert f"prompt_v={PROMPT_VERSION}" in k_default
+        assert "domain=general" in k_default
+        assert "domain=vlsi" in k_vlsi
+        assert "domain=digital" in k_digital
+        assert Glossary.builtin("vlsi").fingerprint() in k_vlsi
+        assert Glossary.builtin("digital").fingerprint() in k_digital
+        assert k_default != k_vlsi != k_digital
+
+        # Modifying a custom glossary file changes the translate stage options key
+        gfile = tmp_path / "custom_glossary.json"
+        gfile.write_text(json.dumps({"keep_terms": ["minterm"]}), encoding="utf-8")
+        k_custom_1 = _stage_options_key(
+            "translate", PipelineOptions(domain="digital", glossary_path=gfile), cfg
+        )
+        gfile.write_text(json.dumps({"keep_terms": ["minterm", "warp"]}), encoding="utf-8")
+        k_custom_2 = _stage_options_key(
+            "translate", PipelineOptions(domain="digital", glossary_path=gfile), cfg
+        )
+        assert k_custom_1 != k_custom_2

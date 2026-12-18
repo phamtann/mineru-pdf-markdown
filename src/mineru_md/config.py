@@ -131,6 +131,9 @@ class LLMConfig:
     openai_api_key: str = ""
     openai_base_url: Optional[str] = None
     openai_model: Optional[str] = None
+    provider_api_keys: Dict[str, str] = field(default_factory=dict)
+    provider_base_urls: Dict[str, str] = field(default_factory=dict)
+    provider_models: Dict[str, str] = field(default_factory=dict)
 
 
 @dataclass
@@ -145,6 +148,7 @@ class HtmlConfig:
 class ModalConfig:
     token_id: str = field(default="", repr=False)
     token_secret: str = field(default="", repr=False)
+    profile: Optional[str] = None
     app_name: str = "mineru-pdf-markdown"
     function_name: str = "parse_pdf_part"
     tier: str = "standard"
@@ -161,6 +165,8 @@ class AppConfig:
     config_path: Optional[Path] = None
     env_files: List[Path] = field(default_factory=list)
     _cli_llm_api_key: Optional[str] = field(default=None, repr=False, compare=False)
+    _cli_llm_base_url: Optional[str] = field(default=None, repr=False, compare=False)
+    _cli_llm_model: Optional[str] = field(default=None, repr=False, compare=False)
 
     @classmethod
     def load(
@@ -248,8 +254,10 @@ class AppConfig:
 
         # 5) Apply CLI overrides (highest priority)
         cli_llm_api_key: Optional[str] = None
+        cli_llm_base_url: Optional[str] = None
+        cli_llm_model: Optional[str] = None
         if cli_overrides:
-            cli_llm_api_key = cls._apply_cli_overrides(
+            cli_llm_api_key, cli_llm_base_url, cli_llm_model = cls._apply_cli_overrides(
                 mineru_cfg, llm_cfg, html_cfg, cli_overrides, modal_cfg
             )
 
@@ -261,6 +269,8 @@ class AppConfig:
             config_path=toml_path,
             env_files=loaded_env_files,
             _cli_llm_api_key=cli_llm_api_key,
+            _cli_llm_base_url=cli_llm_base_url,
+            _cli_llm_model=cli_llm_model,
         )
 
     @staticmethod
@@ -355,6 +365,9 @@ class AppConfig:
             cfg.token_id = str(data["token_id"]).strip()
         if data.get("token_secret") is not None:
             cfg.token_secret = str(data["token_secret"]).strip()
+        if data.get("profile") is not None:
+            prof = str(data["profile"]).strip()
+            cfg.profile = prof or None
         if data.get("app_name"):
             cfg.app_name = str(data["app_name"]).strip()
         if data.get("function_name"):
@@ -396,15 +409,33 @@ class AppConfig:
         if env.get("MINERU_LOCAL_BIN"):
             mineru_cfg.local_bin = env["MINERU_LOCAL_BIN"].strip()
 
-        # Provider-specific API keys
-        llm_cfg.deepseek_api_key = env.get("DEEPSEEK_API_KEY", "").strip()
-        llm_cfg.gemini_api_key = env.get("GEMINI_API_KEY", "").strip()
-        llm_cfg.qwen_api_key = (
-            env.get("QWEN_API_KEY", "").strip() or env.get("DASHSCOPE_API_KEY", "").strip()
-        )
-        llm_cfg.glm_api_key = (
-            env.get("GLM_API_KEY", "").strip() or env.get("ZHIPU_API_KEY", "").strip()
-        )
+        # Data-driven provider-specific env vars from PROVIDER_PRESETS
+        # (loads all api_key_envs, base_url_envs, model_envs — including GOOGLE_API_KEY,
+        # DEEPSEEK_MODEL, GEMINI_MODEL, GEMINI_LITE_MODEL, QWEN_MODEL, GLM_MODEL, etc.)
+        from mineru_md.llm.presets import PROVIDER_PRESETS
+
+        for prov_name, preset in PROVIDER_PRESETS.items():
+            for env_name in preset.api_key_envs:
+                val = env.get(env_name, "").strip()
+                if val:
+                    llm_cfg.provider_api_keys[prov_name] = val
+                    break
+            for env_name in preset.base_url_envs:
+                val = env.get(env_name, "").strip().rstrip("/")
+                if val:
+                    llm_cfg.provider_base_urls[prov_name] = val
+                    break
+            for env_name in preset.model_envs:
+                val = env.get(env_name, "").strip()
+                if val:
+                    llm_cfg.provider_models[prov_name] = val
+                    break
+
+        # Backward-compatible provider-specific fields
+        llm_cfg.deepseek_api_key = llm_cfg.provider_api_keys.get("deepseek", "")
+        llm_cfg.gemini_api_key = llm_cfg.provider_api_keys.get("gemini", "")
+        llm_cfg.qwen_api_key = llm_cfg.provider_api_keys.get("qwen", "")
+        llm_cfg.glm_api_key = llm_cfg.provider_api_keys.get("glm", "")
         llm_cfg.openai_api_key = env.get("OPENAI_API_KEY", "").strip()
         llm_cfg.openai_base_url = env.get("OPENAI_BASE_URL", "").strip().rstrip("/") or None
         llm_cfg.openai_model = env.get("OPENAI_MODEL", "").strip() or None
@@ -463,6 +494,8 @@ class AppConfig:
                 modal_cfg.token_id = env["MODAL_TOKEN_ID"].strip()
             if env.get("MODAL_TOKEN_SECRET"):
                 modal_cfg.token_secret = env["MODAL_TOKEN_SECRET"].strip()
+            if env.get("MODAL_PROFILE"):
+                modal_cfg.profile = env["MODAL_PROFILE"].strip() or None
             if env.get("MODAL_APP_NAME"):
                 modal_cfg.app_name = env["MODAL_APP_NAME"].strip()
             if env.get("MODAL_FUNCTION_NAME"):
@@ -486,8 +519,10 @@ class AppConfig:
         html_cfg: HtmlConfig,
         overrides: Mapping[str, Any],
         modal_cfg: Optional[ModalConfig] = None,
-    ) -> Optional[str]:
+    ) -> Tuple[Optional[str], Optional[str], Optional[str]]:
         cli_llm_api_key: Optional[str] = None
+        cli_llm_base_url: Optional[str] = None
+        cli_llm_model: Optional[str] = None
         # Support nested section dicts
         if isinstance(overrides.get("mineru"), Mapping):
             cls._apply_mineru_mapping(mineru_cfg, overrides["mineru"])
@@ -495,6 +530,10 @@ class AppConfig:
             cls._apply_llm_mapping(llm_cfg, overrides["llm"])
             if overrides["llm"].get("api_key"):
                 cli_llm_api_key = str(overrides["llm"]["api_key"])
+            if overrides["llm"].get("base_url"):
+                cli_llm_base_url = str(overrides["llm"]["base_url"]).rstrip("/")
+            if overrides["llm"].get("model"):
+                cli_llm_model = str(overrides["llm"]["model"])
         if isinstance(overrides.get("html"), Mapping):
             cls._apply_html_mapping(html_cfg, overrides["html"])
         if modal_cfg is not None and isinstance(overrides.get("modal"), Mapping):
@@ -537,11 +576,14 @@ class AppConfig:
             "glossary",
         }
         flat_llm = {k: v for k, v in overrides.items() if k in flat_llm_keys and v is not None}
+        if overrides.get("model"):
+            cli_llm_model = str(overrides["model"])
         if overrides.get("llm_api_key"):
             flat_llm["api_key"] = str(overrides["llm_api_key"])
             cli_llm_api_key = str(overrides["llm_api_key"])
         if overrides.get("llm_base_url"):
             flat_llm["base_url"] = overrides["llm_base_url"]
+            cli_llm_base_url = str(overrides["llm_base_url"]).rstrip("/")
         if overrides.get("openai_key"):
             llm_cfg.openai_api_key = str(overrides["openai_key"])
             flat_llm.setdefault("api_key", str(overrides["openai_key"]))
@@ -550,6 +592,8 @@ class AppConfig:
         if overrides.get("openai_base_url"):
             llm_cfg.openai_base_url = str(overrides["openai_base_url"]).rstrip("/")
             flat_llm.setdefault("base_url", llm_cfg.openai_base_url)
+            if not cli_llm_base_url:
+                cli_llm_base_url = llm_cfg.openai_base_url
         if flat_llm:
             cls._apply_llm_mapping(llm_cfg, flat_llm)
 
@@ -564,6 +608,8 @@ class AppConfig:
                 flat_modal["token_id"] = overrides["modal_token_id"]
             if overrides.get("modal_token_secret") is not None:
                 flat_modal["token_secret"] = overrides["modal_token_secret"]
+            if overrides.get("modal_profile") is not None:
+                flat_modal["profile"] = overrides["modal_profile"]
             if overrides.get("modal_app") is not None:
                 flat_modal["app_name"] = overrides["modal_app"]
             if overrides.get("modal_app_name") is not None:
@@ -578,36 +624,64 @@ class AppConfig:
                 flat_modal["max_parallel"] = overrides["modal_max_parallel"]
             if flat_modal:
                 cls._apply_modal_mapping(modal_cfg, flat_modal)
-        return cli_llm_api_key
+        return cli_llm_api_key, cli_llm_base_url, cli_llm_model
+
+    @staticmethod
+    def _canonical_provider(provider: str) -> str:
+        prov = (provider or "deepseek").strip().lower()
+        try:
+            from mineru_md.llm.presets import get_preset
+
+            return get_preset(prov).name
+        except Exception:
+            return prov
 
     def resolve_llm_api_key(self, provider: Optional[str] = None) -> str:
         """Resolve the API key for a given LLM provider.
 
         Precedence:
         1. Explicit CLI ``--api-key`` / ``--openai-key`` override
-        2. Provider-specific env var (``DEEPSEEK_API_KEY``, ``GEMINI_API_KEY``, etc.)
+        2. Provider-specific env var (``DEEPSEEK_API_KEY``, ``GEMINI_API_KEY``/``GOOGLE_API_KEY``, etc.)
         3. Generic ``LLM_API_KEY`` fallback (and ``OPENAI_API_KEY`` ONLY for ``custom``)
         """
         prov = (provider or self.llm.provider or "deepseek").strip().lower()
         if self._cli_llm_api_key:
             return self._cli_llm_api_key
-        if prov == "deepseek":
-            return self.llm.deepseek_api_key or self.llm.api_key or ""
-        if prov in ("gemini", "gemini-lite"):
-            return self.llm.gemini_api_key or self.llm.api_key or ""
-        if prov == "qwen":
-            return self.llm.qwen_api_key or self.llm.api_key or ""
-        if prov == "glm":
-            return self.llm.glm_api_key or self.llm.api_key or ""
-        # custom / legacy fallback
-        return self.llm.api_key or self.llm.openai_api_key or ""
+        canonical = self._canonical_provider(prov)
+        if canonical == "custom":
+            return (
+                self.llm.provider_api_keys.get("custom", "")
+                or self.llm.api_key
+                or self.llm.openai_api_key
+                or ""
+            )
+        legacy_attr_map = {
+            "deepseek": self.llm.deepseek_api_key,
+            "gemini": self.llm.gemini_api_key,
+            "gemini-lite": self.llm.gemini_api_key,
+            "qwen": self.llm.qwen_api_key,
+            "glm": self.llm.glm_api_key,
+        }
+        return (
+            legacy_attr_map.get(canonical, "")
+            or self.llm.provider_api_keys.get(canonical, "")
+            or self.llm.api_key
+            or ""
+        )
 
     def resolve_thinking_level(self, provider: Optional[str] = None) -> Optional[str]:
-        """Resolve thinking_level scoped strictly to providers that support it (Gemini)."""
+        """Resolve thinking_level scoped strictly to providers that support it (e.g. Gemini)."""
         prov = (provider or self.llm.provider or "deepseek").strip().lower()
-        if prov in ("gemini", "gemini-lite"):
-            return self.llm.thinking_level or self.llm.gemini_thinking_level
-        return None
+        try:
+            from mineru_md.llm.presets import get_preset
+
+            if get_preset(prov).supports_thinking_level:
+                return self.llm.thinking_level or self.llm.gemini_thinking_level
+            return None
+        except Exception:
+            if prov in ("gemini", "gemini-lite"):
+                return self.llm.thinking_level or self.llm.gemini_thinking_level
+            return None
 
     def resolve_llm_workers(self, provider: Optional[str] = None) -> int:
         """Return configured worker count, deferring to ProviderPreset.default_workers when unset."""
@@ -626,12 +700,32 @@ class AppConfig:
     ) -> Tuple[str, Optional[str], Optional[str]]:
         """Return ``(api_key, base_url, model)`` resolved from config for the provider."""
         prov = (provider or self.llm.provider or "deepseek").strip().lower()
+        canonical = self._canonical_provider(prov)
         api_key = self.resolve_llm_api_key(prov)
-        base_url = self.llm.base_url
-        model = self.llm.model
-        if prov == "custom":
-            base_url = base_url or self.llm.openai_base_url
-            model = model or self.llm.openai_model
+        if canonical == "custom":
+            base_url = (
+                self._cli_llm_base_url
+                or self.llm.provider_base_urls.get("custom")
+                or self.llm.base_url
+                or self.llm.openai_base_url
+            )
+            model = (
+                self._cli_llm_model
+                or self.llm.provider_models.get("custom")
+                or self.llm.model
+                or self.llm.openai_model
+            )
+        else:
+            base_url = (
+                self._cli_llm_base_url
+                or self.llm.provider_base_urls.get(canonical)
+                or self.llm.base_url
+            )
+            model = (
+                self._cli_llm_model
+                or self.llm.provider_models.get(canonical)
+                or self.llm.model
+            )
         return api_key, base_url, model
 
     def to_dict(self, redact_secrets: bool = True) -> Dict[str, Any]:
@@ -657,6 +751,11 @@ class AppConfig:
                 "openai_api_key",
             ):
                 data["llm"][secret_field] = _redact(data["llm"].get(secret_field))
+            prov_keys = data["llm"].get("provider_api_keys")
+            if isinstance(prov_keys, dict):
+                data["llm"]["provider_api_keys"] = {
+                    k: _redact(v) for k, v in prov_keys.items()
+                }
         return data
 
 

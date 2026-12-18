@@ -14,10 +14,12 @@ from mineru_md.html import (
     JsRuntime,
     KaTeXBatchRenderer,
     KaTeXRenderError,
+    build_book_index_html,
     build_html,
     check_js_syntax,
     discover_js_runtime,
     ensure_katex,
+    extract_chapter_display_title,
     extract_latex_tag,
     get_katex_cache_dir,
     install_katex_cache,
@@ -951,7 +953,7 @@ cssclasses: [textbook]
     assert "prose | pipe" in tbl.get_text()
     code_texts = [c.get_text() for c in tbl.find_all("code")]
     assert "a | b" in code_texts
-    assert r"c \| d" in code_texts
+    assert "c | d" in code_texts
 
     report = verify_html(out_path, md_path=md_path)
     assert report.passed, f"verify_html failed: {report.errors}"
@@ -1494,13 +1496,13 @@ cssclasses: [textbook]
 
 ## 2.1 Các hình hợp lệ và chú thích mồ côi
 
-*Figure 2.0: Orphan caption right after heading (no figure)*
+*Figure 2.0: Chú thích mồ côi đứng sau tiêu đề trước đoạn văn*
+
+Đoạn văn bản xen giữa làm ngắt liên kết.
 
 ![Hình 2.1|300](images/f1.png)
 
 *Hình 2.1: Chú thích gắn với ảnh đơn*
-
-*Hình 2.99: Chú thích mồ côi đứng ngay sau chú thích trước*
 
 ![Hình 2.2|300](images/f2.png)
 
@@ -1537,7 +1539,7 @@ $$
 Y = \\overline{A}
 $$
 
-*Hình 2.7: Chú thích mồ côi sau công thức display math*
+*Hình 2.7: Chú thích gắn với công thức display math*
 
 Đoạn văn bản thông thường khi ảnh gốc bị thiếu trong Stage 1.
 
@@ -1560,12 +1562,1530 @@ $$
     )
 
     soup = BeautifulSoup(out_html.read_text(encoding="utf-8"), "html.parser")
-    # Exactly 6 real attached <figcaption> elements (2.1, 2.2, 2.3, 2.4, 2.5, 2.6)
-    assert len(soup.find_all("figcaption")) == 6
+    # 7 attached <figcaption> elements (2.1, 2.2, 2.3, 2.4, 2.5, 2.6, 2.7 on display math)
+    assert len(soup.find_all("figcaption")) == 7
+    assert soup.select_one("figure.fig-math#hinh-2-7 figcaption") is not None
 
     report = verify_html(out_html, md_path=md_path, offline_strict=True)
     assert report.passed, f"verify_html failed on orphan captions: {report.errors}"
-    assert report.stats["captions"] == 6
-    assert report.stats["md_counts"]["captions"] == 6
+    assert report.stats["captions"] == 7
+    assert report.stats["md_counts"]["captions"] == 7
+
+    # Independent orphan <p> caption warning MUST catch the 3 true orphan captions (2.0, 2.8, 2.9)
+    orphan_chk = next(c for c in report.checks if c.name == "no_orphan_p_captions")
+    assert not orphan_chk.passed
+    assert orphan_chk.severity == "warning"
+    assert len(orphan_chk.details) == 3
+
+
+# ---------------------------------------------------------------------------
+# 6. Audit #8 P0 / P1 / P2 Fixes & Book Index Regression Tests
+# ---------------------------------------------------------------------------
+
+
+def test_p0_gfm_table_inline_code_pipe_unescape_and_html_gate(tmp_path: Path) -> None:
+    md_path = tmp_path / "c_operators.md"
+    md_path.write_text(
+        """---
+title: "Toán tử C và Verilog"
+cssclasses: [textbook]
+---
+
+# Toán tử C và Verilog
+
+| Toán tử | Ví dụ mã | Ghi chú |
+| :--- | :--- | :--- |
+| `\\|` | `y = a \\| b;` | Bitwise OR, norm $\\|x\\|_2$ |
+| `\\|\\|` | `x \\|\\| y` | Logical OR |
+| `\\|=` | `x \\|= y; // x = x \\| y` | Compound OR, path `C:\\temp\\log` |
+| Verilog | `assign y = (state == S0 \\| state == S1);` | FSM output |
+""",
+        encoding="utf-8",
+    )
+    fake = _FakeKaTeXRenderer()
+    out_html = tmp_path / "c_operators.html"
+    build_html(md_path, out_html, opts=HtmlBuildOptions(renderer=fake, offline_strict=True))
+
+    # Math norm \|x\|_2 must remain untouched
+    compiled = [expr for expr, _ in fake.batch_calls[0]]
+    assert r"\|x\|_2" in compiled
+
+    soup = BeautifulSoup(out_html.read_text(encoding="utf-8"), "html.parser")
+    code_texts = [c.get_text() for c in soup.select("table.data-table td code")]
+    assert "|" in code_texts
+    assert "y = a | b;" in code_texts
+    assert "||" in code_texts
+    assert "x || y" in code_texts
+    assert "|=" in code_texts
+    assert "x |= y; // x = x | y" in code_texts
+    assert "assign y = (state == S0 | state == S1);" in code_texts
+    assert r"C:\temp\log" in code_texts
+    assert not any(r"\|" in t for t in code_texts)
+
+    rep = verify_html(out_html, md_path=md_path, offline_strict=True)
+    assert rep.passed, f"verify_html failed: {rep.errors}"
+
+    # Gate 2 must explicitly catch literal \| inside <td><code>...</code></td>
+    broken_html = tmp_path / "broken_pipe.html"
+    broken_html.write_text(
+        "<!DOCTYPE html><html><head><style>body{}</style></head><body>"
+        "<article><h1 id='t'>T</h1><table><tr><td><code>y = a \\| b;</code></td></tr></table></article>"
+        "</body></html>",
+        encoding="utf-8",
+    )
+    rep_bad = verify_html(broken_html, offline_strict=True)
+    assert not rep_bad.passed
+    assert "no_escaped_pipe_in_table_code" in {c.name for c in rep_bad.checks if not c.passed}
+
+
+def test_p0_raw_html_table_math_xss_and_pitch_table_restriction(tmp_path: Path) -> None:
+    md_path = tmp_path / "raw_table_fixes.md"
+    md_path.write_text(
+        """---
+title: "Raw Table Fixes"
+cssclasses: [textbook]
+---
+
+# Raw Table Fixes
+
+<table>
+  <tr><td colspan="2">Condition $a < b$ and $c > d$ with `x < y`</td></tr>
+  <tr><td onclick="alert(1)"><script>alert('xss')</script><iframe src="https://evil.test"></iframe><a href="javascript:alert(1)">Link</a></td><td style="background:url(https://evil.test/bg.png)">Safe</td></tr>
+</table>
+
+*Hình 8.10: Two-way set associative cache contents*
+
+<table class="pitch-table">
+  <tr><td colspan="2">Pitch A</td></tr>
+</table>
+
+*Hình 8.11: VLSI pitch matching*
+""",
+        encoding="utf-8",
+    )
+    fake = _FakeKaTeXRenderer()
+    out_html = tmp_path / "raw_table_fixes.html"
+    build_html(md_path, out_html, opts=HtmlBuildOptions(renderer=fake, offline_strict=True))
+
+    compiled = [expr for expr, _ in fake.batch_calls[0]]
+    assert "a < b" in compiled
+    assert "c > d" in compiled
+
+    html_text = out_html.read_text(encoding="utf-8")
+    soup = BeautifulSoup(html_text, "html.parser")
+
+    # XSS tags/attrs stripped completely
+    assert soup.find("iframe") is None
+    assert "alert('xss')" not in html_text
+    assert "onclick=" not in html_text
+    assert "javascript:" not in html_text
+    assert "https://evil.test" not in html_text
+
+    # Inline code with `<` preserved safely
+    assert any(c.get_text() == "x < y" for c in soup.find_all("code"))
+
+    # Non-pitch colspan table (Memory Systems cache) must NOT be hijacked into .pitch-table
+    fig_cache = soup.select_one("#hinh-8-10")
+    assert fig_cache is not None
+    assert "table-block" in (fig_cache.get("class") or [])
+    assert "fig-pitch" not in (fig_cache.get("class") or [])
+    assert fig_cache.select_one("table.data-table") is not None
+    assert fig_cache.select_one("table.pitch-table") is None
+
+    # Explicit pitch-table retains .fig-pitch and .pitch-table
+    fig_pitch = soup.select_one("#hinh-8-11")
+    assert fig_pitch is not None
+    assert "fig-pitch" in (fig_pitch.get("class") or [])
+    assert fig_pitch.select_one("table.pitch-table") is not None
+
+    rep = verify_html(out_html, md_path=md_path, offline_strict=True)
+    assert rep.passed, f"verify_html failed: {rep.errors}"
+
+
+def test_p0_eprefix_appendix_captions_and_exercise_alignment(tmp_path: Path) -> None:
+    img_dir = tmp_path / "images"
+    img_dir.mkdir(parents=True, exist_ok=True)
+    for name in ("e9_1.png", "eA_1.png", "eC_1.png"):
+        (img_dir / name).write_bytes(b"\xff\xd8\xff\xd9")
+
+    md_path = tmp_path / "eprefix_app.md"
+    md_path.write_text(
+        """---
+title: "Chương 9: Hệ thống I/O nhúng"
+cssclasses: [textbook]
+---
+
+# Chương 9: Hệ thống I/O nhúng
+
+## C.1 Giới thiệu
+
+Hình e9.1 trình bày phần cứng hỗ trợ cho I/O ánh xạ bộ nhớ.
+
+![p1|600](images/e9_1.png)
+
+Hình e9.1 Phần cứng hỗ trợ cho I/O ánh xạ bộ nhớ
+
+![p2|600](images/eA_1.png)
+
+**Hình eA.1:** Khối phần cứng phụ lục
+
+![p3|600](images/eC_1.png)
+
+*Hình eC.1: Bản đồ bộ nhớ C*
+
+Bảng eC.1 Độ lệch thanh ghi
+
+| Thanh ghi | Địa chỉ |
+| :--- | :--- |
+| input_val | 0x00 |
+
+## C.2 Chi tiết
+
+### C.2.1 Mục con
+
+## C.3 Bài tập
+
+**4.1.** Bài tập số chuẩn.
+
+**eC.1.** Bài tập phụ lục e-prefix.
+
+**1.1*.** Bài tập gắn sao in đậm.
+
+1.2* Bài tập gắn sao không in đậm.
+
+Bài tập 2.28 Bài tập có tiền tố không in đậm.
+""",
+        encoding="utf-8",
+    )
+
+    md_rep = verify_markdown(md_path)
+    assert md_rep.passed, f"verify_markdown failed: {md_rep.errors}"
+    assert md_rep.stats["figures"] == 3
+    assert md_rep.stats["tables"] == 1
+    assert md_rep.stats["exercises"] == 5
+
+    out_html = tmp_path / "eprefix_app.html"
+    build_res = build_html(
+        md_path,
+        out_html,
+        opts=HtmlBuildOptions(renderer=_FakeKaTeXRenderer(), offline_strict=True),
+    )
+    assert build_res.exercises_count == 5
+
+    soup = BeautifulSoup(out_html.read_text(encoding="utf-8"), "html.parser")
+    figcaps = [fc.get_text(" ", strip=True) for fc in soup.find_all("figcaption")]
+    assert len(figcaps) == 3
+    assert any("Hình e9.1:" in c for c in figcaps)
+    assert any("Hình eA.1:" in c for c in figcaps)
+    assert any("Hình eC.1:" in c for c in figcaps)
+    assert soup.select_one("p.table-caption") is not None
+    assert "Bảng eC.1:" in soup.select_one("p.table-caption").get_text()
+    # Prose `Hình e9.1 trình bày ...` remains a normal paragraph
+    assert any("Hình e9.1 trình bày phần cứng" in p.get_text() for p in soup.find_all("p"))
+
+    html_rep = verify_html(out_html, md_path=md_path, offline_strict=True)
+    assert html_rep.passed, f"verify_html failed: {html_rep.errors}"
+    assert html_rep.stats["exercises"] == 5
+    assert html_rep.stats["md_counts"]["exercises"] == 5
+    assert html_rep.stats["captions"] == 4
+    assert html_rep.stats["md_counts"]["captions"] == 4
+
+    # Numbered numeric exercise heading `## 4.9 Bài tập` also triggers exercise parsing
+    num_ex_md = tmp_path / "num_ex.md"
+    num_ex_md.write_text(
+        "---\ntitle: Ch4\ncssclasses: [textbook]\n---\n\n# Ch4\n\n## 4.9 Bài tập\n\n**4.1.** Solve.\n",
+        encoding="utf-8",
+    )
+    num_ex_html = tmp_path / "num_ex.html"
+    num_res = build_html(num_ex_md, num_ex_html, opts=HtmlBuildOptions(renderer=_FakeKaTeXRenderer(), offline_strict=True))
+    assert num_res.exercises_count == 1
+    num_rep = verify_html(num_ex_html, md_path=num_ex_md, offline_strict=True)
+    assert num_rep.passed, f"verify_html failed on 4.9 Bài tập: {num_rep.errors}"
+    assert num_rep.stats["exercises"] == 1
+
+    # Appendix section gap (C.1 -> C.3 skipping C.2) must fail section_continuity
+    gap_md = tmp_path / "app_gap.md"
+    gap_md.write_text(
+        "---\ntitle: App C\ncssclasses: [textbook]\n---\n\n# Phụ lục C\n\n## C.1 Intro\n\n## C.3 Skipped\n",
+        encoding="utf-8",
+    )
+    rep_gap = verify_markdown(gap_md)
+    assert not rep_gap.passed
+    sec_check = next(c for c in rep_gap.checks if c.name == "section_continuity")
+    assert not sec_check.passed
+    assert any("C.2" in d for d in sec_check.details)
+
+
+def test_p1_book_index_html_nested_flat_large_css_and_search(tmp_path: Path) -> None:
+    from types import SimpleNamespace
+
+    # Simulate a realistic chapter HTML with >55 KB <style> before <h1>
+    big_css = "/* padding */ body { color: inherit; }\n" * 1600
+    assert len(big_css) > 55_000
+
+    ch1_dir = tmp_path / "chapters" / "ch01_intro"
+    ch1_dir.mkdir(parents=True)
+    ch1_html = ch1_dir / "Chương 01 - Từ số #0 đến số 1.html"
+    ch1_html.write_text(
+        f"<!DOCTYPE html><html><head><title>Chương 1: Từ số 0 đến số 1 — Book A</title>"
+        f"<style>{big_css}</style></head><body><article>"
+        f'<h1 id="c1">Chương 1: Từ số 0 đến số 1<a class="heading-anchor" href="#c1">#</a></h1>'
+        f"</article></body></html>",
+        encoding="utf-8",
+    )
+
+    ch2_dir = tmp_path / "chapters" / "appC_c"
+    ch2_dir.mkdir(parents=True)
+    ch2_html = ch2_dir / "Phụ lục C - Lập trình C?.html".replace("?", "_q")
+    ch2_html.write_text(
+        "<!DOCTYPE html><html><head><title>Phụ lục C — Book A</title><style>body{}</style></head>"
+        "<body><article><h1>Phụ lục C: Lập trình C</h1></article></body></html>",
+        encoding="utf-8",
+    )
+
+    manifest_riscv = SimpleNamespace(
+        book_title="Digital Design and Computer Architecture: RISC-V Edition",
+        authors=["Sarah L. Harris", "David Money Harris"],
+        total_pages=600,
+        detection_method="outline",
+    )
+    manifest_arm = SimpleNamespace(
+        book_title="Digital Design and Computer Architecture: ARM Edition",
+        authors=["Sarah L. Harris", "David Money Harris"],
+        total_pages=600,
+        detection_method="outline",
+    )
+    outcomes = [
+        SimpleNamespace(
+            chapter=SimpleNamespace(
+                kind="chapter",
+                number="1",
+                title="From Zero to One",
+                start_page_1based=1,
+                end_page_1based=50,
+                page_count=50,
+            ),
+            status="done",
+            html_path=ch1_html,
+            polished_md=None,
+            translated_md=None,
+        ),
+        SimpleNamespace(
+            chapter=SimpleNamespace(
+                kind="appendix",
+                number="C",
+                title="C Programming",
+                start_page_1based=550,
+                end_page_1based=600,
+                page_count=51,
+            ),
+            status="done",
+            html_path=ch2_html,
+            polished_md=None,
+            translated_md=None,
+        ),
+    ]
+
+    # 1. extract_chapter_display_title must scan past >55 KB CSS and return pure <h1>
+    assert extract_chapter_display_title(outcomes[0]) == "Chương 1: Từ số 0 đến số 1"
+    assert extract_chapter_display_title(outcomes[1]) == "Phụ lục C: Lập trình C"
+
+    # 2. Nested layout (flat_layout=False) with offline_strict=True
+    idx_nested = build_book_index_html(
+        manifest_riscv,
+        outcomes,
+        tmp_path,
+        offline_strict=True,
+        flat_layout=False,
+    )
+    nested_html = idx_nested.read_text(encoding="utf-8")
+    soup_nested = BeautifulSoup(nested_html, "html.parser")
+    cards_nested = soup_nested.select("a.chapter-card")
+    assert len(cards_nested) == 2
+    assert cards_nested[0].select_one(".card-title").get_text(strip=True) == "Chương 1: Từ số 0 đến số 1"
+    # '#' and spaces must be percent-encoded; '/' preserved
+    href0 = cards_nested[0]["href"]
+    assert href0.startswith("chapters/ch01_intro/")
+    assert "%23" in href0 and " " not in href0
+    assert "fonts.googleapis.com" not in nested_html
+    assert "normalizeVi" in nested_html
+    # Passes verify_html (CSS balance, JS syntax, offline-strict)
+    rep_idx = verify_html(idx_nested, offline_strict=True)
+    assert rep_idx.passed, f"index.html verify_html failed: {rep_idx.errors}"
+
+    # 3. Flat Obsidian Vault layout (flat_layout=True) generates `./<percent_encoded_filename>.html`
+    vault_dir = tmp_path / "vault_out"
+    idx_flat = build_book_index_html(
+        manifest_arm,
+        outcomes,
+        vault_dir,
+        offline_strict=True,
+        flat_layout=True,
+    )
+    soup_flat = BeautifulSoup(idx_flat.read_text(encoding="utf-8"), "html.parser")
+    flat_hrefs = [a["href"] for a in soup_flat.select("a.chapter-card")]
+    assert flat_hrefs[0].startswith("./") and "chapters/" not in flat_hrefs[0]
+    assert "%23" in flat_hrefs[0] and " " not in flat_hrefs[0]
+    assert flat_hrefs[1].startswith("./") and "chapters/" not in flat_hrefs[1]
+
+    # 4. Storage key hashes FULL book_title (no collision on shared 40-char prefix!)
+    key_riscv = soup_nested.find("html")["data-storage-key"]
+    key_arm = soup_flat.find("html")["data-storage-key"]
+    assert key_riscv != key_arm
+
+
+def test_p1_p2_katex_runner_inline_ddollar_css_js_and_nfc_path(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    import unicodedata
+    import warnings
+    import mineru_md.html.katex_runner as kr
+
+    # 1. extract_latex_tag: multiple \tag{} in align preserved without double-numbering
+    align_multi = r"\begin{align} a &= 1 \tag{1.1} \\ b &= 2 \tag{1.2} \end{align}"
+    cleaned_multi, tag_multi = extract_latex_tag(align_multi)
+    assert tag_multi is None
+    assert r"\tag{1.1}" in cleaned_multi and r"\tag{1.2}" in cleaned_multi
+
+    # 2. extract_latex_tag: LaTeX formatting inside \tag{\text{A}.1} stripped cleanly
+    cleaned_a1, tag_a1 = extract_latex_tag(r"x = y \tag{\text{A}.1}")
+    assert cleaned_a1 == "x = y"
+    assert tag_a1 == "A.1"
+
+    cleaned_c2, tag_c2 = extract_latex_tag(r"z = w \tag{(\mathrm{C}.2\text{a})}")
+    assert cleaned_c2 == "z = w"
+    assert tag_c2 == "C.2a"
+
+    # 3. MINERU_KATEX_DIR inside .obsidian emits warning and ensure_katex refuses
+    obs_cache = tmp_path / "MyVault" / ".obsidian" / "katex"
+    monkeypatch.setenv("MINERU_KATEX_DIR", str(obs_cache))
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        got = get_katex_cache_dir()
+    assert got == obs_cache.resolve()
+    assert any(".obsidian" in str(w.message) for w in caught)
+    with pytest.raises(ValueError, match=r"\.obsidian"):
+        ensure_katex(auto_install=False, cache_dir=obs_cache)
+
+    # 4. Windows npm.cmd quoting helper safely quotes & and ^ metacharacters
+    if os.name == "nt":
+        rt = JsRuntime(
+            kind="node",
+            executable=tmp_path / "node.exe",
+            version="v22.0.0",
+            npm_executable=tmp_path / "npm.cmd",
+            source="mock",
+        )
+        cmd_meta = kr._build_npm_install_cmd(rt, tmp_path / "R&D^Cache" / "katex")
+        assert isinstance(cmd_meta, str)
+        assert "cmd.exe /d /s /c" in cmd_meta
+        assert '"--prefix"' not in cmd_meta and "--prefix" in cmd_meta
+        assert "R&D^Cache" in cmd_meta
+
+    # 5. Inline $$...$$ inside paragraph uses <span> (valid HTML5, no <div> inside <p>),
+    #    \tag{\text{A}.1} renders clean (A.1) passing zero_raw_latex, and NFD path works.
+    nfc_name = "Chương 01 - Ký hiệu.md"
+    nfd_name = unicodedata.normalize("NFD", nfc_name)
+    md_path = tmp_path / nfc_name
+    md_path.write_text(
+        """---
+title: "Inline Display & Tag"
+cssclasses: [textbook]
+---
+
+# Inline Display & Tag
+
+Công thức $$x = 1$$ nằm giữa câu và phương trình sau có nhãn LaTeX:
+
+$$
+y = 2 \\tag{\\text{A}.1}
+$$
+""",
+        encoding="utf-8",
+    )
+    out_html = tmp_path / "inline_disp.html"
+    build_html(
+        tmp_path / nfd_name,
+        out_html,
+        opts=HtmlBuildOptions(renderer=_FakeKaTeXRenderer(), offline_strict=True),
+    )
+    html_text = out_html.read_text(encoding="utf-8")
+    soup = BeautifulSoup(html_text, "html.parser")
+
+    # No invalid <div> inside <p>
+    for p_el in soup.find_all("p"):
+        assert p_el.find("div") is None, f"Invalid <div> inside <p>: {p_el}"
+    assert soup.select_one("p span.math-display.math-display-inline") is not None
+
+    # \tag{\text{A}.1} -> clean (A.1) with zero raw LaTeX
+    eq_a1 = soup.select_one("#eq-a-1 .eq-num")
+    assert eq_a1 is not None and eq_a1.get_text(strip=True) == "(A.1)"
+
+    # Print CSS does NOT force break-inside: avoid on .callout-example/.code-block/.table-block
+    assert "figure:not(.table-block)" in html_text
+    assert ".callout-info, .callout-example, .code-block, .table-block {" in html_text
+
+    # reader.js has normalizeVi, cloneWithoutIds, and beforeprint/afterprint handlers
+    assert "normalizeVi" in html_text
+    assert "cloneWithoutIds" in html_text
+    assert "beforeprint" in html_text and "afterprint" in html_text
+
+    rep = verify_html(out_html, md_path=md_path, offline_strict=True)
+    assert rep.passed, f"verify_html failed: {rep.errors}"
+
+
+def test_p1_verify_gates_hardening(tmp_path: Path) -> None:
+    # 1. verify-html offline_strict catches iframe, video, audio, source, srcset, svg image, inline style
+    ext_html = tmp_path / "ext_leak.html"
+    ext_html.write_text(
+        """<!DOCTYPE html><html><head><style>body{}</style></head><body><article>
+        <h1 id="t">T</h1>
+        <iframe src="https://evil.test/embed"></iframe>
+        <video src="https://evil.test/v.mp4" poster="https://evil.test/p.jpg"></video>
+        <audio src="https://evil.test/a.mp3"></audio>
+        <picture><source srcset="https://evil.test/s1.png 1x, https://evil.test/s2.png 2x"></picture>
+        <img src="data:image/png;base64,AA==" srcset="https://evil.test/i.png 2x">
+        <svg><image href="https://evil.test/svg.png" xlink:href="https://evil.test/svg2.png"></image></svg>
+        <div style="background-image: url(https://evil.test/bg.png)">bg</div>
+        </article></body></html>""",
+        encoding="utf-8",
+    )
+    rep_ext = verify_html(ext_html, offline_strict=True)
+    assert not rep_ext.passed
+    off_chk = next(c for c in rep_ext.checks if c.name == "offline_strict_no_external")
+    assert not off_chk.passed
+    assert len(off_chk.details) >= 8
+
+    # 2. verify-html zero_raw_latex catches expanded commands & excludes Windows paths
+    win_ok_html = tmp_path / "win_paths.html"
+    win_ok_html.write_text(
+        """<!DOCTYPE html><html><head><style>body{}</style></head><body><article>
+        <h1 id="t">T</h1>
+        <p>Logs live at C:\\temp\\log, C:\\beta\\test, D:\\max\\val, and \\\\server\\share\\text.</p>
+        </article></body></html>""",
+        encoding="utf-8",
+    )
+    rep_win = verify_html(win_ok_html, offline_strict=True)
+    assert rep_win.passed, f"False positive on Windows paths: {rep_win.errors}"
+
+    for cmd in (
+        r"\binom{n}{k}",
+        r"\boxed{x}",
+        r"\textbf{A}",
+        r"\texttt{clk}",
+        r"\xrightarrow{f}",
+        r"\overset{?}{=}",
+        r"\implies",
+        r"\iff",
+        r"\le",
+        r"\ge",
+        r"\ne",
+        r"\cancel{x}",
+        r"\boldsymbol{v}",
+    ):
+        bad_latex_html = tmp_path / "bad_latex.html"
+        bad_latex_html.write_text(
+            f"<!DOCTYPE html><html><head><style>body{{}}</style></head><body><article>"
+            f"<h1 id='t'>T</h1><p>Leaked {cmd} here</p></article></body></html>",
+            encoding="utf-8",
+        )
+        rep_l = verify_html(bad_latex_html, offline_strict=True)
+        assert not rep_l.passed, f"zero_raw_latex missed {cmd}"
+        assert "zero_raw_latex" in {c.name for c in rep_l.checks if not c.passed}
+
+    # 3. verify-md false-positive fixes (C a==b and c==d, \\begin{aligned})
+    fp_ok_md = tmp_path / "md_fp_ok.md"
+    fp_ok_md.write_text(
+        """---
+title: "FP Guards"
+cssclasses: [textbook]
+---
+
+# FP Guards
+
+In C, a==b and c==d are equal.
+
+$$
+x = 1 \\\\begin{aligned}
+y = 2 \\tag{1.1}
+$$
+""",
+        encoding="utf-8",
+    )
+    rep_fp = verify_markdown(fp_ok_md)
+    assert rep_fp.passed, f"Unexpected FP in verify_markdown: {rep_fp.errors}"
+
+    # 4. verify-md new error & warning checks
+    hard_bad_md = tmp_path / "md_hardening_bad.md"
+    hard_bad_md.write_text(
+        """---
+title: "Hardening Defects"
+cssclasses: [textbook]
+---
+
+# Hardening Defects
+
+The board costs $40 and $80 depending on version[^99].
+
+Trong trường hợp này, **process(**a, b, cin) leaks literal stars.
+
+| A | B |
+| --- | --- |
+| 1 | 2 | 3 |
+
+```javascript
+y <= d1 when (s = '1') else d0;
+```
+
+```lisp
+#include "EasyREDVIO.h"
+int main(void) { return 0; }
+```
+
+```ini
+addi sp, sp, -16
+sw ra, 12(sp)
+```
+""",
+        encoding="utf-8",
+    )
+    rep_hb = verify_markdown(hard_bad_md)
+    assert not rep_hb.passed
+    failed_errors = {c.name for c in rep_hb.checks if not c.passed and c.severity == "error"}
+    failed_warns = {c.name for c in rep_hb.checks if not c.passed and c.severity == "warning"}
+    assert "balanced_math_delimiters" in failed_errors
+    assert "gfm_table_columns" in failed_errors
+    assert "dangling_footnotes" in failed_errors
+    assert "no_raw_bold_leaks" in failed_warns
+    assert "suspicious_code_fence_langs" in failed_warns
+
+
+# ---------------------------------------------------------------------------
+# 7. Wave-1 Upgrades: Centered Tables, All Caption Positions, Safe Inline HTML,
+#    Offline Syntax Highlighting, Dual-Language .code-pair & Verify Hardening
+# ---------------------------------------------------------------------------
+
+
+def test_wave1_centered_default_tables_and_vertical_borders(tmp_path: Path) -> None:
+    from mineru_md.html._md_parse import is_gfm_separator
+
+    assert is_gfm_separator("| --- | :--- | :---: | ---: |") == [
+        "default",
+        "left",
+        "center",
+        "right",
+    ]
+
+    md_path = tmp_path / "tables_align.md"
+    md_path.write_text(
+        """---
+title: "Centered Truth Tables"
+cssclasses: [textbook]
+---
+
+# Centered Truth Tables
+
+| $A$ | $B$ | Minterm | Mô tả chi tiết |
+| --- | --- | --- | --- |
+| 0 | 0 | $\\overline{A}\\overline{B}$ | Đầu vào đều bằng không nên chọn minterm đầu tiên |
+| 0 | 1 | $\\overline{A}B$ | Ngõ vào B bằng một |
+| 1 | 0 | $A\\overline{B}$ | Ngõ vào A bằng một |
+| 1 | 1 | $AB$ | Cả hai đầu vào đều bằng một |
+
+*Hình 2.9: Minterm hai biến*
+
+| Thanh ghi | Địa chỉ | Ghi chú |
+| :--- | :---: | ---: |
+| x0 | 0x00 | 0 |
+""",
+        encoding="utf-8",
+    )
+
+    out_html = tmp_path / "tables_align.html"
+    build_html(md_path, out_html, opts=HtmlBuildOptions(renderer=_FakeKaTeXRenderer(), offline_strict=True))
+    html_text = out_html.read_text(encoding="utf-8")
+    soup = BeautifulSoup(html_text, "html.parser")
+
+    tables = soup.select("table.data-table")
+    assert len(tables) == 2
+
+    # Table 1 (bare `---`): cols 0, 1, 2 auto-centered on BOTH <th> and <td>; col 3 (prose > 24 chars) left-aligned
+    t1_ths = tables[0].select("thead th")
+    assert t1_ths[0]["style"] == "text-align: center;"
+    assert t1_ths[1]["style"] == "text-align: center;"
+    assert t1_ths[2]["style"] == "text-align: center;"
+    assert t1_ths[3]["style"] == "text-align: left;"
+
+    t1_first_row_tds = tables[0].select("tbody tr")[0].select("td")
+    assert t1_first_row_tds[0]["style"] == "text-align: center;"
+    assert t1_first_row_tds[1]["style"] == "text-align: center;"
+    assert t1_first_row_tds[2]["style"] == "text-align: center;"
+    assert t1_first_row_tds[3]["style"] == "text-align: left;"
+
+    # Table 2 (explicit :--- / :---: / ---:): honored verbatim even when cells are short
+    t2_ths = tables[1].select("thead th")
+    assert t2_ths[0]["style"] == "text-align: left;"
+    assert t2_ths[1]["style"] == "text-align: center;"
+    assert t2_ths[2]["style"] == "text-align: right;"
+
+    # CSS checks: no forced 520px min-width, crisp vertical column borders, centered tables & captions
+    assert "min-width: min(520px, 100%)" not in html_text
+    assert "border-right: 1px solid var(--border);" in html_text
+    assert ".raw-html-table th:not(:last-child)" in html_text
+
+    rep = verify_html(out_html, md_path=md_path, offline_strict=True)
+    assert rep.passed, f"verify_html failed: {rep.errors}"
+    assert not rep.warnings
+
+
+def test_wave1_all_four_caption_positions_and_prose_ref_guards(tmp_path: Path) -> None:
+    from mineru_md.html._md_parse import parse_figure_caption, parse_table_caption
+
+    # Prose-reference false-positive guards
+    assert parse_figure_caption("Hình e9.13 (b) minh họa giao tiếp SPI nối tiếp.") is None
+    assert parse_figure_caption("Hình e9.13(b) minh họa giao tiếp SPI nối tiếp.") is None
+    assert parse_table_caption("Bảng 6.3 tóm tắt các lệnh nhảy có điều kiện của RISC-V.") is None
+    assert parse_figure_caption("Hình 7.58 thêm khối phát hiện hazard vào datapath.") is None
+    assert parse_table_caption("Bảng 8.2 sửa đổi sơ đồ ánh xạ bộ nhớ.") is None
+    assert parse_figure_caption("Hình 3.47 xem xét thời gian thiết lập và giữ.") is None
+    # Explicit colon captions remain valid even if starting with a verb
+    assert parse_figure_caption("Hình 2.1: Minh họa mạch cổng đảo") == ("Hình", "2.1", "Minh họa mạch cổng đảo")
+
+    img_dir = tmp_path / "images"
+    img_dir.mkdir(parents=True, exist_ok=True)
+    for name in ("above_img.png", "tbl_img.png", "merged.png", "adj1.png", "adj2.png"):
+        (img_dir / name).write_bytes(b"\xff\xd8\xff\xd9")
+
+    md_path = tmp_path / "all_captions.md"
+    md_path.write_text(
+        """---
+title: "All Caption Positions"
+cssclasses: [textbook]
+---
+
+# All Caption Positions
+
+Hình e9.13 (b) minh họa giao tiếp SPI và Bảng 6.3 tóm tắt các lệnh.
+
+Bảng 6.3 tóm tắt các lệnh nhảy có điều kiện.
+
+Hình 6.7 Tập thanh ghi RISC-V
+
+| Tên | Số |
+| --- | --- |
+| zero | x0 |
+
+Hình 2.48 Chú thích hình nằm phía trên ảnh
+
+![f248|400](images/above_img.png)
+
+Bảng e9.6 Thanh ghi UART dưới dạng ảnh
+
+![te96|500](images/tbl_img.png)
+
+$$
+1011_2 = 1 \\times 2^3 + 0 \\times 2^2 + 1 \\times 2^1 + 1 \\times 2^0 = 11_{10}
+$$
+
+Hình 1.4 Chuyển đổi số nhị phân sang thập phân
+
+Hình 2.27 Ảnh ghép ba hình phần trên
+
+![merged|680](images/merged.png)
+
+*Hình 2.28: Ảnh ghép ba hình phần giữa*
+
+Hình 2.29 Ảnh ghép ba hình phần dưới
+
+Đoạn văn bản tiếp theo giải thích mạch ưu tiên.
+
+![adj1|300](images/adj1.png)
+
+*Hình 3.1: Chú thích dưới ảnh thứ nhất*
+
+Hình 3.2 Chú thích trên ảnh thứ hai
+
+![adj2|300](images/adj2.png)
+""",
+        encoding="utf-8",
+    )
+
+    out_html = tmp_path / "all_captions.html"
+    build_html(md_path, out_html, opts=HtmlBuildOptions(renderer=_FakeKaTeXRenderer(), offline_strict=True))
+    soup = BeautifulSoup(out_html.read_text(encoding="utf-8"), "html.parser")
+
+    # 1. Pending Hình above table
+    fig67 = soup.select_one("figure.table-block#hinh-6-7 p.table-caption")
+    assert fig67 is not None and "Hình 6.7:" in fig67.get_text()
+
+    # 2. Pending Hình above image (no trailing caption -> <figcaption>)
+    fig248 = soup.select_one("figure.fig-single#hinh-2-48 figcaption")
+    assert fig248 is not None and "Hình 2.48:" in fig248.get_text()
+
+    # 3. Pending Bảng above image -> <p class="table-caption"> inside <figure>
+    tbl_e96 = soup.select_one("figure.fig-single#bang-e9-6 p.table-caption")
+    assert tbl_e96 is not None and "Bảng e9.6:" in tbl_e96.get_text()
+
+    # 4. Trailing Hình after $$...$$ display math -> <figure class="fig-math">
+    fig14 = soup.select_one("figure.fig-math#hinh-1-4")
+    assert fig14 is not None
+    assert fig14.select_one(".math-display") is not None
+    assert fig14.select_one("figcaption") is not None and "Hình 1.4:" in fig14.select_one("figcaption").get_text()
+
+    # 5. Merged 3-caption image: Hình 2.27 top .table-caption + Hình 2.28<br>Hình 2.29 bottom <figcaption>
+    fig227 = soup.select_one("figure.fig-single#hinh-2-27")
+    assert fig227 is not None
+    assert "Hình 2.27:" in fig227.select_one("p.table-caption").get_text()
+    fc228 = fig227.select_one("figcaption")
+    assert fc228 is not None and fc228.find("br") is not None
+    assert "Hình 2.28:" in fc228.get_text() and "Hình 2.29:" in fc228.get_text()
+
+    # 6. Adjacent figures guard: Hình 3.2 above adj2 is NOT stolen by adj1!
+    fig31 = soup.select_one("figure.fig-single#hinh-3-1 figcaption")
+    fig32 = soup.select_one("figure.fig-single#hinh-3-2 figcaption")
+    assert fig31 is not None and "Hình 3.2" not in fig31.get_text()
+    assert fig32 is not None and "Hình 3.2:" in fig32.get_text()
+
+    # Gate 2: 100% caption parity AND 0 orphan <p> captions!
+    rep = verify_html(out_html, md_path=md_path, offline_strict=True)
+    assert rep.passed, f"verify_html failed: {rep.errors}"
+    orphan_chk = next(c for c in rep.checks if c.name == "no_orphan_p_captions")
+    assert orphan_chk.passed, f"Unexpected orphan captions: {orphan_chk.details}"
+    assert rep.stats["captions"] == rep.stats["md_counts"]["captions"] == 8
+
+
+def test_wave1_safe_inline_html_tags_defense_in_depth(tmp_path: Path) -> None:
+    md_path = tmp_path / "inline_html_safety.md"
+    md_path.write_text(
+        """---
+title: "Inline HTML Safety"
+cssclasses: [textbook]
+---
+
+# Inline HTML Safety
+
+<small><sup>1</sup>Đèn đen, bánh Twinkie và bia.</small>
+
+Độ trễ <em>t_pd</em> và <strong>quan trọng</strong> với <b>đậm</b>, <i>nghiêng</i>, <u>gạch chân</u>.
+
+Thử XSS: <small onclick="alert(1)">không an toàn</small> và thẻ chưa đóng <b>chưa đóng.
+""",
+        encoding="utf-8",
+    )
+
+    out_html = tmp_path / "inline_html_safety.html"
+    build_html(md_path, out_html, opts=HtmlBuildOptions(renderer=_FakeKaTeXRenderer(), offline_strict=True))
+    html_text = out_html.read_text(encoding="utf-8")
+    soup = BeautifulSoup(html_text, "html.parser")
+
+    # Closed bare safe tags render as real DOM elements (never literal &lt;small&gt;)
+    small_el = soup.select_one("article small")
+    assert small_el is not None and small_el.find("sup") is not None
+    assert "Đèn đen" in small_el.get_text()
+    assert soup.select_one("article em") is not None
+    assert soup.select_one("article strong") is not None
+    assert soup.select_one("article b") is not None
+    assert soup.select_one("article i") is not None
+    assert soup.select_one("article u") is not None
+
+    # Unsafe attribute & unclosed tag must NOT execute / open real DOM elements
+    assert 'onclick="alert(1)"' not in str(soup.select("article small"))
+    assert "&lt;small onclick=" in html_text
+    assert "&lt;b&gt;chưa đóng" in html_text
+
+    # Clean document with ONLY closed bare safe tags passes verify_html (including no_escaped_html_tags)
+    clean_md = tmp_path / "inline_html_clean.md"
+    clean_md.write_text(
+        """---
+title: "Clean Inline HTML"
+cssclasses: [textbook]
+---
+
+# Clean Inline HTML
+
+<small><sup>1</sup>Chú thích chân trang.</small>
+
+Ký hiệu <em>t_pd</em> và <strong>tín hiệu</strong>.
+""",
+        encoding="utf-8",
+    )
+    clean_html = tmp_path / "inline_html_clean.html"
+    build_html(clean_md, clean_html, opts=HtmlBuildOptions(renderer=_FakeKaTeXRenderer(), offline_strict=True))
+    rep_clean = verify_html(clean_html, md_path=clean_md, offline_strict=True)
+    assert rep_clean.passed, f"verify_html failed: {rep_clean.errors}"
+
+
+def test_wave1_code_pair_syntax_highlighting_and_xss_escaping(tmp_path: Path) -> None:
+    md_path = tmp_path / "dual_code.md"
+    md_path.write_text(
+        """---
+title: "HDL & RISC-V Code Blocks"
+cssclasses: [textbook]
+---
+
+# HDL & RISC-V Code Blocks
+
+```systemverilog
+// 2:1 mux in SystemVerilog
+module mux2(input  logic [3:0] d0, d1,
+            input  logic       s,
+            output logic [3:0] y);
+  assign y = s ? d1 : d0; // width = 4'b1111
+endmodule
+```
+
+```vhdl
+-- 2:1 mux in VHDL with <= and < operators
+library IEEE; use IEEE.STD_LOGIC_1164.all;
+entity mux2 is
+  port(d0, d1: in  STD_LOGIC_VECTOR(3 downto 0);
+       s:      in  STD_LOGIC;
+       y:      out STD_LOGIC_VECTOR(3 downto 0));
+end;
+architecture synth of mux2 is
+begin
+  y <= d1 when (s = '1') else d0; -- check a < b & <script>alert(1)</script>
+end;
+```
+
+*Hình 4.1: Bộ dồn kênh 2:1 viết bằng SystemVerilog và VHDL*
+
+```c
+#include <stdio.h>
+int main(void) {
+  int sum = 0;
+  if (sum < 10 && sum >= 0) printf("ok\\n");
+  return 0;
+}
+```
+
+```riscv
+# RISC-V Assembly loop
+main:
+  addi sp, sp, -16
+  sw   ra, 12(sp)
+  li   t0, 0x10
+  ret
+```
+
+```python
+@decorator
+def add(x: int) -> int:
+    # sum
+    return x + 1
+```
+
+```bash
+# Compile C to RISC-V
+gcc -O2 "$SRC" -o out
+```
+""",
+        encoding="utf-8",
+    )
+
+    out_html = tmp_path / "dual_code.html"
+    res = build_html(md_path, out_html, opts=HtmlBuildOptions(renderer=_FakeKaTeXRenderer(), offline_strict=True))
+    assert res.code_blocks_count == 6
+
+    html_text = out_html.read_text(encoding="utf-8")
+    soup = BeautifulSoup(html_text, "html.parser")
+
+    # 2 dual-language .code-pair containers (hdl + isa); python + bash remain standalone
+    hdl_pair = soup.select_one('figure.fig-code#hinh-4-1 .code-pair[data-pair="hdl"]')
+    assert hdl_pair is not None
+    hdl_blocks = hdl_pair.select(".code-block")
+    assert len(hdl_blocks) == 2
+    assert hdl_blocks[0]["data-lang"] == "systemverilog"
+    assert hdl_blocks[0].select_one(".code-lang").get_text(strip=True) == "SystemVerilog"
+    assert hdl_blocks[1]["data-lang"] == "vhdl"
+    assert hdl_blocks[1].select_one(".code-lang").get_text(strip=True) == "VHDL"
+
+    isa_pair = soup.select_one('.code-pair[data-pair="isa"]')
+    assert isa_pair is not None
+    isa_blocks = isa_pair.select(".code-block")
+    assert len(isa_blocks) == 2
+    assert isa_blocks[0]["data-lang"] == "c"
+    assert isa_blocks[0].select_one(".code-lang").get_text(strip=True) == "C"
+    assert isa_blocks[1]["data-lang"] == "riscv"
+    assert isa_blocks[1].select_one(".code-lang").get_text(strip=True) == "RISC-V Assembly"
+
+    assert len(soup.select(".code-pair")) == 2
+    assert len(soup.select(".code-block")) == 6
+
+    # Offline syntax highlighting tokens generated across languages (zero external JS!)
+    assert hdl_blocks[0].select_one("span.tok-kw") is not None
+    assert hdl_blocks[0].select_one("span.tok-type") is not None
+    assert hdl_blocks[0].select_one("span.tok-num") is not None
+    assert hdl_blocks[0].select_one("span.tok-cmt") is not None
+
+    assert hdl_blocks[1].select_one("span.tok-kw") is not None
+    assert hdl_blocks[1].select_one("span.tok-type") is not None
+    assert hdl_blocks[1].select_one("span.tok-str") is not None
+    assert hdl_blocks[1].select_one("span.tok-pp") is not None
+
+    assert isa_blocks[0].select_one("span.tok-pp") is not None
+    assert isa_blocks[1].select_one("span.tok-kw") is not None
+    assert isa_blocks[1].select_one("span.tok-type") is not None
+
+    # XSS & operator escaping safety: NO injected <script>alert(1)</script>, exact textContent preserved
+    assert "<script>alert(1)</script>" not in html_text
+    assert "&lt;script&gt;alert(1)&lt;/script&gt;" in html_text
+    vhdl_code_text = hdl_blocks[1].select_one("pre code").get_text()
+    assert "y <= d1 when (s = '1') else d0;" in vhdl_code_text
+    assert "<script>alert(1)</script>" in vhdl_code_text
+    c_code_text = isa_blocks[0].select_one("pre code").get_text()
+    assert "#include <stdio.h>" in c_code_text
+    assert "if (sum < 10 && sum >= 0)" in c_code_text
+
+    # Upgraded CSS tokens for dark/light code blocks & 2-col grid
+    assert "--code-bg: #1b2030;" in html_text
+    assert "--code-bg: #eef4fb;" in html_text
+    assert "grid-template-columns: repeat(2, minmax(0, 1fr));" in html_text
+
+    # Gate 2 parity_code_blocks counts 6 == 6 cleanly (including inside .code-pair!)
+    rep = verify_html(out_html, md_path=md_path, offline_strict=True)
+    assert rep.passed, f"verify_html failed: {rep.errors}"
+    assert rep.stats["code_blocks"] == 6
+    assert rep.stats["md_counts"]["code_blocks"] == 6
+
+
+def test_wave1_verify_md_and_html_gates_hardening(tmp_path: Path) -> None:
+    # 1. verify-md: raw HTML inline tags, broken Boolean tables, mashed dual-lang fences,
+    #    duplicate language headers, OCR code artifacts, punctuation-flanked bold, terminology calques & drift
+    bad_md = tmp_path / "wave1_bad.md"
+    bad_md.write_text(
+        """---
+title: "Wave 1 Gate Tests"
+cssclasses: [textbook]
+---
+
+# Wave 1 Gate Tests
+
+<small><sup>1</sup>Chú thích rò thẻ HTML.</small>
+
+Dòng có <em>nghiêng</em> và <strong>đậm</strong> thô.
+
+Trong mạch số, tín hiệu được khẳng định gây ra hiểm họa và đẩy bong bóng trong đường ống hóa.
+Mỗi tiểu hạng và đại hạng trong bảng chân lý không khớp với bảng chân trị; bộ nhớ đệm khác với cache.
+Tệp thanh ghi và bàn kiểm thử có bit bẩn, phạt trượt, mã hóa một-nóng, đầu nhỏ và cộng nhớ gợn sóng.
+
+Khối **process(**$a, b$) bị rò dấu sao.
+
+| Số | Tiên đề | Đối ngẫu | Tên |
+| --- | --- | --- | --- |
+| A2 | $0 = 1$ | $1 = 0$ | NOT |
+
+| $A$ | $B$ | Minterm | Maxterm |
+| --- | --- | --- | --- |
+| 0 | 0 | $A B$ | $A + B$ |
+| 0 | 1 | $A B$ | $A + B$ |
+| 1 | 0 | $A B$ | $A + B$ |
+| 1 | 1 | $A B$ | $A + B$ |
+
+```txt
+SystemVerilog                   VHDL
+module inv(input logic a);      library IEEE;
+endmodule                       entity inv is end;
+```
+
+```txt
+High-Level Code
+int f(int a) { return a + 1; }
+RISC-V Assembly Code
+addi a0, a0, 1
+ret
+```
+
+```verilog
+SystemVerilog
+always_ff @(posedge clk)
+  if (state = = S1) q <= d\u2009; // width\u20131
+```
+""",
+        encoding="utf-8",
+    )
+
+    rep_md = verify_markdown(bad_md)
+    assert not rep_md.passed
+    failed_err = {c.name: c for c in rep_md.checks if not c.passed and c.severity == "error"}
+    failed_warn = {c.name: c for c in rep_md.checks if not c.passed and c.severity == "warning"}
+
+    assert "no_raw_html_inline_tags" in failed_err
+    assert len(failed_err["no_raw_html_inline_tags"].details) >= 2
+
+    assert "no_broken_boolean_tables" in failed_err
+    bool_details = " ".join(failed_err["no_broken_boolean_tables"].details)
+    assert "0 = 1" in bool_details
+    assert "A B" in bool_details
+    assert "A + B" in bool_details
+
+    assert "no_raw_bold_leaks" in failed_warn
+    assert "suspicious_code_fence_langs" in failed_warn
+    fence_details = " ".join(failed_warn["suspicious_code_fence_langs"].details)
+    assert "SystemVerilog + VHDL" in fence_details
+    assert "High-Level C + RISC-V Assembly" in fence_details
+    assert "duplicate language header" in fence_details
+    assert "U+2009" in fence_details
+    assert "U+2013" in fence_details
+    assert "= =" in fence_details
+    assert "SystemVerilog constructs" in fence_details
+
+    assert "terminology_calques" in failed_warn
+    term_details = " ".join(failed_warn["terminology_calques"].details)
+    assert "tiểu hạng" in term_details
+    assert "đại hạng" in term_details
+    assert "được khẳng định" in term_details
+    assert "hiểm họa" in term_details
+    assert "bảng chân lý" in term_details and "bảng chân trị" in term_details
+    assert "bộ nhớ đệm" in term_details and "cache" in term_details
+
+    # 2. verify-md: valid overbarred Boolean tables & raw HTML table inner tags do NOT false-positive
+    good_md = tmp_path / "wave1_good.md"
+    good_md.write_text(
+        """---
+title: "Wave 1 Good"
+cssclasses: [textbook]
+---
+
+# Wave 1 Good
+
+**Bảng 1.1:** Tiên đề logic
+
+| Số | Tiên đề | Đối ngẫu |
+| :---: | :---: | :---: |
+| A2 | $\\overline{0} = 1$ | $\\overline{1} = 0$ |
+
+**Bảng 1.2:** Minterm hai biến
+
+| $A$ | $B$ | Minterm |
+| :---: | :---: | :---: |
+| 0 | 0 | $\\overline{A}\\overline{B}$ |
+| 0 | 1 | $\\overline{A}B$ |
+| 1 | 0 | $A\\overline{B}$ |
+| 1 | 1 | $AB$ |
+
+**Bảng 1.3:** Bảng HTML gộp ô
+
+<table>
+  <tr><td colspan="2"><b>Cho phép trong bảng HTML</b></td></tr>
+</table>
+
+Văn bản có `<em>inline code</em>` và chú thích<sup>1</sup><br>xuống dòng hợp lệ.
+""",
+        encoding="utf-8",
+    )
+    rep_good = verify_markdown(good_md)
+    assert rep_good.passed, f"Unexpected verify_markdown failure: {rep_good.errors}"
+    assert not rep_good.warnings, f"Unexpected warnings: {rep_good.warnings}"
+
+    # 3. verify-html: no_escaped_html_tags (error) & no_orphan_p_captions (warning)
+    bad_html = tmp_path / "wave1_bad.html"
+    bad_html.write_text(
+        """<!DOCTYPE html><html><head><style>body{}</style></head><body><article>
+        <h1 id="t">T</h1>
+        <p>&lt;small&gt;<sup>1</sup>Leaked small tag&lt;/small&gt;</p>
+        <p>Leaked &lt;em&gt;italic&lt;/em&gt; and &lt;strong&gt;bold&lt;/strong&gt;</p>
+        <p>Hình 2.14: Chú thích mồ côi không gắn vào figure</p>
+        <p>Bảng 6.3 tóm tắt các lệnh (câu văn tham chiếu hợp lệ, không phải chú thích mồ côi).</p>
+        <p><code>&lt;small&gt;allowed inside code&lt;/small&gt;</code> and &lt;main&gt; label</p>
+        </article></body></html>""",
+        encoding="utf-8",
+    )
+    rep_html = verify_html(bad_html, offline_strict=True)
+    assert not rep_html.passed
+    esc_chk = next(c for c in rep_html.checks if c.name == "no_escaped_html_tags")
+    assert not esc_chk.passed and esc_chk.severity == "error"
+    assert len(esc_chk.details) >= 4
+    assert not any("<main>" in d for d in esc_chk.details)
+
+    orph_chk = next(c for c in rep_html.checks if c.name == "no_orphan_p_captions")
+    assert not orph_chk.passed and orph_chk.severity == "warning"
+    assert len(orph_chk.details) == 1
+    assert "Hình 2.14" in orph_chk.details[0]
+
+
+# ---------------------------------------------------------------------------
+# 8. Layer 1 (`layout_anomalies` Warning Radar) & Layer 2 (No-Swallow Guard)
+# ---------------------------------------------------------------------------
+
+
+def test_layer2_no_swallow_second_caption_on_math_tables_code_while_keeping_merged_image(
+    tmp_path: Path,
+) -> None:
+    img_dir = tmp_path / "images"
+    img_dir.mkdir(parents=True, exist_ok=True)
+    for name in ("merged.png", "next.png", "g1.png", "g2.png"):
+        (img_dir / name).write_bytes(b"\xff\xd8\xff\xd9")
+
+    md_path = tmp_path / "no_swallow.md"
+    md_path.write_text(
+        """---
+title: "Layer 2 No-Swallow Guard"
+cssclasses: [textbook]
+---
+
+# Layer 2 No-Swallow Guard
+
+![Hình 5.25-26 Ảnh ghép|500](images/merged.png)
+
+*Hình 5.25: Ảnh ghép phần trên*
+
+*Hình 5.26: Ảnh ghép phần dưới*
+
+Đoạn văn bản sau ảnh ghép.
+
+$$
+\\pm M \\times B^E
+$$
+
+*Hình 5.27: Ký hiệu khoa học*
+
+*Hình 5.28: Số dấu phẩy động 32-bit phiên bản 1*
+
+Đoạn văn bản tiếp theo sau công thức.
+
+| Bit | Giá trị |
+| :---: | :---: |
+| 31 | Dấu |
+
+*Hình 5.30: Bảng định dạng 1*
+
+*Hình 5.31: Chú thích bị đặt nhầm sau bảng GFM*
+
+Đoạn văn bản sau bảng GFM.
+
+<table>
+  <tr><td colspan="2">Hàng gộp ô</td></tr>
+</table>
+
+*Hình 5.32: Bảng HTML hợp lệ*
+
+*Hình 5.33: Chú thích bị đặt nhầm sau bảng HTML*
+
+Đoạn văn bản sau bảng HTML.
+
+```systemverilog
+module dummy(input logic a, output logic y);
+  assign y = a;
+endmodule
+```
+
+*Hình 5.34: Mã SystemVerilog*
+
+*Hình 5.35: Chú thích bị đặt nhầm sau khối mã*
+
+Đoạn văn bản sau khối mã.
+
+$$
+Y = A + B
+$$
+
+*Hình 5.36: Công thức tổng*
+
+*Hình 5.37: Chú thích trên ảnh kế tiếp*
+
+![Hình 5.37|400](images/next.png)
+
+| ![A\\|200](images/g1.png) | ![B\\|200](images/g2.png) |
+| :---: | :---: |
+| (a) | (b) |
+
+*Hình 5.38: Lưới hình phần 1*
+
+*Hình 5.39: Lưới hình phần 2*
+
+Đoạn kết.
+""",
+        encoding="utf-8",
+    )
+
+    out_html = tmp_path / "no_swallow.html"
+    build_html(
+        md_path,
+        out_html,
+        opts=HtmlBuildOptions(renderer=_FakeKaTeXRenderer(), offline_strict=True),
+    )
+    soup = BeautifulSoup(out_html.read_text(encoding="utf-8"), "html.parser")
+
+    # 1. Merged standalone image STILL pairs 2nd consecutive caption with <br>
+    fc_525 = soup.select_one("figure.fig-single#hinh-5-25 figcaption")
+    assert fc_525 is not None
+    assert "Hình 5.25:" in fc_525.get_text() and "Hình 5.26:" in fc_525.get_text()
+
+    # 2. Multi-part image grid STILL pairs 2nd consecutive caption with <br>
+    fc_538 = soup.select_one("figure.fig-group#hinh-5-38 figcaption")
+    assert fc_538 is not None
+    assert "Hình 5.38:" in fc_538.get_text() and "Hình 5.39:" in fc_538.get_text()
+
+    # 3. Display math $$...$$ MUST NOT swallow 2nd caption (Hình 5.28 remains orphan <p>)
+    fc_527 = soup.select_one("figure.fig-math#hinh-5-27 figcaption")
+    assert fc_527 is not None
+    assert "Hình 5.27:" in fc_527.get_text()
+    assert "Hình 5.28" not in fc_527.get_text()
+
+    # 4. GFM data table MUST NOT swallow 2nd caption (Hình 5.31 remains orphan <p>)
+    fc_530 = soup.select_one("figure.table-block#hinh-5-30 figcaption")
+    assert fc_530 is not None
+    assert "Hình 5.30:" in fc_530.get_text()
+    assert "Hình 5.31" not in fc_530.get_text()
+
+    # 5. Raw HTML table MUST NOT swallow 2nd caption (Hình 5.33 remains orphan <p>)
+    fc_532 = soup.select_one("figure.table-block#hinh-5-32 figcaption")
+    assert fc_532 is not None
+    assert "Hình 5.32:" in fc_532.get_text()
+    assert "Hình 5.33" not in fc_532.get_text()
+
+    # 6. Fenced code block MUST NOT swallow 2nd caption (Hình 5.35 remains orphan <p>)
+    fc_534 = soup.select_one("figure.fig-code#hinh-5-34 figcaption")
+    assert fc_534 is not None
+    assert "Hình 5.34:" in fc_534.get_text()
+    assert "Hình 5.35" not in fc_534.get_text()
+
+    # 7. Display math followed by caption + top caption of next image attaches cleanly to each
+    fc_536 = soup.select_one("figure.fig-math#hinh-5-36 figcaption")
+    fc_537 = soup.select_one("figure.fig-single#hinh-5-37 figcaption")
+    assert fc_536 is not None and "Hình 5.36:" in fc_536.get_text() and "Hình 5.37" not in fc_536.get_text()
+    assert fc_537 is not None and "Hình 5.37:" in fc_537.get_text()
+
+    # 8. Gate 2: parity_captions is 100% synced (0 errors!) AND no_orphan_p_captions catches all 4 unswallowed captions
+    rep = verify_html(out_html, md_path=md_path, offline_strict=True)
+    assert rep.passed, f"verify_html failed (parity mismatch?): {rep.errors}"
+    pcap = next(c for c in rep.checks if c.name == "parity_captions")
+    assert pcap.passed, pcap.message
+    orph = next(c for c in rep.checks if c.name == "no_orphan_p_captions")
+    assert not orph.passed and orph.severity == "warning"
+    assert len(orph.details) == 4
+    orph_joined = "\n".join(orph.details)
+    for expected_num in ("Hình 5.28", "Hình 5.31", "Hình 5.33", "Hình 5.35"):
+        assert expected_num in orph_joined
+
+
+def test_layer1_layout_anomalies_all_five_detectors_and_false_positive_guards(tmp_path: Path) -> None:
+    img_dir = tmp_path / "images"
+    img_dir.mkdir(parents=True, exist_ok=True)
+    for name in (
+        "m1.png",
+        "f214.png",
+        "f224.png",
+        "g1.png",
+        "g2.png",
+        "g3.png",
+        "g4.png",
+        "ok1.png",
+        "ok2.png",
+        "ok3.png",
+        "ok4.png",
+        "ok5.png",
+        "ok6.png",
+    ):
+        (img_dir / name).write_bytes(b"\xff\xd8\xff\xd9")
+
+    # --- Positive case: triggers all 5 universal MinerU layout-anomaly detectors ---
+    bad_layout_md = tmp_path / "layout_bad.md"
+    bad_layout_md.write_text(
+        """---
+title: "Layout Anomalies Positive"
+cssclasses: [textbook]
+---
+
+# Layout Anomalies Positive
+
+$$
+\\pm M \\times B^E
+$$
+
+*Hình 5.27: Ký hiệu khoa học*
+
+*Hình 5.28: Số dấu phẩy động 32-bit*
+
+Đoạn văn sau công thức.
+
+| Bit | Ý nghĩa |
+| :---: | :---: |
+| 31 | Dấu |
+
+| Trường | Độ rộng |
+| :---: | :---: |
+| E | 8 |
+
+<table>
+  <tr><td colspan="2">Bảng HTML gộp ô kế tiếp không chú thích</td></tr>
+</table>
+
+31 30 29 28 27 26 25 24 23 22 21 20 19 18 17 16 15 14 13 12 11 10 9 8 7 6 5 4 3 2 1 0
+
+Đoạn văn cách giữa.
+
+0 1 2 3 4 5 6 7
+
+| Bit | Tên |
+| :---: | :---: |
+| 0 | LSB |
+
+*Hình 7.65: Đường ống bị đảo thứ tự trước 7.64*
+
+![f764|300](images/m1.png)
+
+*Hình 7.64: Hình đứng sau nhưng số nhỏ hơn*
+
+**Bảng 5.4:** Bảng đảo thứ tự trước 5.3
+
+| X | Y |
+| :---: | :---: |
+| 0 | 1 |
+
+**Bảng 5.3:** Bảng đứng sau nhưng số nhỏ hơn
+
+| X | Y |
+| :---: | :---: |
+| 1 | 0 |
+
+*Hình e9.23: Ngoại vi e9 bị đảo*
+
+*Hình e9.22: Ngoại vi e9 nhỏ hơn*
+
+Đoạn văn chuyển mục trước Hình 2.14.
+
+![f214|300](images/f214.png)
+
+Đoạn văn bị MinerU chèn lọt vào giữa ảnh và chú thích Hình 2.14.
+
+*Hình 2.14: Định lý đồng nhất trong phần cứng*
+
+Đoạn văn chuyển mục trước Hình 2.24.
+
+![f224|300](images/f224.png)
+
+Đoạn văn thứ nhất chen giữa ảnh và chú thích.
+
+Đoạn văn thứ hai chen giữa ảnh và chú thích.
+
+*Hình 2.24: Kết nối dây dẫn*
+
+Đoạn kết thúc bài kiểm thử.
+""",
+        encoding="utf-8",
+    )
+
+    rep_bad = verify_markdown(bad_layout_md)
+    # CRITICAL: layout_anomalies MUST be severity="warning", NEVER blocking pass/fail!
+    assert rep_bad.passed, f"layout_anomalies must not fail verify_markdown: {rep_bad.errors}"
+    la_chk = next(c for c in rep_bad.checks if c.name == "layout_anomalies")
+    assert not la_chk.passed
+    assert la_chk.severity == "warning"
+    joined_details = "\n".join(la_chk.details)
+
+    # All 5 anomaly types present with exact L### line numbers
+    assert "[consecutive_captions]" in joined_details
+    assert "Hình 5.27" in joined_details and "Hình 5.28" in joined_details
+    assert "[consecutive_data_tables]" in joined_details
+    assert "[out_of_order_caption]" in joined_details
+    assert "Hình 7.65" in joined_details and "Hình 7.64" in joined_details
+    assert "Bảng 5.4" in joined_details and "Bảng 5.3" in joined_details
+    assert "Hình e9.23" in joined_details and "Hình e9.22" in joined_details
+    assert "[detached_bit_ruler]" in joined_details
+    assert "31 30 29 28" in joined_details
+    assert "0 1 2 3 4 5 6 7" in joined_details
+    assert "[prose_wedged_image_caption]" in joined_details
+    assert "Hình 2.14" in joined_details
+    assert "Hình 2.24" in joined_details
+    assert all(d.startswith("L") for d in la_chk.details)
+
+    # --- Negative case: clean multi-chapter, figure grids, prose refs, code fences -> 0 warnings ---
+    clean_layout_md = tmp_path / "layout_clean.md"
+    clean_layout_md.write_text(
+        """---
+title: "Layout Anomalies Clean"
+cssclasses: [textbook]
+---
+
+# Layout Anomalies Clean
+
+Hình 1.9 trình bày tổng quan trước khi đi vào Hình 1.1 và Bảng 1.5 tóm tắt toàn chương.
+
+![Hình 1.1|300](images/ok1.png)
+
+*Hình 1.1: Sơ đồ đầu tiên*
+
+**Bảng 1.1:** Bảng ngay sau hình có chú thích hợp lệ
+
+| A | B |
+| :---: | :---: |
+| 0 | 1 |
+
+![Hình 1.2|300](images/ok2.png)
+
+*Hình 1.2: Hình có chú thích dưới*
+
+Hình 1.3 Chú thích nằm trên ảnh kế tiếp
+
+![Hình 1.3|300](images/ok3.png)
+
+| ![A\\|200](images/g1.png) | ![B\\|200](images/g2.png) |
+| :---: | :---: |
+| (a) | (b) |
+
+| ![C\\|200](images/g3.png) | ![D\\|200](images/g4.png) |
+| :---: | :---: |
+| (c) | (d) |
+
+*Hình 1.4: Hai lưới hình ghép liên tiếp không phải bảng dữ liệu*
+
+```text
+*Hình 9.9: Fake caption inside code block*
+
+*Hình 9.1: Reversed fake caption inside code block*
+
+| A | B |
+| --- | --- |
+| 1 | 2 |
+
+| C | D |
+| --- | --- |
+| 3 | 4 |
+
+31 30 29 28 27 26 25 24 23 22 21 20
+```
+
+*Hình 1.5: Chú thích trước khối mã*
+
+```systemverilog
+module inv(input logic a, output logic y);
+  assign y = ~a;
+endmodule
+```
+
+*Hình 1.6: Chú thích sau khối mã (có khối mã ngăn cách nên hợp lệ)*
+
+![icon|100](images/ok4.png)
+
+Đoạn văn thứ nhất sau ảnh minh họa nhỏ.
+
+Hình 1.7 Chú thích nằm trên ảnh kế tiếp không phải mồ côi
+
+![Hình 1.7|300](images/ok5.png)
+
+Đoạn văn ngắn có vài số 3 2 1 0 trước bảng.
+
+**Bảng 2.1:** Chuyển sang tiền tố chương khác không gây đảo thứ tự
+
+| X | Y |
+| :---: | :---: |
+| 1 | 0 |
+
+![Hình 2.1|300](images/ok6.png)
+
+*Hình 2.1: Hình chương 2 độc lập tiền tố với chương 1*
+""",
+        encoding="utf-8",
+    )
+
+    rep_clean = verify_markdown(clean_layout_md)
+    assert rep_clean.passed, f"Clean markdown failed verify_markdown: {rep_clean.errors}"
+    la_clean = next(c for c in rep_clean.checks if c.name == "layout_anomalies")
+    assert la_clean.passed, f"Unexpected false-positive layout_anomalies: {la_clean.details}"
+
+
+
 
 

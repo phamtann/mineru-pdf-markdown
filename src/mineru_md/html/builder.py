@@ -11,19 +11,32 @@ from __future__ import annotations
 import html as html_lib
 import json
 import re
-import unicodedata
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Literal, Optional
-from urllib.parse import quote, unquote
 
 from markdown_it import MarkdownIt
 
+from mineru_md.html._md_parse import (
+    is_exercise_heading as _is_exercise_heading,
+    is_gfm_separator as _is_gfm_separator,
+    normalize_img_src as _normalize_img_src,
+    parse_exercise_prompt as _parse_exercise_prompt,
+    parse_figure_caption as _parse_figure_caption,
+    parse_img_markdown as _parse_img_markdown,
+    parse_img_markdown_at as _parse_img_markdown_at,
+    parse_sublabel_line as _parse_sublabel_line,
+    parse_table_caption as _parse_table_caption,
+    slugify_vi,
+    split_gfm_row as _split_gfm_row,
+    split_img_alt_width as _split_img_alt_width,
+)
 from mineru_md.html.katex_runner import (
     ASSETS_DIR,
     KaTeXBatchRenderer,
     extract_latex_tag,
 )
+from mineru_md.logging_utils import nfc_path
 
 try:
     import yaml  # type: ignore[import-untyped]
@@ -147,10 +160,12 @@ _LANG_LABELS: dict[str, str] = {
     "systemverilog": "SystemVerilog",
     "sv": "SystemVerilog",
     "vhdl": "VHDL",
+    "riscv": "RISC-V Assembly",
     "asm": "Assembly",
     "mips": "MIPS Assembly",
     "c": "C",
     "cpp": "C++",
+    "c++": "C++",
     "python": "Python",
     "py": "Python",
     "perl": "Perl",
@@ -164,27 +179,246 @@ _LANG_LABELS: dict[str, str] = {
     "": "Text",
 }
 
+_CANONICAL_LANG_MAP: dict[str, str] = {
+    "sv": "systemverilog",
+    "systemverilog": "systemverilog",
+    "verilog": "verilog",
+    "vhdl": "vhdl",
+    "c": "c",
+    "cpp": "cpp",
+    "c++": "cpp",
+    "riscv": "riscv",
+    "asm": "asm",
+    "mips": "mips",
+    "py": "python",
+    "python": "python",
+    "sh": "bash",
+    "bash": "bash",
+    "spice": "spice",
+    "hspice": "spice",
+}
+
+
+def _canonical_lang(lang: str) -> str:
+    lg = re.sub(r"[^a-z0-9_+-]+", "", (lang or "").strip().lower())
+    return _CANONICAL_LANG_MAP.get(lg, lg or "text")
+
+
+def _code_pair_kind(lang1: str, lang2: str) -> Optional[str]:
+    """Return ``'hdl'`` or ``'isa'`` when two consecutive code fences form a dual-language pair."""
+    c1 = _canonical_lang(lang1)
+    c2 = _canonical_lang(lang2)
+    sv_set = {"systemverilog", "verilog"}
+    vhdl_set = {"vhdl"}
+    c_set = {"c", "cpp"}
+    asm_set = {"riscv", "asm", "mips"}
+    if (c1 in sv_set and c2 in vhdl_set) or (c1 in vhdl_set and c2 in sv_set):
+        return "hdl"
+    if (c1 in c_set and c2 in asm_set) or (c1 in asm_set and c2 in c_set):
+        return "isa"
+    return None
+
+
+# ---------------------------------------------------------------------------
+# Offline Regex Syntax Highlighter (zero JS/CDN, 100% XSS-safe)
+# ---------------------------------------------------------------------------
+
+_SV_TOKEN_RE = re.compile(
+    r"(?P<cmt>//[^\n]*|/\*[\s\S]*?\*/)"
+    r"|(?P<str>\"(?:\\.|[^\"\\])*\")"
+    r"|(?P<pp>`(?:include|define|ifdef|ifndef|elsif|else|endif|timescale|default_nettype|undef)\b|\$[A-Za-z_]\w*)"
+    r"|(?P<num>\b\d+'[bBoOdDhH][0-9a-fA-FxXzZ_?]+\b|\b0[xX][0-9a-fA-F_]+\b|\b\d+(?:\.\d+)?(?:[eE][+-]?\d+)?\b)"
+    r"|(?P<type>\b(?:logic|wire|reg|bit|byte|shortint|int|longint|integer|real|time|signed|unsigned|enum|struct|union|packed|string|void|tri|supply0|supply1)\b)"
+    r"|(?P<kw>\b(?:module|endmodule|input|output|inout|parameter|localparam|assign|always|always_ff|always_comb|always_latch|begin|end|if|else|case|casex|casez|endcase|default|for|while|repeat|forever|function|endfunction|task|endtask|generate|endgenerate|genvar|typedef|package|endpackage|import|interface|endinterface|modport|posedge|negedge|initial|return|break|continue|assert|property|disable|iff|wait)\b)"
+)
+
+_VHDL_TOKEN_RE = re.compile(
+    r"(?P<cmt>--[^\n]*)"
+    r"|(?P<str>\"(?:\"\"|[^\"\n])*\"|'[^'\n]')"
+    r"|(?P<pp>\b(?:library|use)\b)"
+    r"|(?P<num>\b(?:[xXbBoO]\"[0-9a-fA-F_]+\"|\d+#[0-9a-fA-F_]+#|\d+(?:\.\d+)?(?:[eE][+-]?\d+)?)\b)"
+    r"|(?P<type>\b(?:std_logic|std_logic_vector|std_ulogic|std_ulogic_vector|unsigned|signed|integer|natural|positive|boolean|bit|bit_vector|character|string|real|time|array|record|subtype|type)\b)"
+    r"|(?P<kw>\b(?:entity|architecture|is|of|begin|end|port|generic|map|in|out|inout|buffer|signal|variable|constant|component|process|if|then|elsif|else|case|when|others|with|select|for|while|loop|generate|downto|to|all|after|wait|until|rising_edge|falling_edge|event|and|or|nand|nor|xor|xnor|not|sll|srl|sla|sra|rol|ror|mod|rem|abs|return|function|procedure|package|body|attribute|alias|assert|report|severity)\b)",
+    flags=re.IGNORECASE,
+)
+
+_C_TOKEN_RE = re.compile(
+    r"(?P<cmt>//[^\n]*|/\*[\s\S]*?\*/)"
+    r"|(?P<str>\"(?:\\.|[^\"\\])*\"|'(?:\\.|[^'\\])*')"
+    r"|(?P<pp>^[ \t]*#[ \t]*[A-Za-z_]\w*(?:[ \t]+<[^>\n]+>)?)"
+    r"|(?P<num>\b0[xX][0-9a-fA-F]+[uUlL]*\b|\b0[bB][01]+[uUlL]*\b|\b\d+(?:\.\d+)?(?:[eE][+-]?\d+)?[fFlLuU]*\b)"
+    r"|(?P<type>\b(?:void|char|short|int|long|float|double|signed|unsigned|bool|_Bool|size_t|ssize_t|ptrdiff_t|intptr_t|uintptr_t|int8_t|int16_t|int32_t|int64_t|uint8_t|uint16_t|uint32_t|uint64_t|FILE|string|vector|auto|wchar_t)\b)"
+    r"|(?P<kw>\b(?:if|else|for|while|do|switch|case|default|break|continue|return|goto|struct|union|enum|typedef|const|volatile|static|extern|register|inline|restrict|sizeof|alignof|NULL|true|false|class|public|private|protected|virtual|override|namespace|using|template|typename|new|delete|try|catch|throw|nullptr|constexpr)\b)",
+    flags=re.MULTILINE,
+)
+
+_RISCV_TOKEN_RE = re.compile(
+    r"(?P<cmt>#[^\n]*|//[^\n]*)"
+    r"|(?P<str>\"(?:\\.|[^\"\\])*\")"
+    r"|(?P<pp>(?:^|(?<=\s))\.[A-Za-z_]\w*|\b[A-Za-z_]\w*:)"
+    r"|(?P<num>(?<![\w.])(?:-?0[xX][0-9a-fA-F]+|-?0[bB][01]+|-?\d+)\b)"
+    r"|(?P<type>\b(?:zero|ra|sp|gp|tp|fp|x(?:[0-9]|[12][0-9]|3[01])|t[0-6]|s(?:[0-9]|1[01])|a[0-7]|f(?:[0-9]|[12][0-9]|3[01])|ft(?:[0-9]|1[01])|fs(?:[0-9]|1[01])|fa[0-7]|pc)\b|\$(?:zero|at|v[01]|a[0-3]|t[0-9]|s[0-7]|k[01]|gp|sp|fp|ra|\d+)\b)"
+    r"|(?P<kw>\b(?:add|addi|sub|mul|mulh|div|rem|and|andi|or|ori|xor|xori|sll|slli|srl|srli|sra|srai|slt|slti|sltu|sltiu|lui|auipc|lw|lh|lhu|lb|lbu|ld|lwu|sw|sh|sb|sd|beq|bne|blt|bge|bltu|bgeu|beqz|bnez|blez|bgez|bltz|bgtz|bgt|ble|bgtu|bleu|jal|jalr|j|jr|ret|call|tail|mv|li|la|nop|neg|not|seqz|snez|sltz|sgtz|ecall|ebreak|fence|csrrw|csrrs|csrrc|csrr|csrw|flw|fsw|fld|fsd|fadd\.s|fsub\.s|fmul\.s|fdiv\.s|addu|addiu|subu|mult|mfhi|mflo|sllv|srlv|syscall)\b)",
+    flags=re.IGNORECASE,
+)
+
+_PY_TOKEN_RE = re.compile(
+    r"(?P<cmt>#[^\n]*)"
+    r"|(?P<str>\"\"\"[\s\S]*?\"\"\"|'''[\s\S]*?'''|\"(?:\\.|[^\"\\])*\"|'(?:\\.|[^'\\])*')"
+    r"|(?P<pp>@[A-Za-z_]\w*)"
+    r"|(?P<num>\b0[xX][0-9a-fA-F_]+\b|\b0[bB][01_]+\b|\b\d+(?:\.\d+)?(?:[eE][+-]?\d+)?\b)"
+    r"|(?P<type>\b(?:int|float|str|bool|list|dict|tuple|set|bytes|None|True|False|self|cls)\b)"
+    r"|(?P<kw>\b(?:def|class|return|if|elif|else|for|while|break|continue|pass|import|from|as|with|try|except|finally|raise|yield|lambda|and|or|not|in|is|global|nonlocal|assert|del|async|await)\b)"
+)
+
+_BASH_TOKEN_RE = re.compile(
+    r"(?P<cmt>#[^\n]*)"
+    r"|(?P<str>\"(?:\\.|[^\"\\])*\"|'[^']*')"
+    r"|(?P<pp>\$\{[^}]+\}|\$[A-Za-z_]\w*|\$[0-9@*#?$!])"
+    r"|(?P<num>\b\d+(?:\.\d+)?\b)"
+    r"|(?P<kw>\b(?:if|then|else|elif|fi|for|while|until|do|done|case|esac|in|function|return|exit|export|local|readonly|set|unset|echo|printf|cd|ls|cp|mv|rm|mkdir|grep|sed|awk|cat|gcc|objdump|make|python|python3)\b)"
+)
+
+_SPICE_TOKEN_RE = re.compile(
+    r"(?P<cmt>^\*[^\n]*|\$[^\n]*)"
+    r"|(?P<str>'[^'\n]*'|\"[^\"\n]*\")"
+    r"|(?P<pp>(?<!\w)\.[A-Za-z_]\w*)"
+    r"|(?P<num>\b\d+(?:\.\d+)?(?:[eE][+-]?\d+)?(?:meg|mil|[fpnumkgt])?\b)"
+    r"|(?P<kw>\b(?:pulse|pwl|sin|exp|dc|ac|tran|vdd|gnd|vss)\b)",
+    flags=re.MULTILINE | re.IGNORECASE,
+)
+
+_HIGHLIGHT_PATTERNS: dict[str, re.Pattern[str]] = {
+    "systemverilog": _SV_TOKEN_RE,
+    "verilog": _SV_TOKEN_RE,
+    "vhdl": _VHDL_TOKEN_RE,
+    "c": _C_TOKEN_RE,
+    "cpp": _C_TOKEN_RE,
+    "riscv": _RISCV_TOKEN_RE,
+    "asm": _RISCV_TOKEN_RE,
+    "mips": _RISCV_TOKEN_RE,
+    "python": _PY_TOKEN_RE,
+    "bash": _BASH_TOKEN_RE,
+    "spice": _SPICE_TOKEN_RE,
+}
+
+
+def _highlight_code(lang: str, code: str) -> str:
+    """Offline single-pass regex syntax highlighter with strict per-token HTML escaping."""
+    pat = _HIGHLIGHT_PATTERNS.get(_canonical_lang(lang))
+    if pat is None or not code:
+        return html_lib.escape(code)
+    parts: list[str] = []
+    last = 0
+    for m in pat.finditer(code):
+        start, end = m.span()
+        if start > last:
+            parts.append(html_lib.escape(code[last:start]))
+        kind = m.lastgroup
+        parts.append(f'<span class="tok-{kind}">{html_lib.escape(m.group(0))}</span>')
+        last = end
+    if last < len(code):
+        parts.append(html_lib.escape(code[last:]))
+    return "".join(parts)
+
+
+_LATEX_FMT_CMD_RE = re.compile(
+    r"\\(?:overline|bar|underline|mathrm|mathbf|mathit|mathsf|text|textbf|texttt|textrm|textit|left|right|displaystyle|textstyle|quad|qquad)\b"
+)
+
+
+def _cell_visible_text(cell: str) -> str:
+    """Estimate visible text length of a Markdown/LaTeX table cell for auto-alignment."""
+    s = cell.strip()
+    if not s:
+        return ""
+    # Strip HTML tags like <br>, <sup>, <sub>
+    s = re.sub(r"<[^>]+>", " ", s)
+    # Strip inline code backticks (keep content)
+    s = re.sub(r"`([^`]+)`", r"\1", s)
+    # Strip math delimiters and LaTeX formatting commands (keep visible symbols)
+    s = s.replace("$$", "").replace("$", "")
+    s = _LATEX_FMT_CMD_RE.sub("", s)
+    s = re.sub(r"\\(?:cdot|times|neq|leq|geq|approx|pm|mp|to|rightarrow|oplus|land|lor|neg)\b", "x", s)
+    s = s.replace("{", "").replace("}", "").replace("\\|", "|")
+    # Strip Markdown emphasis
+    s = re.sub(r"[*_~]+", "", s)
+    return re.sub(r"\s+", " ", s).strip()
+
+
+def _auto_column_align(header_cell: str, col_cells: list[str]) -> str:
+    """Choose ``'center'`` for short/value/math/truth-table columns, ``'left'`` for prose."""
+    non_empty = [_cell_visible_text(c) for c in col_cells]
+    non_empty = [v for v in non_empty if v]
+    if not non_empty:
+        return "center" if len(_cell_visible_text(header_cell)) <= 24 else "left"
+    for vis in non_empty:
+        if len(vis) > 24:
+            return "left"
+        if ". " in vis or (vis.endswith(".") and len(vis.split()) >= 4):
+            return "left"
+    return "center"
+
+
+_PAIRED_SAFE_INLINE_TAG_RE = re.compile(
+    r"<(small|strong|em|b|i|u)>((?:(?!</?\1>).)*?)</\1>",
+    flags=re.IGNORECASE | re.DOTALL,
+)
+
 _GOOGLE_FONTS_HREF = (
     "https://fonts.googleapis.com/css2?family=Be+Vietnam+Pro:"
     "ital,wght@0,400;0,500;0,600;0,700;1,400;1,600&amp;"
     "family=JetBrains+Mono:wght@400;500;600&amp;display=swap"
 )
 
+# Shared core Dark/Light theme tokens (synchronized with assets/styles.css & book_index.py)
+_SHARED_THEME_TOKENS_CSS = """\
+    :root {
+      --font-sans: 'Be Vietnam Pro', system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
+      --font-mono: 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+      --radius-md: 12px;
+      --radius-lg: 16px;
+      --transition: 0.2s cubic-bezier(0.22, 1, 0.36, 1);
+    }
+    [data-theme="dark"] {
+      --bg-page: #11151d;
+      --bg-surface: #171c27;
+      --bg-elevated: #1d2433;
+      --text-primary: #e6edf6;
+      --text-secondary: #a6b4c8;
+      --text-muted: #7c8ca3;
+      --text-heading: #f4f8fd;
+      --accent: #7dd3fc;
+      --accent-purple: #c4b5fd;
+      --accent-emerald: #6ee7b7;
+      --accent-amber: #fcd34d;
+      --accent-rose: #fda4af;
+      --border: #263044;
+      --topbar-bg: rgba(17, 21, 29, 0.9);
+      --shadow-sm: 0 4px 16px rgba(0, 0, 0, 0.32);
+    }
+    [data-theme="light"] {
+      --bg-page: #f8fafc;
+      --bg-surface: #ffffff;
+      --bg-elevated: #f1f5f9;
+      --text-primary: #1e293b;
+      --text-secondary: #475569;
+      --text-muted: #64748b;
+      --text-heading: #0f172a;
+      --accent: #1d4ed8;
+      --accent-purple: #6d28d9;
+      --accent-emerald: #047857;
+      --accent-amber: #b45309;
+      --accent-rose: #be123c;
+      --border: #dbe3ee;
+      --topbar-bg: rgba(255, 255, 255, 0.92);
+      --shadow-sm: 0 2px 10px rgba(15, 23, 42, 0.06);
+    }"""
+
 
 # ---------------------------------------------------------------------------
-# Helpers: slugify, YAML frontmatter, captions, table splitting
+# Helpers: YAML frontmatter, footnotes, table pipe unescaping, raw-table XSS
 # ---------------------------------------------------------------------------
-
-
-def slugify_vi(text: str) -> str:
-    """Create a URL/HTML-safe ASCII slug from Vietnamese/Unicode text."""
-    s = re.sub(r"<[^>]+>", "", text)
-    s = s.replace("đ", "d").replace("Đ", "D")
-    s = unicodedata.normalize("NFD", s)
-    s = "".join(ch for ch in s if unicodedata.category(ch) != "Mn")
-    s = s.lower()
-    s = re.sub(r"[^a-z0-9]+", "-", s)
-    return s.strip("-") or "section"
 
 
 def _strip_html_tags(text: str) -> str:
@@ -271,256 +505,14 @@ def _extract_footnotes(body: str) -> tuple[str, dict[str, str]]:
     return "\n".join(out_lines), footnotes
 
 
-def _normalize_img_src(src: str) -> str:
-    """Normalize local image paths (Windows backslashes -> ``/``) and URI-encode unsafe chars."""
-    s = src.strip()
-    if not s or re.match(r"^(?:https?://|data:|//)", s, flags=re.IGNORECASE):
-        return s
-    s = s.replace("\\", "/")
-    # Decode once then re-encode unsafe URI characters (spaces, #, ?, etc.) while keeping path/unicode readable
-    decoded = unquote(s)
-    return quote(decoded, safe="/:@!$&'()*+,;=-._~")
-
-
-def _split_img_alt_width(raw_alt: str) -> tuple[str, Optional[str]]:
-    """Split Obsidian ``alt|WIDTH`` or ``alt\\|WIDTH`` into ``(clean_alt, width)``."""
-    w_m = re.search(r"\\?\|(\d+)(?:x\d+)?\s*$", raw_alt)
-    if w_m:
-        width = w_m.group(1)
-        clean_alt = raw_alt[: w_m.start()].strip()
-    else:
-        width = None
-        clean_alt = raw_alt.replace(r"\|", "|").strip()
-    return clean_alt, width
-
-
-def _parse_img_markdown_at(text: str, pos: int) -> Optional[tuple[str, Optional[str], str, int]]:
-    """Parse ``![alt|WIDTH](src)`` or ``![alt](<src with spaces>)`` starting at ``pos``.
-
-    Returns ``(clean_alt, width, normalized_src, end_pos)`` or ``None``.
-    """
-    n = len(text)
-    if pos + 4 > n or text[pos : pos + 2] != "![":
-        return None
-    # Find closing ']' respecting backslash escapes
-    i = pos + 2
-    while i < n:
-        if text[i] == "\\" and i + 1 < n:
-            i += 2
-            continue
-        if text[i] == "]":
-            break
-        if text[i] == "\n":
-            return None
-        i += 1
-    if i >= n or text[i] != "]" or i + 1 >= n or text[i + 1] != "(":
-        return None
-
-    raw_alt = text[pos + 2 : i]
-    j = i + 2
-    while j < n and text[j] in (" ", "\t"):
-        j += 1
-    if j >= n:
-        return None
-
-    # Angle-bracket destination: ![alt](<path with spaces.png> "opt title")
-    if text[j] == "<":
-        end_ang = text.find(">", j + 1)
-        if end_ang == -1 or "\n" in text[j + 1 : end_ang]:
-            return None
-        raw_src = text[j + 1 : end_ang].strip()
-        k = end_ang + 1
-        while k < n and text[k] in (" ", "\t"):
-            k += 1
-        if k < n and text[k] in ('"', "'"):
-            q = text[k]
-            k += 1
-            while k < n and text[k] != q:
-                if text[k] == "\\" and k + 1 < n:
-                    k += 2
-                    continue
-                k += 1
-            if k >= n:
-                return None
-            k += 1
-            while k < n and text[k] in (" ", "\t"):
-                k += 1
-        if k >= n or text[k] != ")":
-            return None
-        end_pos = k + 1
-    else:
-        # Standard destination supporting balanced parentheses and optional title/spaces
-        k = j
-        paren_depth = 0
-        while k < n:
-            ch = text[k]
-            if ch == "\\" and k + 1 < n:
-                k += 2
-                continue
-            if ch == "\n":
-                return None
-            if ch == "(":
-                paren_depth += 1
-            elif ch == ")":
-                if paren_depth == 0:
-                    break
-                paren_depth -= 1
-            k += 1
-        if k >= n or text[k] != ")":
-            return None
-        inner = text[j:k].strip()
-        if not inner:
-            return None
-        # Strip optional trailing title "title" or 'title'
-        title_m = re.match(r"^(.*?)\s+(?:\"[^\"]*\"|'[^']*')\s*$", inner)
-        raw_src = title_m.group(1).strip() if title_m else inner
-        end_pos = k + 1
-
-    if not raw_src:
-        return None
-    clean_alt, width = _split_img_alt_width(raw_alt)
-    return clean_alt, width, _normalize_img_src(raw_src), end_pos
-
-
-def _parse_img_markdown(token: str) -> Optional[tuple[str, Optional[str], str]]:
-    """Parse standalone ``![alt|WIDTH](src)`` or ``![alt](<src with spaces>)`` -> ``(clean_alt, width, src)``."""
-    s = token.strip()
-    parsed = _parse_img_markdown_at(s, 0)
-    if parsed is None or parsed[3] != len(s):
-        return None
-    return parsed[0], parsed[1], parsed[2]
-
-
-_RE_FIG_CAPTION = re.compile(
-    r"^\*(Hình|HÌNH|Figure|Fig\.?)\s+([0-9A-Za-z]+(?:[.\-][0-9A-Za-z]+)*)\s*([:.]?)\s*(.*?)\*\s*$"
-)
-
-_RE_TABLE_CAPTION = re.compile(
-    r"^(?:\*\*(Bảng|BẢNG|Table)\s+([0-9A-Za-z]+(?:[.\-][0-9A-Za-z]+)*)\s*([:.]?)\*\*\s*([:.]?)\s*(.*)"
-    r"|\*(Bảng|BẢNG|Table)\s+([0-9A-Za-z]+(?:[.\-][0-9A-Za-z]+)*)\s*([:.]?)\s*(.*?)\*)\s*$"
-)
-
-def _parse_sublabel_line(line: str) -> Optional[str]:
-    """Match italicized (``*(a) Label*``) or short plain (``(a)``, ``(d)``, ``(a) Label``)
-    figure sub-label lines, guarding against full prose sentences."""
-    s = line.strip()
-    if not s or _parse_figure_caption(s) is not None:
-        return None
-    # Italicized sublabel: *(a)* or *(c) Đặc tính truyền đạt DC*
-    m_em = re.match(r"^\*\s*(\([a-z0-9]{1,2}\)(?:\s+[^*]+)?)\s*\*\s*$", s, flags=re.IGNORECASE)
-    if m_em:
-        return m_em.group(1).strip()
-    # Plain un-italicized sublabel: (a), (d), or short (a) Label (never full prose)
-    m_plain = re.match(r"^(\([a-z0-9]{1,2}\))(?:\s+(.+))?$", s, flags=re.IGNORECASE)
-    if m_plain:
-        tag = m_plain.group(1)
-        rest = (m_plain.group(2) or "").strip()
-        if not rest:
-            return tag
-        if len(rest) <= 80 and ". " not in rest and not re.search(r"[.!?]$", rest):
-            return f"{tag} {rest}"
-    return None
-
-
-def _parse_figure_caption(line: str) -> Optional[tuple[str, str, str]]:
-    """Match ``*Hình X.y: caption*`` -> ``(label_prefix, fig_num, caption_rest)``."""
-    m = _RE_FIG_CAPTION.match(line.strip())
-    if not m:
-        return None
-    kind = "Hình" if m.group(1).lower().startswith("h") else m.group(1)
-    num = m.group(2)
-    rest = m.group(4).strip()
-    return kind, num, rest
-
-
-def _parse_table_caption(line: str) -> Optional[tuple[str, str, str]]:
-    """Match ``**Bảng X.y:** title`` -> ``(kind, table_num, title_rest)``."""
-    m = _RE_TABLE_CAPTION.match(line.strip())
-    if not m:
-        return None
-    if m.group(1) is not None:
-        kind = "Bảng" if m.group(1).lower().startswith("b") else m.group(1)
-        num = m.group(2)
-        rest = m.group(5).strip()
-    else:
-        kind = "Bảng" if m.group(6).lower().startswith("b") else m.group(6)
-        num = m.group(7)
-        rest = m.group(9).strip()
-    return kind, num, rest
-
-
-def _split_gfm_row(line: str) -> list[str]:
-    """Split a GFM table row on unescaped ``|`` outside inline code and math (``$`` / ``$$``)."""
-    s = line.strip()
-    if s.startswith("|"):
-        s = s[1:]
-    if s.endswith("|"):
-        # Ensure trailing pipe is not escaped (odd number of preceding backslashes)
-        bs = 0
-        k = len(s) - 2
-        while k >= 0 and s[k] == "\\":
-            bs += 1
-            k -= 1
-        if bs % 2 == 0:
-            s = s[:-1]
-
-    cells: list[str] = []
-    buf: list[str] = []
-    i = 0
-    code_ticks = 0  # 0 = outside code, N = inside N-backtick code span
-    math_dollars = 0  # 0 = outside math, 1 = inside $...$, 2 = inside $$...$$
-    n = len(s)
-    while i < n:
-        ch = s[i]
-        if ch == "\\" and i + 1 < n and code_ticks == 0:
-            buf.append(ch)
-            buf.append(s[i + 1])
-            i += 2
-            continue
-        if ch == "`" and math_dollars == 0:
-            j = i
-            while j < n and s[j] == "`":
-                j += 1
-            run = j - i
-            if code_ticks == 0:
-                code_ticks = run
-            elif run == code_ticks:
-                code_ticks = 0
-            buf.append(s[i:j])
-            i = j
-            continue
-        if ch == "$" and code_ticks == 0:
-            if i + 1 < n and s[i + 1] == "$":
-                if math_dollars == 0:
-                    math_dollars = 2
-                    buf.append("$$")
-                    i += 2
-                    continue
-                if math_dollars == 2:
-                    math_dollars = 0
-                    buf.append("$$")
-                    i += 2
-                    continue
-            if math_dollars == 0:
-                math_dollars = 1
-            elif math_dollars == 1:
-                math_dollars = 0
-            buf.append(ch)
-            i += 1
-            continue
-        if ch == "|" and code_ticks == 0 and math_dollars == 0:
-            cells.append("".join(buf).strip())
-            buf = []
-            i += 1
-            continue
-        buf.append(ch)
-        i += 1
-    cells.append("".join(buf).strip())
-    return cells
-
-
 def _unescape_table_pipes(cell: str) -> str:
-    """Unescape ``\\|`` -> ``|`` ONLY outside inline code spans and ``$...$`` / ``$$...$$`` math."""
+    """Unescape ``\\|`` -> ``|`` outside ``$...$`` / ``$$...$$`` math (including inside inline code).
+
+    Per GFM / Obsidian table spec, pipes inside inline code spans in table cells
+    must be escaped as ``\\|`` in Markdown (e.g. `` `y = a \\| b;` ``) and unescaped
+    to ``|`` when rendered to HTML, whereas LaTeX norm delimiters ``\\|x\\|_2``
+    inside math spans remain untouched.
+    """
     out: list[str] = []
     i = 0
     n = len(cell)
@@ -528,8 +520,17 @@ def _unescape_table_pipes(cell: str) -> str:
     math_dollars = 0
     while i < n:
         ch = cell[i]
-        if ch == "\\" and i + 1 < n and code_ticks == 0:
+        if ch == "\\" and i + 1 < n:
             nxt = cell[i + 1]
+            if code_ticks > 0:
+                # Inside inline code: unescape ONLY \| -> | per GFM table spec; keep all other backslashes literal
+                if nxt == "|" and math_dollars == 0:
+                    out.append("|")
+                    i += 2
+                    continue
+                out.append(ch)
+                i += 1
+                continue
             if nxt == "|" and math_dollars == 0:
                 out.append("|")
                 i += 2
@@ -574,25 +575,161 @@ def _unescape_table_pipes(cell: str) -> str:
     return "".join(out)
 
 
-def _is_gfm_separator(line: str) -> Optional[list[str]]:
-    """Return list of column alignments (``left``/``center``/``right``) if separator row."""
-    if "|" not in line:
-        return None
-    cells = _split_gfm_row(line)
-    if not cells:
-        return None
-    aligns: list[str] = []
-    for cell in cells:
-        c = cell.strip()
-        if not re.match(r"^:?-{1,}:?$", c):
-            return None
-        if c.startswith(":") and c.endswith(":"):
-            aligns.append("center")
-        elif c.endswith(":"):
-            aligns.append("right")
-        else:
-            aligns.append("left")
-    return aligns
+_DANGEROUS_HTML_PAIRED_RE = re.compile(
+    r"<(script|iframe|object|embed|applet|style|form)\b[^>]*>.*?</\1\s*>",
+    flags=re.IGNORECASE | re.DOTALL,
+)
+_DANGEROUS_HTML_TAG_RE = re.compile(
+    r"</?(?:script|iframe|object|embed|applet|base|meta|link|form|style)\b[^>]*>",
+    flags=re.IGNORECASE,
+)
+_HTML_EVENT_ATTR_RE = re.compile(
+    r"""\s+on[a-z0-9_-]*\s*=\s*(?:"[^"]*"|'[^']*'|[^\s>/]+)""",
+    flags=re.IGNORECASE,
+)
+_HTML_URI_ATTR_RE = re.compile(
+    r"""(\s+(?:href|src|action|formaction|xlink:href|poster|data)\s*=\s*)(?:"([^"]*)"|'([^']*)'|([^\s>/]+))""",
+    flags=re.IGNORECASE,
+)
+_HTML_STYLE_ATTR_RE = re.compile(
+    r"""\s+style\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>/]+))""",
+    flags=re.IGNORECASE,
+)
+
+
+def _is_dangerous_uri(raw_val: str) -> bool:
+    decoded = html_lib.unescape(raw_val)
+    compact = re.sub(r"[\x00-\x20]+", "", decoded).lower()
+    return (
+        compact.startswith("javascript:")
+        or compact.startswith("vbscript:")
+        or compact.startswith("data:text/html")
+    )
+
+
+def _sanitize_html_tag(tag_str: str) -> str:
+    """Strip inline ``on*=`` handlers, ``javascript:`` URLs, and unsafe ``style=`` from a tag."""
+    if tag_str.startswith("</") or tag_str.startswith("<!--"):
+        return tag_str
+    cleaned = _HTML_EVENT_ATTR_RE.sub("", tag_str)
+
+    def _check_uri(m: re.Match[str]) -> str:
+        val = m.group(2) if m.group(2) is not None else (
+            m.group(3) if m.group(3) is not None else (m.group(4) or "")
+        )
+        return "" if _is_dangerous_uri(val) else m.group(0)
+
+    cleaned = _HTML_URI_ATTR_RE.sub(_check_uri, cleaned)
+
+    def _check_style(m: re.Match[str]) -> str:
+        val = m.group(1) if m.group(1) is not None else (
+            m.group(2) if m.group(2) is not None else (m.group(3) or "")
+        )
+        decoded = html_lib.unescape(val)
+        if re.search(
+            r"expression\s*\(|javascript\s*:|vbscript\s*:|url\s*\(\s*[\"']?(?:https?:)?//",
+            decoded,
+            flags=re.IGNORECASE,
+        ):
+            return ""
+        return m.group(0)
+
+    cleaned = _HTML_STYLE_ATTR_RE.sub(_check_style, cleaned)
+    return cleaned
+
+
+def _sanitize_raw_html_table(raw_table: str) -> str:
+    """Remove dangerous tags/attributes (XSS vectors) from a raw HTML ``<table>``."""
+    s = _DANGEROUS_HTML_PAIRED_RE.sub("", raw_table)
+    s = _DANGEROUS_HTML_TAG_RE.sub("", s)
+    return re.sub(r"<[^>]+>", lambda m: _sanitize_html_tag(m.group(0)), s)
+
+
+def _protect_cell_code_and_math(inner: str) -> tuple[str, dict[str, str]]:
+    """Stash inline code spans and ``$...$`` / ``$$...$$`` math before HTML tag splitting.
+
+    Prevents ``<`` / ``>`` inside math (e.g. ``$a < b$ and $c > d$``) or inline code
+    from being misparsed as HTML tags.
+    """
+    stashed: dict[str, str] = {}
+
+    def _put(raw_tok: str) -> str:
+        key = f"@@MINERU_RAWCELL_{len(stashed)}@@"
+        stashed[key] = raw_tok
+        return key
+
+    out: list[str] = []
+    i = 0
+    n = len(inner)
+    while i < n:
+        ch = inner[i]
+        # 1. Inline code span (`...` / ``...``)
+        if ch == "`":
+            run_end = i
+            while run_end < n and inner[run_end] == "`":
+                run_end += 1
+            run = run_end - i
+            j = run_end
+            found = -1
+            while j < n:
+                if inner[j] == "`":
+                    k = j
+                    while k < n and inner[k] == "`":
+                        k += 1
+                    if k - j == run:
+                        found = j
+                        break
+                    j = k
+                    continue
+                j += 1
+            if found != -1:
+                out.append(_put(inner[i : found + run]))
+                i = found + run
+                continue
+            out.append(inner[i:run_end])
+            i = run_end
+            continue
+
+        # 2. Escaped dollar \$ outside math
+        if ch == "\\" and i + 1 < n:
+            out.append(inner[i : i + 2])
+            i += 2
+            continue
+
+        # 3. Display $$...$$ or inline $...$ math (honoring \$ and \\ inside math)
+        if ch == "$":
+            if i + 1 < n and inner[i + 1] == "$":
+                j = i + 2
+                end = -1
+                while j + 1 < n:
+                    if inner[j] == "\\" and j + 1 < n:
+                        j += 2
+                        continue
+                    if inner[j] == "$" and inner[j + 1] == "$":
+                        end = j
+                        break
+                    j += 1
+                if end != -1 and inner[i + 2 : end].strip():
+                    out.append(_put(inner[i : end + 2]))
+                    i = end + 2
+                    continue
+            else:
+                j = i + 1
+                while j < n:
+                    if inner[j] == "\\" and j + 1 < n:
+                        j += 2
+                        continue
+                    if inner[j] == "$":
+                        break
+                    j += 1
+                if j < n and inner[j] == "$" and j > i + 1 and inner[i + 1 : j].strip():
+                    out.append(_put(inner[i : j + 1]))
+                    i = j + 1
+                    continue
+
+        out.append(ch)
+        i += 1
+    return "".join(out), stashed
 
 
 # ---------------------------------------------------------------------------
@@ -671,7 +808,8 @@ class _DocumentCompiler:
         #      prose escaped currency \$, and inline images ![alt|WIDTH](src).
         s = self._scan_inline_tokens(text, _stash)
 
-        # 4. Protect allowed inline HTML tags (<br>, <sup>, <sub>)
+        # 4. Protect allowed inline HTML tags (<br>, <sup>, <sub>) and closed bare safe tags
+        #    (<small>, <strong>, <em>, <b>, <i>, <u> — no attributes, matched pairs only)
         s = re.sub(
             r"<(?:br\s*/?|/?sup|/?sub)>",
             lambda m: _stash(
@@ -681,6 +819,18 @@ class _DocumentCompiler:
             s,
             flags=re.IGNORECASE,
         )
+        for _ in range(6):
+            new_s = _PAIRED_SAFE_INLINE_TAG_RE.sub(
+                lambda m: (
+                    _stash(f"<{m.group(1).lower()}>", "TAG")
+                    + m.group(2)
+                    + _stash(f"</{m.group(1).lower()}>", "TAG")
+                ),
+                s,
+            )
+            if new_s == s:
+                break
+            s = new_s
 
         # 5. Escape stray '<' not part of markdown autolinks (<https://...>)
         s = re.sub(r"<(?!https?://[^\s>]+>)", "&lt;", s)
@@ -790,7 +940,12 @@ class _DocumentCompiler:
                     if end != -1:
                         latex = text[i + 2 : end].strip()
                         if latex:
-                            out.append(stash_fn(self._render_display_math(latex), "MDISP"))
+                            out.append(
+                                stash_fn(
+                                    self._render_display_math(latex, inline_context=True),
+                                    "MDISP",
+                                )
+                            )
                             i = end + 2
                             continue
                 else:
@@ -838,7 +993,7 @@ class _DocumentCompiler:
         n = len(lines)
         i = 0
         parts: list[str] = []
-        pending_table_caption: Optional[tuple[str, str, str]] = None
+        pending_caption: Optional[tuple[str, str, str]] = None
 
         while i < n:
             line = lines[i]
@@ -849,48 +1004,88 @@ class _DocumentCompiler:
                 i += 1
                 continue
 
-            # 1. Fenced code block
+            # 1. Fenced code block (with automatic dual-language .code-pair grouping)
             fence_m = re.match(r"^(`{3,}|~{3,})\s*([^\s`~]*)\s*$", stripped)
             if fence_m:
-                fence = fence_m.group(1)
-                lang = fence_m.group(2).strip().lower()
-                i += 1
-                code_lines: list[str] = []
-                while i < n and not re.match(
-                    rf"^\s*{re.escape(fence[0])}{{{len(fence)},}}\s*$", lines[i]
-                ):
-                    code_lines.append(lines[i])
-                    i += 1
-                if i < n:
-                    i += 1  # consume closing fence
-                code_html = self._render_code_block(lang, "\n".join(code_lines))
+                lang1, code1, i = self._consume_fenced_code_block(lines, i)
+                code_html1 = self._render_code_block(lang1, code1)
 
-                # Check if immediately followed by *Hình X.y: ...* caption
-                next_i = self._skip_blank(lines, i)
-                cap = _parse_figure_caption(lines[next_i]) if next_i < n else None
-                if cap is not None:
-                    kind, num, rest = cap
-                    fig_id = self.alloc_id(f"hinh-{num}")
-                    cap_html = self._format_caption(kind, num, rest)
+                # Check if immediately followed by a complementary dual-language code block
+                peek2 = self._skip_blank(lines, i)
+                block_html = code_html1
+                if peek2 < n:
+                    fence2_m = re.match(r"^(`{3,}|~{3,})\s*([^\s`~]*)\s*$", lines[peek2].strip())
+                    if fence2_m:
+                        lang2_cand = fence2_m.group(2).strip().lower()
+                        pair_kind = _code_pair_kind(lang1, lang2_cand)
+                        if pair_kind is not None:
+                            lang2, code2, i = self._consume_fenced_code_block(lines, peek2)
+                            code_html2 = self._render_code_block(lang2, code2)
+                            block_html = (
+                                f'<div class="code-pair" data-pair="{pair_kind}">\n'
+                                f"  {code_html1}\n"
+                                f"  {code_html2}\n"
+                                f"</div>"
+                            )
+
+                # Attach pending top caption and/or trailing *Hình X.y: ...* caption (max 1; never swallow 2nd)
+                caps, i = self._consume_trailing_fig_captions(
+                    lines,
+                    i,
+                    has_top_caption=(pending_caption is not None),
+                    allow_multi=False,
+                )
+                if pending_caption is not None or caps:
+                    top_html = ""
+                    bottom_html = ""
+                    if pending_caption is not None and caps:
+                        p_kind, p_num, p_rest = pending_caption
+                        fig_id = self.alloc_id(self._caption_id_base(p_kind, p_num))
+                        top_html = f'  <p class="table-caption">{self._format_caption(p_kind, p_num, p_rest)}</p>\n'
+                        bottom_html = f"\n  <figcaption>{self._format_captions_joined(caps)}</figcaption>"
+                    elif pending_caption is not None:
+                        p_kind, p_num, p_rest = pending_caption
+                        fig_id = self.alloc_id(self._caption_id_base(p_kind, p_num))
+                        if self._is_table_kind(p_kind):
+                            top_html = f'  <p class="table-caption">{self._format_caption(p_kind, p_num, p_rest)}</p>\n'
+                        else:
+                            top_html = f"  <figcaption>{self._format_caption(p_kind, p_num, p_rest)}</figcaption>\n"
+                    else:
+                        first_kind, first_num, _ = caps[0]
+                        fig_id = self.alloc_id(self._caption_id_base(first_kind, first_num))
+                        bottom_html = f"\n  <figcaption>{self._format_captions_joined(caps)}</figcaption>"
                     parts.append(
                         f'<figure class="fig-code" id="{fig_id}">\n'
-                        f"  {code_html}\n"
-                        f"  <figcaption>{cap_html}</figcaption>\n"
+                        f"{top_html}"
+                        f"  {block_html}{bottom_html}\n"
                         f"</figure>"
                     )
                     self.figures_count += 1
-                    i = next_i + 1
                 else:
-                    parts.append(code_html)
-                pending_table_caption = None
+                    parts.append(block_html)
+                pending_caption = None
                 continue
 
-            # 2. Display math block ($$...$$)
+            # 2. Display math block ($$...$$), with optional trailing figure caption -> <figure class="fig-math">
             if self._is_display_math_block_start(lines, i):
                 math_latex, i = self._consume_display_math(lines, i)
                 if math_latex:
-                    parts.append(self._render_display_math(math_latex))
-                pending_table_caption = None
+                    math_html = self._render_display_math(math_latex)
+                    caps, i = self._consume_trailing_fig_captions(lines, i, allow_multi=False)
+                    if caps:
+                        first_kind, first_num, _ = caps[0]
+                        fig_id = self.alloc_id(self._caption_id_base(first_kind, first_num))
+                        cap_html = self._format_captions_joined(caps)
+                        parts.append(
+                            f'<figure class="fig-math" id="{fig_id}">\n'
+                            f"  {math_html}\n"
+                            f"  <figcaption>{cap_html}</figcaption>\n"
+                            f"</figure>"
+                        )
+                        self.figures_count += 1
+                    else:
+                        parts.append(math_html)
+                pending_caption = None
                 continue
 
             # 3. Heading (# .. ######)
@@ -902,14 +1097,14 @@ class _DocumentCompiler:
                 if heading_html:
                     parts.append(heading_html)
                 i += 1
-                pending_table_caption = None
+                pending_caption = None
                 continue
 
             # 4. Horizontal rule
             if re.match(r"^(?:[-*_]\s*){3,}$", stripped) and not stripped.startswith("|"):
                 parts.append("<hr>")
                 i += 1
-                pending_table_caption = None
+                pending_caption = None
                 continue
 
             # 5. Blockquote / Callout
@@ -922,7 +1117,7 @@ class _DocumentCompiler:
                     quote_lines.append(q)
                     i += 1
                 parts.append(self._render_blockquote_or_callout(quote_lines))
-                pending_table_caption = None
+                pending_caption = None
                 continue
 
             # 6. Raw HTML <table>...</table> block (bounded: only consume if closing </table> exists)
@@ -940,33 +1135,38 @@ class _DocumentCompiler:
                     if table_depth <= 0:
                         break
                 raw_table = "\n".join(html_lines)
-                next_i = self._skip_blank(lines, i)
-                fig_cap = _parse_figure_caption(lines[next_i]) if next_i < n else None
-                if fig_cap is not None:
-                    i = next_i + 1
+                fig_caps, i = self._consume_trailing_fig_captions(
+                    lines,
+                    i,
+                    has_top_caption=(pending_caption is not None),
+                    allow_multi=False,
+                )
                 parts.append(
                     self._render_raw_html_table(
                         raw_table,
-                        table_caption=pending_table_caption,
-                        fig_caption=fig_cap,
+                        table_caption=pending_caption,
+                        fig_captions=fig_caps,
                     )
                 )
-                pending_table_caption = None
+                pending_caption = None
                 continue
 
-            # 7. Pending table caption (**Bảng X.y:** ...)
+            # 7. Pending caption ABOVE table, image, or code block
+            #    - Bảng/Table caption above GFM table, raw HTML <table>, or image
+            #    - Hình/Figure caption above GFM table, raw HTML <table>, image, or code block
             tbl_cap = _parse_table_caption(stripped)
             if tbl_cap is not None:
                 next_i = self._skip_blank(lines, i + 1)
-                if next_i < n and (
-                    (
-                        next_i + 1 < n
-                        and "|" in lines[next_i]
-                        and _is_gfm_separator(lines[next_i + 1]) is not None
-                    )
-                    or re.match(r"^<table\b", lines[next_i].strip(), flags=re.IGNORECASE)
-                ):
-                    pending_table_caption = tbl_cap
+                if next_i < n and self._starts_attachable_media(lines, next_i, allow_code=False):
+                    pending_caption = tbl_cap
+                    i = next_i
+                    continue
+
+            fig_cap_above = _parse_figure_caption(stripped)
+            if fig_cap_above is not None:
+                next_i = self._skip_blank(lines, i + 1)
+                if next_i < n and self._starts_attachable_media(lines, next_i, allow_code=True):
+                    pending_caption = fig_cap_above
                     i = next_i
                     continue
 
@@ -985,7 +1185,13 @@ class _DocumentCompiler:
                     i += 1
 
                 if self._is_figure_table(header_cells, body_rows):
-                    fig_html, i = self._render_figure_table(header_cells, body_rows, lines, i)
+                    fig_html, i = self._render_figure_table(
+                        header_cells,
+                        body_rows,
+                        lines,
+                        i,
+                        pending_caption=pending_caption,
+                    )
                     parts.append(fig_html)
                 else:
                     tbl_html, i = self._render_data_table(
@@ -994,17 +1200,21 @@ class _DocumentCompiler:
                         body_rows,
                         lines,
                         i,
-                        table_caption=pending_table_caption,
+                        table_caption=pending_caption,
                     )
                     parts.append(tbl_html)
-                pending_table_caption = None
+                pending_caption = None
                 continue
 
             # 9. Standalone image(s) -> single figure or stacked/grouped figure
             if _parse_img_markdown(stripped) is not None:
-                fig_html, i = self._render_standalone_images(lines, i)
+                fig_html, i = self._render_standalone_images(
+                    lines,
+                    i,
+                    pending_caption=pending_caption,
+                )
                 parts.append(fig_html)
-                pending_table_caption = None
+                pending_caption = None
                 continue
 
             # 10. Unordered / Ordered list
@@ -1056,7 +1266,7 @@ class _DocumentCompiler:
                         is_after_exercise=bool(parts and 'class="exercise-prompt"' in parts[-1]),
                     )
                 )
-                pending_table_caption = None
+                pending_caption = None
                 continue
 
             # 11. Paragraph (or Exercise Prompt)
@@ -1080,7 +1290,7 @@ class _DocumentCompiler:
 
             para_text = self._join_paragraph_lines(para_lines)
             parts.append(self._render_paragraph(para_text))
-            pending_table_caption = None
+            pending_caption = None
 
         return "\n\n".join(p for p in parts if p)
 
@@ -1090,6 +1300,108 @@ class _DocumentCompiler:
         while idx < n and not lines[idx].strip():
             idx += 1
         return idx
+
+    @staticmethod
+    def _is_table_kind(kind: str) -> bool:
+        return kind.lower().startswith(("b", "t"))
+
+    @classmethod
+    def _caption_id_base(cls, kind: str, num: str) -> str:
+        prefix = "bang" if cls._is_table_kind(kind) else "hinh"
+        return f"{prefix}-{num}"
+
+    def _starts_attachable_media(
+        self,
+        lines: list[str],
+        idx: int,
+        *,
+        allow_code: bool = False,
+    ) -> bool:
+        """Return True if ``lines[idx]`` starts a table, image, or (optionally) fenced code block."""
+        n = len(lines)
+        if idx >= n:
+            return False
+        s = lines[idx].strip()
+        if not s:
+            return False
+        # Standalone image
+        if _parse_img_markdown(s) is not None:
+            return True
+        # GFM table (data table or figure grid)
+        if "|" in s and idx + 1 < n and _is_gfm_separator(lines[idx + 1]) is not None:
+            return True
+        # Closed raw HTML <table>
+        if re.match(r"^<table\b", s, flags=re.IGNORECASE) and any(
+            "</table>" in lines[k].lower() for k in range(idx, n)
+        ):
+            return True
+        # Fenced code block
+        if allow_code and re.match(r"^(`{3,}|~{3,})\s*([^\s`~]*)\s*$", s):
+            return True
+        return False
+
+    def _consume_trailing_fig_captions(
+        self,
+        lines: list[str],
+        start_idx: int,
+        *,
+        has_top_caption: bool = False,
+        allow_multi: bool = False,
+    ) -> tuple[list[tuple[str, str, str]], int]:
+        """Consume trailing figure caption(s) after a media block.
+
+        When ``allow_multi=True`` (image figures only, where MinerU may merge 2+
+        images into a single PNG), consumes consecutive figure captions into one
+        ``<figcaption>``. When ``allow_multi=False`` (display math, data tables,
+        raw HTML tables, code blocks), consumes at most ONE trailing caption so a
+        misplaced 2nd caption is never swallowed and remains visible to
+        ``no_orphan_p_captions``.
+
+        Does not steal a caption that sits directly above the next media block
+        (image/table/code) when the current block already has a caption (either
+        a pending top caption or a 1st trailing caption).
+        """
+        caps: list[tuple[str, str, str]] = []
+        n = len(lines)
+        i = start_idx
+        while True:
+            peek = self._skip_blank(lines, i)
+            if peek >= n:
+                break
+            cap = _parse_figure_caption(lines[peek])
+            if cap is None:
+                break
+            if caps or has_top_caption:
+                after_peek = self._skip_blank(lines, peek + 1)
+                if after_peek < n and self._starts_attachable_media(lines, after_peek, allow_code=True):
+                    break
+            caps.append(cap)
+            i = peek + 1
+            if not allow_multi:
+                break
+        return caps, i
+
+    def _format_captions_joined(self, caps: list[tuple[str, str, str]]) -> str:
+        return "<br>".join(self._format_caption(k, num, rest) for k, num, rest in caps)
+
+    @staticmethod
+    def _consume_fenced_code_block(lines: list[str], start_idx: int) -> tuple[str, str, int]:
+        """Consume a fenced code block starting at ``start_idx`` -> ``(lang, code_str, next_idx)``."""
+        n = len(lines)
+        fence_m = re.match(r"^(`{3,}|~{3,})\s*([^\s`~]*)\s*$", lines[start_idx].strip())
+        assert fence_m is not None
+        fence = fence_m.group(1)
+        lang = fence_m.group(2).strip().lower()
+        i = start_idx + 1
+        code_lines: list[str] = []
+        while i < n and not re.match(
+            rf"^\s*{re.escape(fence[0])}{{{len(fence)},}}\s*$", lines[i]
+        ):
+            code_lines.append(lines[i])
+            i += 1
+        if i < n:
+            i += 1  # consume closing fence
+        return lang, "\n".join(code_lines), i
 
     @staticmethod
     def _join_paragraph_lines(para_lines: list[str]) -> str:
@@ -1167,26 +1479,29 @@ class _DocumentCompiler:
             i += 1
         return "\n".join(content).strip(), i
 
-    def _render_display_math(self, raw_latex: str) -> str:
+    def _render_display_math(self, raw_latex: str, *, inline_context: bool = False) -> str:
         cleaned, tag = extract_latex_tag(raw_latex)
         ph = self.register_math(cleaned, display=True)
+        wrap_tag = "span" if inline_context else "div"
+        inline_cls = " math-display-inline" if inline_context else ""
         if tag:
             eq_id = self.alloc_id(f"eq-{tag}")
             tag_esc = html_lib.escape(tag)
             return (
-                f'<div class="math-display eq-row has-eq-num" id="{eq_id}" data-eq="{tag_esc}">'
-                f'<div class="eq-math">{ph}</div>'
-                f'<span class="eq-num">({tag_esc})</span></div>'
+                f'<{wrap_tag} class="math-display{inline_cls} eq-row has-eq-num" '
+                f'id="{eq_id}" data-eq="{tag_esc}">'
+                f'<{wrap_tag} class="eq-math">{ph}</{wrap_tag}>'
+                f'<span class="eq-num">({tag_esc})</span></{wrap_tag}>'
             )
-        return f'<div class="math-display">{ph}</div>'
+        return f'<{wrap_tag} class="math-display{inline_cls}">{ph}</{wrap_tag}>'
 
     def _render_heading(self, level: int, raw_title: str, *, is_root: bool) -> str:
-        # Track exercise section state
-        if level == 2:
-            norm = slugify_vi(raw_title)
-            self.in_exercises = norm in ("bai-tap", "exercises", "problems") or norm.startswith(
-                ("bai-tap-", "exercises-", "problems-")
-            )
+        # Track exercise section state (supports `## Bài tập`, `## 4.9 Bài tập`, `## C.9 Exercises`)
+        if is_root:
+            if level == 2:
+                self.in_exercises = _is_exercise_heading(raw_title)
+            elif level == 3 and _is_exercise_heading(raw_title):
+                self.in_exercises = True
 
         rendered_inner = self.render_inline(raw_title)
         plain_title = _strip_html_tags(
@@ -1213,11 +1528,12 @@ class _DocumentCompiler:
 
     def _render_code_block(self, lang: str, code: str) -> str:
         self.code_blocks_count += 1
-        label = _LANG_LABELS.get(lang, lang.upper() if lang else "Text")
+        canon = _canonical_lang(lang)
+        label = _LANG_LABELS.get(lang, _LANG_LABELS.get(canon, lang.upper() if lang else "Text"))
         lang_class = f"language-{re.sub(r'[^a-z0-9_-]+', '', lang) or 'text'}"
-        escaped = html_lib.escape(code)
+        highlighted = _highlight_code(lang, code)
         return (
-            '<div class="code-block">\n'
+            f'<div class="code-block" data-lang="{html_lib.escape(canon)}">\n'
             '  <div class="code-header">\n'
             f'    <span class="code-lang">{html_lib.escape(label)}</span>\n'
             '    <button type="button" class="copy-btn" data-copy-code aria-label="Sao chép mã">\n'
@@ -1225,7 +1541,7 @@ class _DocumentCompiler:
             "      <span>Sao chép</span>\n"
             "    </button>\n"
             "  </div>\n"
-            f'  <pre><code class="{lang_class}">{escaped}</code></pre>\n'
+            f'  <pre><code class="{lang_class}">{highlighted}</code></pre>\n'
             "</div>"
         )
 
@@ -1323,6 +1639,8 @@ class _DocumentCompiler:
         body_rows: list[list[str]],
         lines: list[str],
         next_idx: int,
+        *,
+        pending_caption: Optional[tuple[str, str, str]] = None,
     ) -> tuple[str, int]:
         """Render a multi-part figure GFM table (1xN, 2x2, 4x2, asymmetric 2+1)."""
         all_rows = [header_cells] + body_rows
@@ -1375,19 +1693,29 @@ class _DocumentCompiler:
                 break
             break
 
-        # Consume trailing *Hình X.y: ...* caption
-        cap_idx = self._skip_blank(lines, i)
-        cap = _parse_figure_caption(lines[cap_idx]) if cap_idx < n else None
-        if cap is not None:
-            i = cap_idx + 1
+        # Consume trailing *Hình X.y: ...* caption(s) (image grid allows merged 2nd caption)
+        caps, i = self._consume_trailing_fig_captions(
+            lines,
+            i,
+            has_top_caption=(pending_caption is not None),
+            allow_multi=True,
+        )
 
         fig_id_attr = ""
+        cap_top = ""
         cap_html = ""
-        if cap is not None:
-            kind, num, rest = cap
-            fig_id = self.alloc_id(f"hinh-{num}")
-            fig_id_attr = f' id="{fig_id}"'
-            cap_html = f"\n  <figcaption>{self._format_caption(kind, num, rest)}</figcaption>"
+        if pending_caption is not None:
+            p_kind, p_num, p_rest = pending_caption
+            fig_id_attr = f' id="{self.alloc_id(self._caption_id_base(p_kind, p_num))}"'
+            if caps or self._is_table_kind(p_kind):
+                cap_top = f'  <p class="table-caption">{self._format_caption(p_kind, p_num, p_rest)}</p>\n'
+            else:
+                cap_top = f"  <figcaption>{self._format_caption(p_kind, p_num, p_rest)}</figcaption>\n"
+        if caps:
+            first_kind, first_num, _ = caps[0]
+            if not fig_id_attr:
+                fig_id_attr = f' id="{self.alloc_id(self._caption_id_base(first_kind, first_num))}"'
+            cap_html = f"\n  <figcaption>{self._format_captions_joined(caps)}</figcaption>"
 
         def _render_panel(p: tuple[str, Optional[str], str, Optional[str]]) -> str:
             alt, width, src, sub = p
@@ -1419,9 +1747,15 @@ class _DocumentCompiler:
             container = '  <div class="fig-group-rows">\n' + "\n".join(row_blocks) + "\n  </div>"
 
         self.figures_count += 1
-        return f'<figure class="fig-group"{fig_id_attr}>\n{container}{cap_html}\n</figure>', i
+        return f'<figure class="fig-group"{fig_id_attr}>\n{cap_top}{container}{cap_html}\n</figure>', i
 
-    def _render_standalone_images(self, lines: list[str], start: int) -> tuple[str, int]:
+    def _render_standalone_images(
+        self,
+        lines: list[str],
+        start: int,
+        *,
+        pending_caption: Optional[tuple[str, str, str]] = None,
+    ) -> tuple[str, int]:
         """Render one standalone image (``.fig-single``) or a vertical stack (``.fig-stack``)."""
         n = len(lines)
         i = start
@@ -1447,19 +1781,29 @@ class _DocumentCompiler:
                 continue
             break
 
-        cap_idx = self._skip_blank(lines, i)
-        cap = _parse_figure_caption(lines[cap_idx]) if cap_idx < n else None
-        if cap is not None:
-            i = cap_idx + 1
+        caps, i = self._consume_trailing_fig_captions(
+            lines,
+            i,
+            has_top_caption=(pending_caption is not None),
+            allow_multi=True,
+        )
 
         fig_id_attr = ""
+        cap_top = ""
         cap_html = ""
-        if cap is not None:
-            kind, num, rest = cap
-            fig_id = self.alloc_id(f"hinh-{num}")
-            fig_id_attr = f' id="{fig_id}"'
-            cap_html = f"\n  <figcaption>{self._format_caption(kind, num, rest)}</figcaption>"
-        elif panels:
+        if pending_caption is not None:
+            p_kind, p_num, p_rest = pending_caption
+            fig_id_attr = f' id="{self.alloc_id(self._caption_id_base(p_kind, p_num))}"'
+            if caps or self._is_table_kind(p_kind):
+                cap_top = f'  <p class="table-caption">{self._format_caption(p_kind, p_num, p_rest)}</p>\n'
+            else:
+                cap_top = f"  <figcaption>{self._format_caption(p_kind, p_num, p_rest)}</figcaption>\n"
+        if caps:
+            first_kind, first_num, _ = caps[0]
+            if not fig_id_attr:
+                fig_id_attr = f' id="{self.alloc_id(self._caption_id_base(first_kind, first_num))}"'
+            cap_html = f"\n  <figcaption>{self._format_captions_joined(caps)}</figcaption>"
+        elif not fig_id_attr and panels:
             m_alt = re.search(r"(?:Hình|Figure)\s+([0-9A-Za-z]+(?:[.\-][0-9A-Za-z]+)*)", panels[0][0])
             if m_alt:
                 fig_id = self.alloc_id(f"hinh-{m_alt.group(1)}")
@@ -1470,6 +1814,7 @@ class _DocumentCompiler:
             alt, width, src, _ = panels[0]
             return (
                 f'<figure class="fig-single"{fig_id_attr}>\n'
+                f"{cap_top}"
                 f"  {self._img_tag(alt, width, src)}{cap_html}\n"
                 f"</figure>",
                 i,
@@ -1482,6 +1827,7 @@ class _DocumentCompiler:
         inner = "\n    ".join(panel_htmls)
         return (
             f'<figure class="fig-group"{fig_id_attr}>\n'
+            f"{cap_top}"
             f'  <div class="fig-stack">\n    {inner}\n  </div>{cap_html}\n'
             f"</figure>",
             i,
@@ -1497,13 +1843,35 @@ class _DocumentCompiler:
         *,
         table_caption: Optional[tuple[str, str, str]] = None,
     ) -> tuple[str, int]:
-        """Render a GFM data table with wide-table scroll, sticky col 1, and section rows."""
+        """Render a GFM data table with auto-centered short/value columns, wide-table scroll, sticky col 1, and section rows."""
         self.tables_count += 1
         num_cols = max(len(header_cells), len(aligns), *(len(r) for r in body_rows)) if body_rows else max(len(header_cells), len(aligns))
         is_wide = num_cols >= self.opts.wide_table_cols
 
+        padded_rows: list[tuple[list[str], bool]] = []
+        for row in body_rows:
+            padded = [row[ci] if ci < len(row) else "" for ci in range(num_cols)]
+            first_cell = padded[0].strip()
+            is_section_row = (
+                bool(re.match(r"^\*\*[^*]+\*\*$", first_cell))
+                and all(not c.strip() for c in padded[1:])
+            )
+            padded_rows.append((padded, is_section_row))
+
+        # Resolve per-column alignment: explicit :-- / :-: / --: honored verbatim;
+        # bare `---` ("default") auto-centers short/numeric/math/truth-table columns and left-aligns prose.
+        resolved_aligns: list[str] = []
+        for ci in range(num_cols):
+            raw_align = aligns[ci] if ci < len(aligns) else "default"
+            if raw_align in ("left", "center", "right"):
+                resolved_aligns.append(raw_align)
+            else:
+                hdr_c = header_cells[ci] if ci < len(header_cells) else ""
+                col_cells = [p[ci] for p, is_sec in padded_rows if not is_sec]
+                resolved_aligns.append(_auto_column_align(hdr_c, col_cells))
+
         def _align_at(ci: int) -> str:
-            return aligns[ci] if ci < len(aligns) else "left"
+            return resolved_aligns[ci] if ci < len(resolved_aligns) else "left"
 
         # Header
         ths = []
@@ -1515,13 +1883,7 @@ class _DocumentCompiler:
 
         # Body
         tr_lines: list[str] = []
-        for row in body_rows:
-            padded = [row[ci] if ci < len(row) else "" for ci in range(num_cols)]
-            first_cell = padded[0].strip()
-            is_section_row = (
-                bool(re.match(r"^\*\*[^*]+\*\*$", first_cell))
-                and all(not c.strip() for c in padded[1:])
-            )
+        for padded, is_section_row in padded_rows:
             tds = []
             for ci, cell_raw in enumerate(padded):
                 cell_html = self.render_inline(_unescape_table_pipes(cell_raw))
@@ -1530,7 +1892,7 @@ class _DocumentCompiler:
             tr_lines.append(f"        <tr{row_cls}>{''.join(tds)}</tr>")
         tbody_html = "      <tbody>\n" + "\n".join(tr_lines) + "\n      </tbody>"
 
-        # Optional trailing figure caption (e.g. Hình 1.52) or table footnote
+        # Optional trailing figure caption(s) (e.g. Hình 1.52) or table footnote
         i = next_idx
         n = len(lines)
         fig_cap_html = ""
@@ -1539,23 +1901,25 @@ class _DocumentCompiler:
 
         if table_caption is not None:
             kind, num, rest = table_caption
-            tbl_id = self.alloc_id(f"bang-{num}")
+            tbl_id = self.alloc_id(self._caption_id_base(kind, num))
             fig_id_attr = f' id="{tbl_id}"'
             cap_top = f'  <p class="table-caption">{self._format_caption(kind, num, rest)}</p>\n'
         else:
             cap_top = ""
 
-        peek = self._skip_blank(lines, i)
-        if peek < n:
-            fcap = _parse_figure_caption(lines[peek])
-            if fcap is not None:
-                kind, num, rest = fcap
-                if not fig_id_attr:
-                    fig_id_attr = f' id="{self.alloc_id(f"hinh-{num}")}"'
-                fig_cap_html = f'\n  <figcaption class="table-figcaption">{self._format_caption(kind, num, rest)}</figcaption>'
-                i = peek + 1
-                peek = self._skip_blank(lines, i)
+        fcaps, i = self._consume_trailing_fig_captions(
+            lines,
+            i,
+            has_top_caption=(table_caption is not None),
+            allow_multi=False,
+        )
+        if fcaps:
+            first_kind, first_num, _ = fcaps[0]
+            if not fig_id_attr:
+                fig_id_attr = f' id="{self.alloc_id(self._caption_id_base(first_kind, first_num))}"'
+            fig_cap_html = f'\n  <figcaption class="table-figcaption">{self._format_captions_joined(fcaps)}</figcaption>'
 
+        peek = self._skip_blank(lines, i)
         if peek < n and re.match(r"^(?:<sup>[a-z0-9*]+</sup>|\^[a-z0-9*]+)\s+", lines[peek].strip(), flags=re.IGNORECASE):
             fn_raw = re.sub(r"^\^([a-z0-9*]+)", r"<sup>\1</sup>", lines[peek].strip())
             footnote_html = f'\n  <p class="table-footnote">{self.render_inline(fn_raw)}</p>'
@@ -1583,9 +1947,40 @@ class _DocumentCompiler:
         *,
         table_caption: Optional[tuple[str, str, str]] = None,
         fig_caption: Optional[tuple[str, str, str]] = None,
+        fig_captions: Optional[list[tuple[str, str, str]]] = None,
     ) -> str:
-        """Pass through raw HTML ``<table>`` (e.g. Ch01 H1.66 ``colspan`` figure) cleanly."""
-        # Render inline math/markdown ONLY inside text segments of <td>/<th>, preserving HTML tags like <b>/<em>
+        """Sanitize and render raw HTML ``<table>`` (protecting ``$...$`` math & code before tag split)."""
+        all_fig_caps: list[tuple[str, str, str]] = list(fig_captions or [])
+        if fig_caption is not None and not all_fig_caps:
+            all_fig_caps = [fig_caption]
+
+        # 1. Protect inline code and $...$ / $$...$$ inside cells BEFORE XSS sanitization & HTML tag split
+        cell_stashes: dict[str, str] = {}
+
+        def _stash_cell_tokens(m: re.Match[str]) -> str:
+            open_tag, inner, close_tag = m.group(1), m.group(2), m.group(3)
+            protected_inner, local_map = _protect_cell_code_and_math(inner)
+            if local_map:
+                # Re-key globally so multiple cells never collide
+                remapped = protected_inner
+                for local_key, val in local_map.items():
+                    global_key = f"@@MINERU_RAWCELL_G_{len(cell_stashes)}@@"
+                    cell_stashes[global_key] = val
+                    remapped = remapped.replace(local_key, global_key)
+                protected_inner = remapped
+            return f"{open_tag}{protected_inner}{close_tag}"
+
+        protected_table = re.sub(
+            r"(<t[dh]\b[^>]*>)(.*?)(</t[dh]>)",
+            _stash_cell_tokens,
+            raw_table,
+            flags=re.DOTALL | re.IGNORECASE,
+        )
+
+        # 2. Sanitize dangerous tags (<script>, <iframe>, etc.) and unsafe attributes (on*=, javascript:)
+        sanitized_table = _sanitize_raw_html_table(protected_table)
+
+        # 3. Render inline math/markdown ONLY inside text segments of <td>/<th>, preserving safe HTML tags
         def _render_cell_inner(m: re.Match[str]) -> str:
             open_tag, inner, close_tag = m.group(1), m.group(2), m.group(3)
             segments = re.split(r"(<[^>]+>)", inner)
@@ -1595,36 +1990,56 @@ class _DocumentCompiler:
                     continue
                 if seg.startswith("<") and seg.endswith(">"):
                     out_segs.append(seg)
-                elif any(tok in seg for tok in ("$", "`", "*", "[^")):
-                    out_segs.append(self.render_inline(seg))
+                    continue
+                restored = seg
+                if cell_stashes and "@@MINERU_RAWCELL_G_" in restored:
+                    for key, val in cell_stashes.items():
+                        if key in restored:
+                            restored = restored.replace(key, val)
+                if any(tok in restored for tok in ("$", "`", "*", "[^", "~")):
+                    out_segs.append(self.render_inline(restored))
                 else:
-                    out_segs.append(seg)
+                    out_segs.append(restored)
             return f"{open_tag}{''.join(out_segs)}{close_tag}"
 
         processed = re.sub(
             r"(<t[dh]\b[^>]*>)(.*?)(</t[dh]>)",
             _render_cell_inner,
-            raw_table,
+            sanitized_table,
             flags=re.DOTALL | re.IGNORECASE,
         )
+        # Ensure no raw cell stash placeholder ever survives outside <td>/<th>
+        for key, val in cell_stashes.items():
+            if key in processed:
+                processed = processed.replace(key, html_lib.escape(val))
 
         cap_top = ""
         id_attr = ""
         if table_caption is not None:
             tkind, tnum, trest = table_caption
-            id_attr = f' id="{self.alloc_id(f"bang-{tnum}")}"'
+            id_attr = f' id="{self.alloc_id(self._caption_id_base(tkind, tnum))}"'
             cap_top = f'  <p class="table-caption">{self._format_caption(tkind, tnum, trest)}</p>\n'
 
-        has_colspan = bool(re.search(r"\b(?:colspan|rowspan)\s*=", processed, flags=re.IGNORECASE))
-        if fig_caption is not None:
-            kind, num, rest = fig_caption
-            fig_id = self.alloc_id(f"hinh-{num}")
+        # Restrict `.pitch-table` strictly to explicit pitch markers or pitch-matching captions
+        is_pitch_table = bool(
+            re.search(
+                r'\bclass\s*=\s*["\'][^"\']*\b(?:pitch-table|pitch-cell)\b',
+                processed,
+                flags=re.IGNORECASE,
+            )
+            or any(re.search(r"\bpitch\b", c[2], flags=re.IGNORECASE) for c in all_fig_caps)
+            or (table_caption is not None and re.search(r"\bpitch\b", table_caption[2], flags=re.IGNORECASE))
+        )
+
+        if all_fig_caps:
+            first_kind, first_num, _ = all_fig_caps[0]
+            fig_id = self.alloc_id(self._caption_id_base(first_kind, first_num))
             if not id_attr:
                 id_attr = f' id="{fig_id}"'
-            cap_html = self._format_caption(kind, num, rest)
+            cap_html = self._format_captions_joined(all_fig_caps)
             self.figures_count += 1
             self.tables_count += 1
-            if has_colspan or "pitch-table" in processed:
+            if is_pitch_table:
                 if "class=" not in processed.split(">", 1)[0]:
                     processed = re.sub(
                         r"^<table\b",
@@ -1643,7 +2058,7 @@ class _DocumentCompiler:
             if "class=" not in processed.split(">", 1)[0]:
                 processed = re.sub(
                     r"^<table\b",
-                    '<table class="data-table"',
+                    '<table class="data-table raw-html-table"',
                     processed,
                     count=1,
                     flags=re.IGNORECASE,
@@ -1660,7 +2075,7 @@ class _DocumentCompiler:
         if "class=" not in processed.split(">", 1)[0]:
             processed = re.sub(
                 r"^<table\b",
-                '<table class="data-table"',
+                '<table class="data-table raw-html-table"',
                 processed,
                 count=1,
                 flags=re.IGNORECASE,
@@ -1750,51 +2165,36 @@ class _DocumentCompiler:
         return rendered
 
     def _render_paragraph(self, text: str) -> str:
-        # Exercise prompt inside Bài tập / Exercises / Problems section:
-        # supports `**8.1.** ...`, `**A.1.** ...`, `**Bài tập 1.1** ...`, `**Bài tập 2.3.** ...`,
-        # `**Bài tập 1.1:** ...`, `**Câu hỏi 1.2** ...`, `**Exercise 1.1** ...`, `**Problem 1.1** ...`
+        # Exercise prompt inside Bài tập / Exercises / Problems section (shared parser):
+        # supports numeric (`**8.1.**`), appendix (`**A.1.**`), e-prefix (`**eC.1.**`),
+        # starred (`**1.1*.**`, `1.1*`), and prefixed (`**Bài tập 1.1**`, `Bài tập 2.28`).
         if self.in_exercises:
-            pref_m = re.match(
-                r"^\*\*(?P<prefix>Bài\s+tập|Câu\s+hỏi|Exercise|Problem)\s+"
-                r"(?P<num>(?:[A-Z]|\d+)\.\d+)(?P<punct>[.:])?\*\*(?P<after>[.:])?"
-                r"(?:\s+(?P<body>.+))?$",
-                text,
-                flags=re.IGNORECASE | re.DOTALL,
-            )
-            if pref_m:
-                prefix = re.sub(r"\s+", " ", pref_m.group("prefix").strip())
-                ex_num = pref_m.group("num")
-                punct = pref_m.group("punct") or pref_m.group("after") or ""
-                ex_body = (pref_m.group("body") or "").strip()
-                ex_id = self.alloc_id(f"{prefix}-{ex_num}")
+            ex = _parse_exercise_prompt(text)
+            if ex is not None:
+                star = "*" if ex.starred else ""
                 self.exercises_count += 1
-                label_html = f"{html_lib.escape(prefix)} {html_lib.escape(ex_num)}{html_lib.escape(punct)}"
-                if ex_body:
+                if ex.prefix:
+                    ex_id = self.alloc_id(f"{ex.prefix}-{ex.number}")
+                    label_html = (
+                        f"{html_lib.escape(ex.prefix)} "
+                        f"{html_lib.escape(ex.number)}{star}{html_lib.escape(ex.punct)}"
+                    )
+                    if ex.body:
+                        return (
+                            f'<p class="exercise-prompt" id="{ex_id}">'
+                            f'<span class="exercise-num">{label_html}</span> '
+                            f"{self.render_inline(ex.body)}</p>"
+                        )
                     return (
                         f'<p class="exercise-prompt" id="{ex_id}">'
-                        f'<span class="exercise-num">{label_html}</span> '
-                        f"{self.render_inline(ex_body)}</p>"
+                        f'<span class="exercise-num">{label_html}</span></p>'
                     )
+                ex_id = self.alloc_id(f"bai-tap-{ex.number}")
+                label_html = f"{html_lib.escape(ex.number)}{star}{html_lib.escape(ex.punct)}"
                 return (
                     f'<p class="exercise-prompt" id="{ex_id}">'
-                    f'<span class="exercise-num">{label_html}</span></p>'
-                )
-
-            ex_m = re.match(
-                r"^\*\*((?:[A-Z]|\d+)\.\d+)([.:])?\*\*([.:])?\s+(.+)$",
-                text,
-                flags=re.DOTALL,
-            )
-            if ex_m:
-                ex_num = ex_m.group(1)
-                punct = ex_m.group(2) or ex_m.group(3) or "."
-                ex_body = ex_m.group(4).strip()
-                ex_id = self.alloc_id(f"bai-tap-{ex_num}")
-                self.exercises_count += 1
-                return (
-                    f'<p class="exercise-prompt" id="{ex_id}">'
-                    f'<span class="exercise-num">{html_lib.escape(ex_num)}{html_lib.escape(punct)}</span> '
-                    f"{self.render_inline(ex_body)}</p>"
+                    f'<span class="exercise-num">{label_html}</span> '
+                    f"{self.render_inline(ex.body)}</p>"
                 )
         return f"<p>{self.render_inline(text)}</p>"
 
@@ -1852,8 +2252,8 @@ def build_html(
 ) -> HtmlBuildResult:
     """Compile a Markdown file into a standalone offline static MathML HTML reader."""
     options = opts or HtmlBuildOptions()
-    src_path = Path(md_path).resolve()
-    dst_path = Path(out_path).resolve() if out_path is not None else src_path.with_suffix(".html")
+    src_path = nfc_path(md_path).resolve()
+    dst_path = nfc_path(out_path).resolve() if out_path is not None else src_path.with_suffix(".html")
 
     raw_md = src_path.read_text(encoding="utf-8")
     meta, body = _parse_frontmatter(raw_md)

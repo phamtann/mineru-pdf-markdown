@@ -12,7 +12,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Protocol, Sequence, Tuple
 from urllib.parse import unquote
 
-from PIL import Image, ImageOps, ImageStat
+from PIL import Image, ImageDraw, ImageFont, ImageOps, ImageStat
 
 from .spans import SpanMasker
 from .tables import sanitize_math_pipes_in_cell
@@ -29,26 +29,30 @@ _HTML_IMG_RE = re.compile(r'<img\b[^>]*?\bsrc=["\']([^"\']+)["\']', re.IGNORECAS
 # Obsidian wiki-embed `![[images/foo.png|300]]`
 _WIKI_IMG_RE = re.compile(r"!\[\[([^\]|#]+)(?:[|#][^\]]*)?\]\]")
 
-# Standalone image line (optionally inside a blockquote/callout)
+# Standalone image line (optionally inside a blockquote/callout, including nested `> >`)
 _STANDALONE_IMG_LINE_RE = re.compile(
-    r"^(?P<bq>(?:[ \t]*>[ \t]*)?)!\[(?P<alt>[^\]]*)\]\("
+    r"^(?P<bq>(?:[ \t]*>[ \t]*)*)!\[(?P<alt>[^\]]*)\]\("
     r"(?:<(?P<path_ab>[^>]+)>|(?P<path>[^)\"'<\s]+(?:[ \t]+[^)\"'<\s]+)*))"
     r"(?P<tail>(?:[ \t]+(?:\"[^\"]*\"|'[^']*'))?[ \t]*)\)[ \t]*$"
 )
 
+# Figure number pattern supporting chapter (`10.1`), Appendix (`A.1`), and electronic (`e9.1`, `eC.1`)
+_FIG_NUM_PAT = r"(?:e?[A-Za-z]\.\d+(?:\.\d+)*|e\d+(?:\.\d+)*|\d+(?:\.\d+)*)"
+
 # Figure caption line immediately after an image/grid:
-# Matches `HÌNH 10.1 ...`, `*Hình 10.1: ...*`, `**Hình 10.1:** ...`, `FIGURE 10.1 ...`.
+# Matches `HÌNH 10.1 ...`, `HÌNH A.1 ...`, `*Hình 10.1: ...*`, `**Hình 10.1:** ...`, `FIGURE e9.1 ...`.
 # Requires whitespace or punctuation after the figure number so `Hình 10.17(a)` never matches.
 _FIG_CAPTION_RE = re.compile(
-    r"^(?P<bq>(?:[ \t]*>[ \t]*)?)"
-    r"(?P<em_open>\*{1,2})?(?P<kw>HÌNH|Hình|FIGURE|Figure|FIG\.?|Fig\.?)\s+(?P<num>\d+(?:\.\d+)*)"
-    r"(?P<em_mid>\*{1,2})?(?:(?P<sep>\s*[:—-])|\s+|\s*$)(?P<em_title>\*{1,2})?(?P<title>.*?)[ \t]*$"
+    r"^(?P<bq>(?:[ \t]*>[ \t]*)*)"
+    rf"(?P<em_open>\*{{1,2}})?(?P<kw>HÌNH|Hình|FIGURE|Figure|FIG\.?|Fig\.?)\s+(?P<num>{_FIG_NUM_PAT})"
+    r"(?P<sep_pre>\s*[:—-])?(?P<em_mid>\*{1,2})?(?P<sep_post>\s*[:—-])?"
+    r"(?:[ \t]+(?P<title>.+?)|(?P<title_empty>))[ \t]*$"
 )
 
 # Flags eligible for automatic deletion when `--apply --delete-junk` is requested.
-# `near_duplicate` and `badge_icon` are intentionally EXCLUDED from auto-deletion to prevent
-# accidental loss of similar textbook schematics or small inline symbols; they remain flagged
-# for human/multimodal visual review.
+# `near_duplicate`, `badge_icon`, and `code_box_screenshot` are intentionally EXCLUDED
+# from auto-deletion to prevent accidental loss of similar textbook schematics, small
+# inline symbols, or screenshots needing transcription; they remain flagged for visual review.
 _AUTO_DELETABLE_FLAGS = frozenset(
     {"blank", "tiny_icon", "decorative_bar", "corrupt", "exact_duplicate", "vlm_junk"}
 )
@@ -58,26 +62,28 @@ _PILLOW_READ_ERRORS = (OSError, Image.DecompressionBombError, ValueError, Syntax
 # Matches ONLY ALL-CAPS `HÌNH`/`FIGURE`/`FIG.` OR explicitly emphasized `*Hình X.y...*` / `**Hình X.y...**`.
 # NEVER matches plain mixed-case prose paragraphs starting with `Hình X.y ...`!
 _STANDALONE_FIG_CAPTION_RE = re.compile(
-    r"^(?P<bq>(?:[ \t]*>[ \t]*)?)"
+    r"^(?P<bq>(?:[ \t]*>[ \t]*)*)"
     r"(?:"
-    r"(?:HÌNH|FIGURE|FIG\.?)\s+(?P<num_caps>\d+(?:\.\d+)*)(?:\s*[:—-]|\s+|\s*$)(?P<title_caps>.*?)"
+    rf"(?:HÌNH|FIGURE|FIG\.?)\s+(?P<num_caps>{_FIG_NUM_PAT})(?:\s*[:—-]|\s+|\s*$)(?P<title_caps>.*?)"
     r"|"
-    r"(?:\*{1,2})(?:HÌNH|Hình|FIGURE|Figure|FIG\.?|Fig\.?)\s+(?P<num_em>\d+(?:\.\d+)*)"
-    r"(?:(?:\s*[:—-])?\*{1,2}|(?:\s*[:—-]))\s*(?:\*{1,2})?(?P<title_em>.*?)(?:\*{1,2})?"
+    rf"(?P<em_open_s>\*{{1,2}})(?:HÌNH|Hình|FIGURE|Figure|FIG\.?|Fig\.?)\s+(?P<num_em>{_FIG_NUM_PAT})"
+    r"(?P<sep_pre_s>\s*[:—-])?(?P<em_mid_s>\*{1,2})?(?P<sep_post_s>\s*[:—-])?"
+    r"[ \t]*(?P<title_em>.*?)"
     r")[ \t]*$"
 )
 
 # Prose verbs that indicate a narrative sentence referencing a figure rather than a caption
 _PROSE_FIG_REF_RE = re.compile(
     r"^(?:\([a-zA-Z]\)\s+)?(?:minh họa|hiển thị|cho thấy|trình bày|mô tả|so sánh|"
-    r"chỉ ra|biểu diễn|liệt kê|cung cấp|tóm tắt|đưa ra|là\b|có\b|được\b|"
-    r"shows|illustrates|depicts|presents|compares|summarizes|gives)\b",
+    r"chỉ ra|biểu diễn|liệt kê|cung cấp|tóm tắt|đưa ra|thêm\b|sửa đổi|xem\b|"
+    r"sử dụng|dùng\b|giải thích|là\b|có\b|được\b|"
+    r"shows|illustrates|depicts|presents|compares|summarizes|lists|gives|adds|modifies|uses|explains)\b",
     re.IGNORECASE,
 )
 
 # Subfigure label line: `(a)`, `(b) Mạch động`, `*(a)*`, `(c)`
 _SUBLABEL_RE = re.compile(
-    r"^(?P<bq>(?:[ \t]*>[ \t]*)?)"
+    r"^(?P<bq>(?:[ \t]*>[ \t]*)*)"
     r"(?:\*{1,2})?(?P<label>\([a-zA-Z]\)(?:\s+[^\n]{1,80})?)(?:\*{1,2})?[ \t]*$"
 )
 
@@ -116,6 +122,8 @@ class ImageAuditOptions:
     max_aspect_ratio: float = 12.0
     blank_std_threshold: float = 3.0
     near_dup_hamming: int = 4
+    code_box_min_width_px: int = 900
+    code_box_tint_threshold: float = 0.30
     vlm_classifier: Optional[VLMImageClassifier] = None
     vlm_only_candidates: bool = True
 
@@ -182,9 +190,15 @@ class ImageAuditReport:
     protected_files: List[Path] = field(default_factory=list)
     warnings: List[str] = field(default_factory=list)
 
-    def to_dict(self) -> Dict[str, Any]:
+    def to_dict(self, flagged_only: bool = False) -> Dict[str, Any]:
+        selected_items = (
+            [item for item in self.items if item.flags or item.is_junk_candidate]
+            if flagged_only
+            else self.items
+        )
         return {
             "md_path": str(self.md_path),
+            "flagged_only": flagged_only,
             "total_refs": self.total_refs,
             "unique_images": self.unique_images,
             "missing_count": self.missing_count,
@@ -197,8 +211,17 @@ class ImageAuditReport:
             "deleted_files": [str(p) for p in self.deleted_files],
             "protected_files": [str(p) for p in self.protected_files],
             "warnings": list(self.warnings),
-            "items": [item.to_dict() for item in self.items],
+            "items": [item.to_dict() for item in selected_items],
         }
+
+
+def _to_opaque_rgb(img: Image.Image) -> Image.Image:
+    """Convert `img` to opaque `"RGB"` after compositing alpha/transparency onto white."""
+    if img.mode in ("RGBA", "LA") or (img.mode == "P" and "transparency" in img.info):
+        rgba = img.convert("RGBA")
+        bg = Image.new("RGBA", rgba.size, (255, 255, 255, 255))
+        return Image.alpha_composite(bg, rgba).convert("RGB")
+    return img.convert("RGB")
 
 
 def _to_opaque_grayscale(img: Image.Image) -> Image.Image:
@@ -207,11 +230,30 @@ def _to_opaque_grayscale(img: Image.Image) -> Image.Image:
     Prevents black-on-transparent RGBA/LA/palette PNG diagrams from collapsing to solid
     black (`stddev == 0.0`) and falsely tripping the `"blank"` junk detector.
     """
-    if img.mode in ("RGBA", "LA") or (img.mode == "P" and "transparency" in img.info):
-        rgba = img.convert("RGBA")
-        bg = Image.new("RGBA", rgba.size, (255, 255, 255, 255))
-        return Image.alpha_composite(bg, rgba).convert("L")
-    return img.convert("L")
+    return _to_opaque_rgb(img).convert("L")
+
+
+def _tinted_code_box_fraction(img: Image.Image) -> float:
+    """Return fraction of pixels matching tinted textbook code-box backgrounds
+    (Harris-blue `#c3d2e1`–`#f0f6ff` or light-shaded neutral gray box).
+    """
+    rgb = _to_opaque_rgb(img)
+    resampling = getattr(Image, "Resampling", Image).LANCZOS
+    if max(rgb.size) > 240:
+        rgb = rgb.copy()
+        rgb.thumbnail((240, 240), resampling)
+    getter = getattr(rgb, "get_flattened_data", rgb.getdata)
+    pixels = list(getter())
+    if not pixels:
+        return 0.0
+    tinted = 0
+    for r, g, b in pixels:
+        # Harris-blue code box tint OR uniform light-gray shaded code box (excluding pure white)
+        if (195 <= r <= 240 and 210 <= g <= 246 and 225 <= b <= 255 and (b - r) >= 8) or (
+            218 <= r <= 244 and 218 <= g <= 244 and 218 <= b <= 244 and (max(r, g, b) - min(r, g, b)) <= 6
+        ):
+            tinted += 1
+    return tinted / len(pixels)
 
 
 def compute_dhash(img: Image.Image, hash_size: int = 8) -> str:
@@ -313,8 +355,56 @@ def _compute_grid_cell_width(
     return max_per_col
 
 
-def _extract_image_refs_from_text(text: str) -> List[Tuple[str, bool, str]]:
-    """Return list of `(rel_path, in_callout, surrounding_context)` in document order."""
+def _strip_url_query_fragment(target: str) -> str:
+    """Strip `#fragment` (e.g. Obsidian `#dark`) and `?query` from a local image path."""
+    return re.split(r"[#?]", target, maxsplit=1)[0].strip()
+
+
+def _resolve_existing_image_path(base_dir: Path, rel_path: str) -> Tuple[Path, bool]:
+    """Resolve `rel_path` under `base_dir` with `#fragment`/`?query` stripping and
+    NFC/NFD fallback so Windows NTFS and macOS filenames both resolve cleanly.
+    """
+    clean_rel = _strip_url_query_fragment(unquote(rel_path.strip()))
+    candidates: List[str] = []
+    for form in ("NFC", "NFD"):
+        norm_rel = unicodedata.normalize(form, clean_rel)
+        if norm_rel not in candidates:
+            candidates.append(norm_rel)
+
+    first_resolved: Optional[Path] = None
+    for cand in candidates:
+        try:
+            p = (base_dir / cand).resolve()
+        except OSError:
+            continue
+        if first_resolved is None:
+            first_resolved = p
+        if p.is_file():
+            return p, True
+
+    # Fallback: scan parent directory matching NFC-normalized filename (handles mixed NFC/NFD on NTFS)
+    if first_resolved is not None and first_resolved.parent.is_dir():
+        target_nfc = unicodedata.normalize("NFC", first_resolved.name).lower()
+        try:
+            for entry in first_resolved.parent.iterdir():
+                if (
+                    unicodedata.normalize("NFC", entry.name).lower() == target_nfc
+                    and entry.is_file()
+                ):
+                    return entry.resolve(), True
+        except OSError:
+            pass
+
+    return (first_resolved or (base_dir / clean_rel).resolve()), False
+
+
+def _canonical_path_key(path: Path) -> str:
+    """Return NFC-normalized, case-folded absolute path key for cross-chapter indexing."""
+    return unicodedata.normalize("NFC", str(path.resolve())).replace("\\", "/").lower()
+
+
+def _extract_image_refs_from_text(text: str) -> List[Tuple[str, bool, str, str]]:
+    """Return list of `(rel_path, in_callout, surrounding_context, kind)` in document order."""
     masker = SpanMasker(
         mask_frontmatter=True,
         mask_fenced_code=True,
@@ -323,7 +413,7 @@ def _extract_image_refs_from_text(text: str) -> List[Tuple[str, bool, str]]:
     )
     masked = masker.mask(text)
     lines = masked.split("\n")
-    refs: List[Tuple[str, bool, str]] = []
+    refs: List[Tuple[str, bool, str, str]] = []
 
     for idx, line in enumerate(lines):
         in_callout = line.lstrip().startswith(">")
@@ -333,19 +423,19 @@ def _extract_image_refs_from_text(text: str) -> List[Tuple[str, bool, str]]:
 
         for m in _MD_IMAGE_RE.finditer(line):
             raw_t = m.group("target_ab") or m.group("target") or ""
-            target = unicodedata.normalize("NFC", unquote(raw_t.strip()))
+            target = _strip_url_query_fragment(unicodedata.normalize("NFC", unquote(raw_t.strip())))
             if target and not re.match(r"^(?:https?:|data:)", target, re.IGNORECASE):
-                refs.append((target, in_callout, ctx))
+                refs.append((target, in_callout, ctx, "md"))
 
         for m in _HTML_IMG_RE.finditer(line):
-            target = unicodedata.normalize("NFC", unquote(m.group(1).strip()))
+            target = _strip_url_query_fragment(unicodedata.normalize("NFC", unquote(m.group(1).strip())))
             if target and not re.match(r"^(?:https?:|data:)", target, re.IGNORECASE):
-                refs.append((target, in_callout, ctx))
+                refs.append((target, in_callout, ctx, "html"))
 
         for m in _WIKI_IMG_RE.finditer(line):
-            target = unicodedata.normalize("NFC", unquote(m.group(1).strip()))
+            target = _strip_url_query_fragment(unicodedata.normalize("NFC", unquote(m.group(1).strip())))
             if target:
-                refs.append((target, in_callout, ctx))
+                refs.append((target, in_callout, ctx, "wiki"))
 
     return refs
 
@@ -489,10 +579,23 @@ def scan_vault_image_references(
             continue
 
         seen_in_file: set[str] = set()
-        for rel_path, _, _ in _extract_image_refs_from_text(text):
+        for rel_path, _, _, kind in _extract_image_refs_from_text(text):
+            keys_for_ref: List[str] = []
+            # 1. Resolved path relative to the linking Markdown file's directory
+            rel_resolved, _ = _resolve_existing_image_path(resolved.parent, rel_path)
+            keys_for_ref.append(_canonical_path_key(rel_resolved))
+
+            # 2. Vault-root-relative path (Obsidian "Absolute path in vault" mode)
+            vault_resolved, vault_exists = _resolve_existing_image_path(root, rel_path)
+            if vault_exists:
+                keys_for_ref.append(_canonical_path_key(vault_resolved))
+
+            # 3. Bare Obsidian wiki-embed (`![[image.png]]` with no directory separator)
             norm = unicodedata.normalize("NFC", rel_path).replace("\\", "/").lstrip("./")
-            base = unicodedata.normalize("NFC", Path(norm).name)
-            for key in (norm.lower(), base.lower()):
+            if kind == "wiki" and "/" not in norm:
+                keys_for_ref.append("wiki:" + norm.lower())
+
+            for key in keys_for_ref:
                 if key not in seen_in_file:
                     seen_in_file.add(key)
                     ref_map.setdefault(key, []).append(resolved)
@@ -505,12 +608,18 @@ def _is_referenced_elsewhere(
     resolved_path: Optional[Path],
     other_refs: Dict[str, List[Path]],
 ) -> List[str]:
-    norm = unicodedata.normalize("NFC", rel_path).replace("\\", "/").lstrip("./").lower()
-    base_raw = resolved_path.name if resolved_path else Path(norm).name
-    base = unicodedata.normalize("NFC", base_raw).lower()
+    keys: List[str] = []
+    if resolved_path is not None:
+        keys.append(_canonical_path_key(resolved_path))
+        base = unicodedata.normalize("NFC", resolved_path.name).lower()
+        keys.append("wiki:" + base)
+    else:
+        norm = unicodedata.normalize("NFC", rel_path).replace("\\", "/").lstrip("./").lower()
+        keys.append("wiki:" + Path(norm).name)
+
     holders: List[Path] = []
     seen: set[Path] = set()
-    for key in (norm, base):
+    for key in keys:
         for p in other_refs.get(key, []):
             if p not in seen:
                 seen.add(p)
@@ -540,13 +649,11 @@ def _cleanup_deleted_image_refs_in_markdown(
     masked = masker.mask(text)
 
     def _resolve_target(raw_t: str) -> Optional[Path]:
-        decoded = unicodedata.normalize("NFC", unquote(raw_t.strip()))
+        decoded = _strip_url_query_fragment(unicodedata.normalize("NFC", unquote(raw_t.strip())))
         if not decoded or re.match(r"^(?:https?:|data:)", decoded, re.IGNORECASE):
             return None
-        try:
-            return (md_dir / decoded).resolve()
-        except OSError:
-            return None
+        res_p, _ = _resolve_existing_image_path(md_dir, decoded)
+        return res_p
 
     out_lines: List[str] = []
     for line in masked.split("\n"):
@@ -653,8 +760,8 @@ def audit_images(
     other_chapter_refs = scan_vault_image_references(vault_root, exclude_md=src_md)
 
     items: List[ImageAuditItem] = []
-    seen_md5: Dict[str, str] = {}
-    seen_dhashes: List[Tuple[str, str]] = []  # (dhash, rel_path)
+    seen_md5: Dict[str, Tuple[str, Path]] = {}
+    seen_dhashes: List[Tuple[str, str, Path]] = []  # (dhash, rel_path, resolved_path)
     referenced_resolved: set[Path] = set()
     warnings: List[str] = []
 
@@ -663,9 +770,8 @@ def audit_images(
             f"vault_root not specified; cross-chapter protection only scans {md_dir}."
         )
 
-    for rel_path, in_callout, context in refs:
-        candidate_path = (md_dir / rel_path).resolve()
-        exists = candidate_path.is_file()
+    for rel_path, in_callout, context, _kind in refs:
+        candidate_path, exists = _resolve_existing_image_path(md_dir, rel_path)
         item = ImageAuditItem(
             rel_path=rel_path,
             resolved_path=candidate_path,
@@ -693,15 +799,18 @@ def audit_images(
                 warnings.append(f"Failed to read SVG {candidate_path}: {exc}")
             item.recommended_width = 420 if in_callout else 500
             if item.md5 and item.md5 in seen_md5:
-                item.flags.append("exact_duplicate")
-                item.duplicate_of = seen_md5[item.md5]
-                item.is_junk_candidate = True
+                first_rel, first_res = seen_md5[item.md5]
+                if candidate_path != first_res:
+                    item.flags.append("exact_duplicate")
+                    item.duplicate_of = first_rel
+                    item.is_junk_candidate = True
             elif item.md5:
-                seen_md5[item.md5] = rel_path
+                seen_md5[item.md5] = (rel_path, candidate_path)
             item.safe_to_delete = False
             items.append(item)
             continue
 
+        tinted_code_frac = 0.0
         try:
             raw_bytes = candidate_path.read_bytes()
             item.md5 = hashlib.md5(raw_bytes).hexdigest()
@@ -717,6 +826,8 @@ def audit_images(
                 stat = ImageStat.Stat(gray)
                 item.grayscale_std = float(stat.stddev[0]) if stat.stddev else 0.0
                 item.dhash = compute_dhash(im_t)
+                if w >= opts.code_box_min_width_px and item.grayscale_std >= opts.blank_std_threshold:
+                    tinted_code_frac = _tinted_code_box_fraction(im_t)
 
             item.recommended_width = compute_display_width(
                 item.width, item.height, in_callout=in_callout
@@ -741,7 +852,7 @@ def audit_images(
             min_dim = min(item.width, item.height)
             max_dim = max(item.width, item.height)
             has_fig_caption = bool(
-                re.search(r"\b(?:hình|figure|fig\.)\s+\d+", context, re.IGNORECASE)
+                re.search(rf"\b(?:hình|figure|fig\.)\s+{_FIG_NUM_PAT}", context, re.IGNORECASE)
             )
             if min_dim <= opts.badge_min_dim_px and max_dim <= opts.badge_max_dim_px:
                 item.flags.append("badge_icon")
@@ -756,20 +867,31 @@ def audit_images(
         ):
             item.flags.append("decorative_bar")
 
-        # Exact MD5 duplicate check
+        # Wide tinted code-box screenshot check (review-only, NEVER auto-deleted!)
+        if (
+            "blank" not in item.flags
+            and item.width >= opts.code_box_min_width_px
+            and tinted_code_frac >= opts.code_box_tint_threshold
+        ):
+            item.flags.append("code_box_screenshot")
+
+        # Exact MD5 duplicate check (only flag DIFFERENT files on disk; repeated valid refs to the
+        # exact same image path are legitimate reuse, never junk!)
         if item.md5 in seen_md5:
-            item.flags.append("exact_duplicate")
-            item.duplicate_of = seen_md5[item.md5]
+            first_rel, first_res = seen_md5[item.md5]
+            if candidate_path != first_res:
+                item.flags.append("exact_duplicate")
+                item.duplicate_of = first_rel
         else:
-            seen_md5[item.md5] = rel_path
+            seen_md5[item.md5] = (rel_path, candidate_path)
             # Near-duplicate perceptual dHash check (only for non-blank images)
             if "blank" not in item.flags and item.dhash:
-                for prev_dh, prev_rel in seen_dhashes:
-                    if dhash_hamming_distance(item.dhash, prev_dh) <= opts.near_dup_hamming:
+                for prev_dh, prev_rel, prev_res in seen_dhashes:
+                    if prev_res != candidate_path and dhash_hamming_distance(item.dhash, prev_dh) <= opts.near_dup_hamming:
                         item.flags.append("near_duplicate")
                         item.duplicate_of = prev_rel
                         break
-                seen_dhashes.append((item.dhash, rel_path))
+                seen_dhashes.append((item.dhash, rel_path, candidate_path))
 
         # Optional pluggable VLM classifier confirmation
         prelim_junk = bool(item.flags)
@@ -896,6 +1018,141 @@ def audit_images(
     )
 
 
+def build_audit_contact_sheet(
+    report: ImageAuditReport,
+    output_path: Path,
+    *,
+    flagged_only: bool = True,
+    columns: int = 4,
+    thumb_size: Tuple[int, int] = (240, 180),
+    padding: int = 12,
+    label_height: int = 54,
+    max_images: int = 64,
+) -> Optional[Path]:
+    """Render a Pillow contact-sheet grid JPEG/PNG of audited images for visual/VLM review.
+
+    When `flagged_only=True` (default), includes only items with flags (`tiny_icon`,
+    `blank`, `badge_icon`, `near_duplicate`, `exact_duplicate`, `decorative_bar`,
+    `corrupt`, `missing`, `vlm_junk`). Returns `None` if zero items match without
+    writing an empty file.
+    """
+    raw_items = (
+        [it for it in report.items if it.flags or it.is_junk_candidate]
+        if flagged_only
+        else list(report.items)
+    )
+    if not raw_items:
+        return None
+
+    # Deduplicate by resolved_path/rel_path while preserving order
+    selected: List[ImageAuditItem] = []
+    seen_keys: set[str] = set()
+    for it in raw_items:
+        key = str(it.resolved_path) if it.resolved_path else it.rel_path
+        if key in seen_keys:
+            continue
+        seen_keys.add(key)
+        selected.append(it)
+        if len(selected) >= max_images:
+            break
+
+    if not selected:
+        return None
+
+    cols = max(1, min(columns, len(selected)))
+    rows = (len(selected) + cols - 1) // cols
+    tw, th = max(64, thumb_size[0]), max(64, thumb_size[1])
+    border_pad = 4
+    cell_w = tw + 2 * border_pad
+    cell_h = th + border_pad + label_height
+
+    canvas_w = cols * cell_w + (cols + 1) * padding
+    canvas_h = rows * cell_h + (rows + 1) * padding
+    sheet = Image.new("RGB", (canvas_w, canvas_h), (245, 246, 248))
+    draw = ImageDraw.Draw(sheet)
+    font = ImageFont.load_default()
+    resampling = getattr(Image, "Resampling", Image).LANCZOS
+
+    def _fit_text(txt: str, max_chars: int = 34) -> str:
+        return txt if len(txt) <= max_chars else (txt[: max_chars - 3] + "...")
+
+    for idx, it in enumerate(selected):
+        r = idx // cols
+        c = idx % cols
+        x0 = padding + c * (cell_w + padding)
+        y0 = padding + r * (cell_h + padding)
+        x1 = x0 + cell_w
+        y1 = y0 + cell_h
+
+        # Severity border color: red for auto-deletable/missing, amber for review-only, gray for clean
+        flag_set = set(it.flags)
+        if flag_set & (_AUTO_DELETABLE_FLAGS | {"missing"}):
+            border_color = (220, 53, 69)
+        elif flag_set:
+            border_color = (217, 119, 6)
+        else:
+            border_color = (180, 185, 192)
+
+        draw.rectangle([x0, y0, x1, y1], fill=(255, 255, 255), outline=border_color, width=2)
+
+        tx0 = x0 + border_pad
+        ty0 = y0 + border_pad
+        tx1 = tx0 + tw
+        ty1 = ty0 + th
+        draw.rectangle([tx0, ty0, tx1, ty1], fill=(248, 249, 250), outline=(225, 228, 232), width=1)
+
+        placeholder_label: Optional[str] = None
+        if not it.exists or it.resolved_path is None or not it.resolved_path.is_file():
+            placeholder_label = "[MISSING]"
+        elif it.resolved_path.suffix.lower() == ".svg":
+            placeholder_label = "[SVG]"
+        else:
+            try:
+                with Image.open(it.resolved_path) as im:
+                    im_t = ImageOps.exif_transpose(im)
+                    if im_t.mode in ("RGBA", "LA") or (
+                        im_t.mode == "P" and "transparency" in im_t.info
+                    ):
+                        rgba = im_t.convert("RGBA")
+                        bg = Image.new("RGBA", rgba.size, (255, 255, 255, 255))
+                        rgb = Image.alpha_composite(bg, rgba).convert("RGB")
+                    else:
+                        rgb = im_t.convert("RGB")
+                    thumb = ImageOps.contain(rgb, (tw - 4, th - 4), resampling)
+                    px = tx0 + (tw - thumb.width) // 2
+                    py = ty0 + (th - thumb.height) // 2
+                    sheet.paste(thumb, (px, py))
+            except _PILLOW_READ_ERRORS:
+                placeholder_label = "[CORRUPT]"
+
+        if placeholder_label:
+            draw.line([tx0, ty0, tx1, ty1], fill=(210, 214, 220), width=1)
+            draw.line([tx0, ty1, tx1, ty0], fill=(210, 214, 220), width=1)
+            draw.text((tx0 + 8, ty0 + th // 2 - 6), placeholder_label, fill=(140, 40, 40), font=font)
+
+        # Compact 3-line caption below thumbnail
+        name = Path(it.rel_path).name
+        line1 = _fit_text(f"#{idx + 1} {name}")
+        dims = f"{it.width}x{it.height} | std={it.grayscale_std:.1f}" if it.exists else "missing"
+        line2 = _fit_text(dims)
+        flags_str = ", ".join(it.flags) if it.flags else "clean"
+        line3 = _fit_text(f"[{flags_str}]")
+
+        ly = ty1 + 4
+        draw.text((tx0 + 2, ly), line1, fill=(25, 25, 25), font=font)
+        draw.text((tx0 + 2, ly + 15), line2, fill=(90, 95, 105), font=font)
+        draw.text((tx0 + 2, ly + 30), line3, fill=border_color, font=font)
+
+    out_p = Path(output_path).expanduser().resolve()
+    out_p.parent.mkdir(parents=True, exist_ok=True)
+    suffix = out_p.suffix.lower()
+    if suffix in (".jpg", ".jpeg"):
+        sheet.save(out_p, format="JPEG", quality=90)
+    else:
+        sheet.save(out_p)
+    return out_p
+
+
 def _strip_existing_width_from_alt(alt: str) -> Tuple[str, Optional[int]]:
     """Split `alt|WIDTH` or `alt\\|WIDTH` into `(clean_alt, existing_width)`."""
     m = re.match(r"^(.*?)(?:\\)?\|(\d+)\s*$", alt.strip())
@@ -911,8 +1168,8 @@ def _compute_width_for_relpath(
     in_callout: bool = False,
 ) -> int:
     if base_dir is not None:
-        img_path = (base_dir / unquote(rel_path)).resolve()
-        if img_path.is_file() and img_path.suffix.lower() != ".svg":
+        img_path, exists = _resolve_existing_image_path(base_dir, rel_path)
+        if exists and img_path.suffix.lower() != ".svg":
             try:
                 with Image.open(img_path) as im:
                     im_t = ImageOps.exif_transpose(im)
@@ -930,12 +1187,35 @@ def _sanitize_alt_text(raw: str) -> str:
     return cleaned[:80].rstrip(" .,:;")
 
 
+def _unwrap_caption_title(raw: str, em_open: str, em_mid: str) -> str:
+    """Unwrap caption emphasis without ever stripping trailing `**bold**` terms inside the title."""
+    title = (raw or "").strip()
+    if em_open and not em_mid:
+        # Caption wrapper opened before keyword and stayed open through the title (`*Hình 1.1: ...*`)
+        if title.endswith(em_open):
+            title = title[: -len(em_open)].strip()
+    else:
+        # Label is already balanced or unemphasized: only unwrap if the ENTIRE title is one emphasis pair
+        for marker in ("**", "*"):
+            mlen = len(marker)
+            if (
+                len(title) > 2 * mlen
+                and title.startswith(marker)
+                and title.endswith(marker)
+                and marker not in title[mlen:-mlen]
+            ):
+                title = title[mlen:-mlen].strip()
+                break
+    return title
+
+
 def _extract_caption_title(m_cap: re.Match[str]) -> str:
-    """Extract caption title from `_FIG_CAPTION_RE`, stripping trailing `*`/`**` ONLY when wrapped."""
-    raw = (m_cap.group("title") or "").strip()
-    if m_cap.group("em_open") or m_cap.group("em_title"):
-        raw = re.sub(r"\*{1,2}$", "", raw).strip()
-    return raw
+    """Extract caption title from `_FIG_CAPTION_RE`, preserving trailing `**bold**` terms."""
+    return _unwrap_caption_title(
+        m_cap.group("title") or "",
+        m_cap.group("em_open") or "",
+        m_cap.group("em_mid") or "",
+    )
 
 
 def _build_grid_table(
@@ -951,15 +1231,24 @@ def _build_grid_table(
     """Build an Obsidian GFM figure grid table using escaped `\\|WIDTH` and `:---:` alignment.
 
     `panels` is a sequence of `(rel_path, existing_alt, sublabel)` tuples.
-    Supports `1x2`, `1x3`, `1x4`, and `2x2` layouts.
+    Supports `1x2`, `1x3`, `1x4`, `2x2` (4 panels), `2x3` (5–6 panels), and multi-row grids.
     """
     n = len(panels)
     if n == 4 and grid_4_layout == "2x2":
         cols = 2
-        row_groups = [panels[0:2], panels[2:4]]
-    else:
+        row_groups: List[Sequence[Tuple[str, str, str]]] = [panels[0:2], panels[2:4]]
+    elif n <= 4:
         cols = n
         row_groups = [panels]
+    elif n in (5, 6):
+        cols = 3
+        row_groups = [panels[i : i + cols] for i in range(0, n, cols)]
+    elif n in (7, 8):
+        cols = 4
+        row_groups = [panels[i : i + cols] for i in range(0, n, cols)]
+    else:
+        cols = 3
+        row_groups = [panels[i : i + cols] for i in range(0, n, cols)]
 
     def _cell_img(rel_path: str, existing_alt: str, sublabel: str) -> str:
         clean_alt, existing_w = _strip_existing_width_from_alt(existing_alt)
@@ -970,7 +1259,11 @@ def _build_grid_table(
             alt_text = f"Hình {fig_num}{sub_short}"
         else:
             alt_text = sub_short or "Hình"
-        img_file = (base_dir / unquote(rel_path)).resolve() if base_dir else None
+        img_file: Optional[Path] = None
+        if base_dir is not None:
+            resolved_p, exists = _resolve_existing_image_path(base_dir, rel_path)
+            if exists:
+                img_file = resolved_p
         width = existing_w or _compute_grid_cell_width(
             img_file, cols, in_callout=in_callout
         )
@@ -981,27 +1274,24 @@ def _build_grid_table(
         sanitized, _ = sanitize_math_pipes_in_cell(lbl)
         return sanitized
 
+    def _pad_group(grp: Sequence[Tuple[str, str, str]]) -> Tuple[List[str], List[str]]:
+        imgs = [_cell_img(p, a, lbl) for p, a, lbl in grp]
+        lbls = [_cell_lbl(lbl) for _, _, lbl in grp]
+        while len(imgs) < cols:
+            imgs.append("")
+            lbls.append("")
+        return imgs, lbls
+
     lines: List[str] = []
-    first_group = row_groups[0]
-    lines.append(
-        f"{bq_prefix}| "
-        + " | ".join(_cell_img(p, a, lbl) for p, a, lbl in first_group)
-        + " |"
-    )
+    first_imgs, first_lbls = _pad_group(row_groups[0])
+    lines.append(f"{bq_prefix}| " + " | ".join(first_imgs) + " |")
     lines.append(f"{bq_prefix}| " + " | ".join(":---:" for _ in range(cols)) + " |")
-    lines.append(
-        f"{bq_prefix}| " + " | ".join(_cell_lbl(lbl) for _, _, lbl in first_group) + " |"
-    )
+    lines.append(f"{bq_prefix}| " + " | ".join(first_lbls) + " |")
 
     for grp in row_groups[1:]:
-        lines.append(
-            f"{bq_prefix}| "
-            + " | ".join(_cell_img(p, a, lbl) for p, a, lbl in grp)
-            + " |"
-        )
-        lines.append(
-            f"{bq_prefix}| " + " | ".join(_cell_lbl(lbl) for _, _, lbl in grp) + " |"
-        )
+        g_imgs, g_lbls = _pad_group(grp)
+        lines.append(f"{bq_prefix}| " + " | ".join(g_imgs) + " |")
+        lines.append(f"{bq_prefix}| " + " | ".join(g_lbls) + " |")
 
     if fig_num:
         cap_line = (
@@ -1022,9 +1312,9 @@ def build_multipart_figure_grids(
     *,
     grid_4_layout: str = "2x2",
 ) -> Tuple[str, int]:
-    """Detect consecutive multi-part `(a)/(b)/(c)/(d)` sub-figures and format them as GFM grids.
+    """Detect consecutive multi-part `(a)/(b)/(c)/(d)/(e)/(f)` sub-figures and format them as GFM grids.
 
-    Supports `1x2`, `1x3`, `1x4`, and `2x2` (default for 4 sub-figures) layouts with
+    Supports `1x2`, `1x3`, `1x4`, `2x2` (4 panels), `2x3` (5–6 panels), and multi-row layouts with
     escaped `\\|WIDTH` and `:---:` alignment, followed by `*Hình X.y: ...*`.
     """
     masker = SpanMasker(
@@ -1042,7 +1332,7 @@ def build_multipart_figure_grids(
     def _skip_blanks(idx: int, bq_prefix: str) -> int:
         while idx < n:
             s = lines[idx].strip()
-            if s == "" or (bq_prefix.strip() and s == ">"):
+            if s == "" or (bq_prefix.strip() and re.fullmatch(r"(?:>[ \t]*)+", s)):
                 idx += 1
             else:
                 break
@@ -1059,10 +1349,12 @@ def build_multipart_figure_grids(
         bq = m_img.group("bq") or ""
         in_callout = ">" in bq
 
-        # Try collecting a run of `(image, sublabel)` pairs (2 to 4 items)
+        # Collect a contiguous run of `(image, sublabel)` pairs (up to 12 panels),
+        # stopping if a sublabel restarts at `(a)` (new separate figure).
         panels: List[Tuple[str, str, str]] = []
+        last_sub_char: Optional[str] = None
         cursor = i
-        while cursor < n and len(panels) < 4:
+        while cursor < n and len(panels) < 12:
             cur_img = _STANDALONE_IMG_LINE_RE.match(lines[cursor])
             if not cur_img or (cur_img.group("bq") or "") != bq:
                 break
@@ -1072,33 +1364,53 @@ def build_multipart_figure_grids(
             cur_lbl = _SUBLABEL_RE.match(lines[after_img])
             if not cur_lbl or (cur_lbl.group("bq") or "") != bq:
                 break
+            lbl_text = cur_lbl.group("label").strip()
+            sub_char = lbl_text[1].lower() if len(lbl_text) >= 2 else ""
+            if panels and sub_char == "a":
+                break
+            if last_sub_char and sub_char and ord(sub_char) <= ord(last_sub_char):
+                break
+            last_sub_char = sub_char
             raw_p = (cur_img.group("path_ab") or cur_img.group("path") or "").strip()
             panels.append(
                 (
                     raw_p,
                     cur_img.group("alt").strip(),
-                    cur_lbl.group("label").strip(),
+                    lbl_text,
                 )
             )
             cursor = _skip_blanks(after_img + 1, bq)
 
-        if 2 <= len(panels) <= 4:
+        if len(panels) >= 2:
             # Check for trailing figure caption right after the last sublabel
+            # (guarded by `_PROSE_FIG_REF_RE` so prose `Hình 10.1 minh họa ...` is untouched!)
             fig_num: Optional[str] = None
             cap_title = ""
             end_idx = cursor
             if cursor < n:
                 m_cap = _FIG_CAPTION_RE.match(lines[cursor])
                 if m_cap and (m_cap.group("bq") or "") == bq:
-                    fig_num = m_cap.group("num")
-                    cap_title = _extract_caption_title(m_cap)
-                    end_idx = cursor + 1
-                    # Merge wrapped continuation caption line if single non-blank non-structural line
-                    if end_idx < n and lines[cursor].endswith("  "):
-                        nxt_l = lines[end_idx].strip()
-                        if nxt_l and not nxt_l.startswith(("#", "!", "|", ">", "-", "*", "$")):
-                            cap_title = f"{cap_title} {nxt_l}".strip()
-                            end_idx += 1
+                    kw = m_cap.group("kw")
+                    em_open = m_cap.group("em_open")
+                    sep_punct = m_cap.group("sep_pre") or m_cap.group("sep_post")
+                    cand_title = _extract_caption_title(m_cap)
+                    is_strict_caption = (
+                        kw in ("HÌNH", "FIGURE", "FIG", "FIG.")
+                        or bool(em_open)
+                        or bool(sep_punct)
+                    )
+                    if is_strict_caption or (
+                        not _PROSE_FIG_REF_RE.match(cand_title) and len(cand_title) <= 160
+                    ):
+                        fig_num = m_cap.group("num")
+                        cap_title = cand_title
+                        end_idx = cursor + 1
+                        # Merge wrapped continuation caption line if single non-blank non-structural line
+                        if end_idx < n and lines[cursor].endswith("  "):
+                            nxt_l = lines[end_idx].strip()
+                            if nxt_l and not nxt_l.startswith(("#", "!", "|", ">", "-", "*", "$")):
+                                cap_title = f"{cap_title} {nxt_l}".strip()
+                                end_idx += 1
 
             grid_md = _build_grid_table(
                 panels,
@@ -1116,7 +1428,7 @@ def build_multipart_figure_grids(
             if end_idx < n:
                 nxt_s = lines[end_idx].strip()
                 if in_callout:
-                    if nxt_s and nxt_s != ">":
+                    if nxt_s and not re.fullmatch(r"(?:>[ \t]*)+", nxt_s):
                         out.append(bq.rstrip() if lines[end_idx].lstrip().startswith(">") else "")
                 elif nxt_s != "":
                     out.append("")
@@ -1171,7 +1483,8 @@ def normalize_images_and_captions(
             # Look ahead past blank / empty-callout lines for a figure caption
             j = i + 1
             while j < n and (
-                lines[j].strip() == "" or (in_callout and lines[j].strip() == ">")
+                lines[j].strip() == ""
+                or (in_callout and re.fullmatch(r"(?:>[ \t]*)+", lines[j].strip()))
             ):
                 j += 1
 
@@ -1179,7 +1492,7 @@ def normalize_images_and_captions(
             if m_cap and (m_cap.group("bq") or "") == bq:
                 kw = m_cap.group("kw")
                 em_open = m_cap.group("em_open")
-                sep_punct = m_cap.group("sep")
+                sep_punct = m_cap.group("sep_pre") or m_cap.group("sep_post")
                 cand_title = _extract_caption_title(m_cap)
                 # Guard against an uncaptioned image (e.g. margin icon) followed by a prose sentence
                 # starting with mixed-case `Hình 10.x hiển thị ...`
@@ -1260,8 +1573,16 @@ def normalize_images_and_captions(
             raw_s = line.lstrip("> ").strip()
             if not (raw_s.startswith("*Hình ") and raw_s.endswith("*")):
                 bq = m_cap.group("bq") or ""
-                fig_num = m_cap.group("num_caps") or m_cap.group("num_em")
-                cap_title = (m_cap.group("title_caps") or m_cap.group("title_em") or "").strip()
+                if m_cap.group("num_caps"):
+                    fig_num = m_cap.group("num_caps")
+                    cap_title = (m_cap.group("title_caps") or "").strip()
+                else:
+                    fig_num = m_cap.group("num_em")
+                    cap_title = _unwrap_caption_title(
+                        m_cap.group("title_em") or "",
+                        m_cap.group("em_open_s") or "",
+                        m_cap.group("em_mid_s") or "",
+                    )
                 cap_end = i + 1
                 while cap_end < n and lines[cap_end - 1].endswith("  "):
                     cont = lines[cap_end].strip()
@@ -1278,6 +1599,57 @@ def normalize_images_and_captions(
                 stats["captions_normalized"] += 1
                 i = cap_end
                 continue
+
+        # Plain mixed-case `Hình X.y ...` immediately following a GFM/HTML table or `$$...$$` display math
+        # (strictly guarded by `_PROSE_FIG_REF_RE` and length <= 160 so prose references stay prose!)
+        m_plain_cap = _FIG_CAPTION_RE.match(line)
+        if m_plain_cap:
+            bq = m_plain_cap.group("bq") or ""
+            in_bq = ">" in bq
+            # Find previous non-blank line at the same blockquote depth
+            prev_s = ""
+            prev_bq_ok = False
+            for prev_line in reversed(out):
+                pm = re.match(r"^(?P<pbq>(?:[ \t]*>[ \t]*)*)(?P<prest>.*)$", prev_line)
+                pbq = pm.group("pbq") if pm else ""
+                prest = (pm.group("prest") if pm else prev_line).strip()
+                if not prest:
+                    continue
+                if pbq.count(">") == bq.count(">"):
+                    prev_s = prest
+                    prev_bq_ok = True
+                break
+            follows_table_or_math = prev_bq_ok and (
+                (prev_s.startswith("|") and "|" in prev_s[1:])
+                or prev_s.lower().endswith("</table>")
+                or prev_s.endswith("$$")
+            )
+            if follows_table_or_math:
+                cand_title = _extract_caption_title(m_plain_cap)
+                raw_s = line.lstrip("> ").strip()
+                if (
+                    not (raw_s.startswith("*Hình ") and raw_s.endswith("*"))
+                    and not _PROSE_FIG_REF_RE.match(cand_title)
+                    and len(cand_title) <= 160
+                ):
+                    fig_num = m_plain_cap.group("num")
+                    cap_title = cand_title
+                    cap_end = i + 1
+                    while cap_end < n and lines[cap_end - 1].endswith("  "):
+                        cont = lines[cap_end].strip()
+                        if not cont or cont.startswith(("#", "!", "|", ">", "-", "*", "$")):
+                            break
+                        cap_title = f"{cap_title} {cont}".strip()
+                        cap_end += 1
+                    formatted = (
+                        f"{bq}*Hình {fig_num}: {cap_title}*"
+                        if cap_title
+                        else f"{bq}*Hình {fig_num}*"
+                    )
+                    out.append(formatted)
+                    stats["captions_normalized"] += 1
+                    i = cap_end
+                    continue
 
         out.append(line)
         i += 1

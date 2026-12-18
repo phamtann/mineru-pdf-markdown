@@ -11,6 +11,26 @@ from mineru_md.extract.base import (
     build_mineru_cli_command,
     get_backend,
 )
+from mineru_md.extract.bisect_core import (
+    BASIC_TIMEOUT_BASE,
+    BASIC_TIMEOUT_MAX,
+    BASIC_TIMEOUT_PER_PAGE,
+    FALLBACK_BASIC_TIMEOUT,
+    FALLBACK_FLASH_TIMEOUT,
+    MINERU_INSTALL_SPEC,
+    PYPDF_FALLBACK_MAX_RATIO,
+    PYPDF_INSTALL_SPEC,
+    TIMEOUT_BASE,
+    TIMEOUT_MAX,
+    TIMEOUT_PER_PAGE,
+    VLM_HANG_THRESHOLD,
+    VLLM_ENV_DEFAULTS,
+    build_remote_parse_script,
+    calc_part_timeout,
+    kill_process_group,
+    run_subprocess_bounded,
+    should_trip_fallback_circuit_breaker,
+)
 from mineru_md.extract.book import (
     VALID_CHAPTER_KINDS,
     BookManifest,
@@ -42,8 +62,18 @@ from mineru_md.extract.colab import (
     find_colab_cli,
     generate_colab_notebook,
     ingest_colab_output,
-    run_colab_cli_hook,
     run_mineru_on_colab,
+)
+from mineru_md.extract.common import (
+    ANSI_ESCAPE_RE,
+    PreparedPdfBatch,
+    build_extract_result,
+    compute_item_output_dirs,
+    decrypt_pdf_to_file,
+    ensure_decrypted_pdfs,
+    preflight_resume_items,
+    prepare_pdf_for_extraction,
+    strip_ansi,
 )
 from mineru_md.extract.consolidator import (
     ConsolidateOptions,
@@ -55,6 +85,7 @@ from mineru_md.extract.consolidator import (
     sha256_file,
 )
 from mineru_md.extract.local import (
+    LOCAL_STATE_FILENAME,
     VALID_LOCAL_MODES,
     LocalExtractionBackend,
     LocalMinerUError,
@@ -70,6 +101,7 @@ from mineru_md.extract.modal_backend import (
     ModalRunOptions,
     check_modal_status,
     deploy_modal_worker,
+    list_modal_profiles,
     run_mineru_on_modal,
 )
 from mineru_md.extract.pdf_ops import (
@@ -88,6 +120,20 @@ from mineru_md.extract.pdf_ops import (
     split_pdf,
     split_pdf_by_chapters,
 )
+from mineru_md.extract.registry import (
+    BACKEND_REGISTRY,
+    ExtractBackendSpec,
+    create_backend,
+    get_backend_names,
+    list_backends,
+    resolve_backend_spec,
+)
+from mineru_md.extract.resume import (
+    DONE_MARKER_NAME,
+    compute_resume_signature,
+    load_resume_result,
+    write_resume_marker,
+)
 
 __all__ = [
     # Base
@@ -98,6 +144,45 @@ __all__ = [
     "ExtractResult",
     "ExtractionBackend",
     "get_backend",
+    # Registry
+    "ExtractBackendSpec",
+    "BACKEND_REGISTRY",
+    "get_backend_names",
+    "list_backends",
+    "resolve_backend_spec",
+    "create_backend",
+    # Resume & Common & Bisect Core
+    "DONE_MARKER_NAME",
+    "compute_resume_signature",
+    "load_resume_result",
+    "write_resume_marker",
+    "ANSI_ESCAPE_RE",
+    "strip_ansi",
+    "decrypt_pdf_to_file",
+    "ensure_decrypted_pdfs",
+    "PreparedPdfBatch",
+    "prepare_pdf_for_extraction",
+    "compute_item_output_dirs",
+    "preflight_resume_items",
+    "build_extract_result",
+    "TIMEOUT_BASE",
+    "TIMEOUT_PER_PAGE",
+    "TIMEOUT_MAX",
+    "BASIC_TIMEOUT_BASE",
+    "BASIC_TIMEOUT_PER_PAGE",
+    "BASIC_TIMEOUT_MAX",
+    "FALLBACK_BASIC_TIMEOUT",
+    "FALLBACK_FLASH_TIMEOUT",
+    "VLM_HANG_THRESHOLD",
+    "PYPDF_FALLBACK_MAX_RATIO",
+    "MINERU_INSTALL_SPEC",
+    "PYPDF_INSTALL_SPEC",
+    "VLLM_ENV_DEFAULTS",
+    "calc_part_timeout",
+    "should_trip_fallback_circuit_breaker",
+    "kill_process_group",
+    "run_subprocess_bounded",
+    "build_remote_parse_script",
     # Book Planner & Manifest
     "VALID_CHAPTER_KINDS",
     "ChapterSpec",
@@ -138,6 +223,7 @@ __all__ = [
     "CloudExtractionBackend",
     # Local
     "VALID_LOCAL_MODES",
+    "LOCAL_STATE_FILENAME",
     "LocalMinerUError",
     "LocalExtractionBackend",
     # Colab
@@ -153,7 +239,6 @@ __all__ = [
     "check_colab_auth",
     "generate_colab_notebook",
     "ingest_colab_output",
-    "run_colab_cli_hook",
     "run_mineru_on_colab",
     "ColabExtractionBackend",
     # Modal
@@ -164,6 +249,7 @@ __all__ = [
     "ModalAuthStatus",
     "ModalRunOptions",
     "ModalRemoteResult",
+    "list_modal_profiles",
     "check_modal_status",
     "deploy_modal_worker",
     "run_mineru_on_modal",

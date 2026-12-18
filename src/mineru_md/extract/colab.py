@@ -17,38 +17,49 @@ import time
 import uuid
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple
 
-from pypdf import PdfWriter
-
-from mineru_md.config import AppConfig
 from mineru_md.extract.base import (
     ExtractOptions,
     ExtractionBackend,
     ExtractResult,
     PartResult,
     VALID_MINERU_TIERS,
-    build_mineru_cli_command,
+)
+from mineru_md.extract.bisect_core import build_remote_parse_script
+from mineru_md.extract.common import (
+    ANSI_ESCAPE_RE,
+    build_extract_result,
+    compute_item_output_dirs,
+    ensure_decrypted_pdfs,
+    preflight_resume_items,
+    prepare_pdf_for_extraction,
+    strip_ansi,
 )
 from mineru_md.extract.consolidator import (
     ConsolidateOptions,
     ConsolidateResult,
-    consolidate_directory,
-    extract_zip_safe,
+    ingest_colab_output,
 )
-from mineru_md.extract.pdf_ops import open_pdf, slice_pdf, split_pdf
+from mineru_md.extract.pdf_ops import open_pdf, split_pdf
+from mineru_md.extract.resume import (
+    DONE_MARKER_NAME,
+    load_resume_result,
+    write_resume_marker,
+)
 from mineru_md.logging_utils import log_info, log_warn, nfc_path, nfc_str
 
 VALID_COLAB_GPUS = ("T4", "L4", "A100", "V100", "G4", "H100")
 VALID_REMOTE_COLAB_GPUS = ("T4", "L4", "G4", "H100", "A100")
 VALID_COLAB_TIERS = VALID_MINERU_TIERS
 
-_ANSI_ESCAPE_RE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
+_ANSI_ESCAPE_RE = ANSI_ESCAPE_RE
 _BALANCE_RE = re.compile(r"Current\s+balance\s*:\s*([0-9]+(?:\.[0-9]+)?)", re.IGNORECASE)
 _USAGE_RATE_RE = re.compile(r"Usage\s+rate\s*:\s*([0-9]+(?:\.[0-9]+)?)", re.IGNORECASE)
 _ACTIVE_ASSIGNMENTS_RE = re.compile(r"Active\s+assignments\s*:\s*(\d+)", re.IGNORECASE)
 _UNSAFE_REMOTE_RE = re.compile(r"[^A-Za-z0-9._-]+")
-_DONE_MARKER_NAME = ".done"
+_DONE_MARKER_NAME = DONE_MARKER_NAME
+
 _TRANSIENT_EXEC_ERR_TOKENS = (
     "timed out",
     "timeout",
@@ -77,6 +88,7 @@ _CAPACITY_ERR_TOKENS = (
     "resource exhausted",
     "exhausted",
     "no backend",
+    "backend not found",
     "timeout",
 )
 _FATAL_PROVISION_ERR_TOKENS = (
@@ -88,11 +100,52 @@ _FATAL_PROVISION_ERR_TOKENS = (
     "login",
     "not logged in",
     "sign in",
-    "not found",
+    "compute units",
+    "0 compute units",
+    "usage limit",
+    "quota exceeded",
+    "insufficient compute",
+    "out of compute",
     "invalid gpu",
     "unknown gpu",
     "invalid argument",
     "unrecognized arguments",
+    "command not found",
+    "subcommand not found",
+    "no such command",
+)
+_PRE_ASSIGNMENT_ERR_TOKENS = (
+    "unauthenticated",
+    "unauthorized",
+    "401",
+    "403",
+    "forbidden",
+    "login",
+    "not logged in",
+    "sign in",
+    "compute units",
+    "0 compute units",
+    "usage limit",
+    "quota exceeded",
+    "insufficient compute",
+    "out of compute",
+    "invalid gpu",
+    "unknown gpu",
+    "invalid argument",
+    "unrecognized arguments",
+    "command not found",
+    "subcommand not found",
+    "no such command",
+)
+_POST_ASSIGNMENT_HANDSHAKE_TOKENS = (
+    "websocket",
+    "handshake",
+    "kernel",
+    "connection reset",
+    "broken pipe",
+    "disconnected",
+    "timed out",
+    "timeout",
 )
 
 
@@ -140,6 +193,7 @@ class ColabRunOptions:
     provision_retry_interval: int = 60
     provision_max_wait: int = 0
     fallback_gpu: Optional[str] = None
+    password: Optional[str] = field(default=None, repr=False)
 
 
 @dataclass
@@ -221,8 +275,8 @@ def check_colab_auth(
             raw_message=f"Failed to invoke colab CLI: {exc}",
         )
 
-    stdout_clean = _ANSI_ESCAPE_RE.sub("", proc.stdout or "").strip()
-    stderr_clean = _ANSI_ESCAPE_RE.sub("", proc.stderr or "").strip()
+    stdout_clean = strip_ansi(proc.stdout or "").strip()
+    stderr_clean = strip_ansi(proc.stderr or "").strip()
     combined = "\n".join(part for part in (stdout_clean, stderr_clean) if part).strip()
 
     if proc.returncode != 0:
@@ -256,6 +310,15 @@ def check_colab_auth(
         active_assignments=active_assignments,
         raw_message=combined[:400],
     )
+
+
+def _format_mineru_pkg_spec(mineru_version: str) -> str:
+    spec = (mineru_version or "").strip()
+    if not spec:
+        return "mineru[full]"
+    if spec.startswith("["):
+        return f"mineru{spec}"
+    return f"mineru[full]{spec}"
 
 
 def _md_cell(source_lines: List[str]) -> Dict[str, Any]:
@@ -297,6 +360,8 @@ def generate_colab_notebook(
         raise ValueError(
             f"Unsupported MinerU tier/mode {tier!r}. Choose from: {', '.join(VALID_COLAB_TIERS)}."
         )
+
+    pkg_spec = _format_mineru_pkg_spec(mineru_version)
 
     notebook: Dict[str, Any] = {
         "nbformat": 4,
@@ -352,13 +417,17 @@ def generate_colab_notebook(
             _code_cell(
                 [
                     "# 3. Install MinerU 4.4+ and pypdf",
-                    f"!pip install -U 'mineru[all]{mineru_version}' pypdf",
+                    f"!pip install -U '{pkg_spec}' 'pypdf>=4,<7'",
                 ]
             ),
             _code_cell(
                 [
                     "# 4. Configuration",
+                    "import os",
                     "from pathlib import Path",
+                    "",
+                    "os.environ['MINERU_UPDATE_CHECK_ENABLED'] = 'false'",
+                    "os.environ['VLLM_USE_FLASHINFER_SAMPLER'] = '0'",
                     "",
                     f"INPUT_DIR = Path({drive_input_dir!r})",
                     f"OUTPUT_DIR = Path({drive_output_dir!r})",
@@ -377,6 +446,7 @@ def generate_colab_notebook(
                     "# 5. Batch parse folder with automatic splitting & resume (.done sentinel)",
                     "import shutil",
                     "import subprocess",
+                    "import zipfile",
                     "from pypdf import PdfReader, PdfWriter",
                     "",
                     "SPLIT_DIR = Path('/content/mineru_splits')",
@@ -413,11 +483,17 @@ def generate_colab_notebook(
                     "            continue",
                     "        part_out.mkdir(parents=True, exist_ok=True)",
                     "        if 'mineru-kit' in Path(cli_bin).name:",
-                    "            cmd = [cli_bin, 'parse', str(part), '-o', str(part_out), '--tier', MODE]",
+                    "            part_zip = OUTPUT_DIR / f'{part.stem}.zip'",
+                    "            cmd = [cli_bin, 'parse', str(part), '-o', str(part_zip), '--tier', MODE, '--format', 'zip']",
+                    "            print('Running:', ' '.join(cmd))",
+                    "            subprocess.run(cmd, stdin=subprocess.DEVNULL, check=True)",
+                    "            with zipfile.ZipFile(part_zip, 'r') as zf:",
+                    "                zf.extractall(part_out)",
+                    "            part_zip.unlink(missing_ok=True)",
                     "        else:",
                     "            cmd = [cli_bin, '-p', str(part), '-o', str(part_out), '-l', LANGUAGE]",
-                    "        print('Running:', ' '.join(cmd))",
-                    "        subprocess.run(cmd, check=True)",
+                    "            print('Running:', ' '.join(cmd))",
+                    "            subprocess.run(cmd, stdin=subprocess.DEVNULL, check=True)",
                     "        done_flag.write_text('ok\\n', encoding='utf-8')",
                     "print('Batch extraction complete!')",
                 ]
@@ -447,65 +523,6 @@ def generate_colab_notebook(
     dest.parent.mkdir(parents=True, exist_ok=True)
     dest.write_text(json.dumps(notebook, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
     return dest
-
-
-def ingest_colab_output(
-    source_zip_or_dir: Path,
-    out_dir: Path,
-    opts: Optional[ConsolidateOptions] = None,
-) -> ConsolidateResult:
-    """Ingest a Colab-exported ZIP archive or extracted directory directly into the consolidator."""
-    src = nfc_path(source_zip_or_dir).expanduser().resolve()
-    if not src.exists():
-        raise FileNotFoundError(f"Colab output source not found: {src}")
-
-    if src.is_file() and src.suffix.lower() == ".zip":
-        temp_dir = Path(tempfile.mkdtemp(prefix="mineru_colab_ingest_"))
-        try:
-            extract_zip_safe(src, temp_dir)
-            con_opts = opts or ConsolidateOptions(output_stem=nfc_str(src.stem))
-            if not con_opts.output_stem:
-                con_opts = ConsolidateOptions(
-                    merge=con_opts.merge,
-                    output_stem=nfc_str(src.stem),
-                    legacy_img_names=con_opts.legacy_img_names,
-                    dedup_images=con_opts.dedup_images,
-                    images_subdir=con_opts.images_subdir,
-                    include_part_markers=con_opts.include_part_markers,
-                )
-            return consolidate_directory(temp_dir, out_dir, opts=con_opts)
-        finally:
-            shutil.rmtree(temp_dir, ignore_errors=True)
-
-    if src.is_dir():
-        return consolidate_directory(src, out_dir, opts=opts)
-
-    raise ValueError(f"Expected a .zip archive or directory for Colab ingest, got: {src}")
-
-
-def run_colab_cli_hook(
-    notebook_path: Path,
-    extra_args: Optional[List[str]] = None,
-) -> Tuple[bool, str]:
-    """Optional hook invoking ``colab-cli`` if installed on PATH."""
-    cli = shutil.which("colab-cli") or shutil.which("colab")
-    if not cli:
-        return (
-            False,
-            "colab-cli is not installed; upload the generated .ipynb to Google Colab manually.",
-        )
-    cmd = [cli, "open-nb", str(notebook_path)] + list(extra_args or [])
-    proc = subprocess.run(
-        cmd,
-        capture_output=True,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
-        check=False,
-    )
-    if proc.returncode == 0:
-        return True, (proc.stdout or "Opened notebook via colab-cli.").strip()
-    return False, f"colab-cli failed (rc={proc.returncode}): {(proc.stderr or proc.stdout)[:300]}"
 
 
 def _sanitize_remote_stem(stem: str, index: int) -> str:
@@ -545,7 +562,7 @@ def _run_colab_cmd(
         raise ColabRunnerError(f"{step_label} failed to launch: {exc}") from exc
 
     if proc.returncode != 0:
-        detail = _ANSI_ESCAPE_RE.sub("", (proc.stderr or proc.stdout or "").strip())
+        detail = strip_ansi((proc.stderr or proc.stdout or "").strip())
         raise ColabRunnerError(
             f"{step_label} failed (rc={proc.returncode}): {detail[:600]}"
         )
@@ -581,7 +598,7 @@ def _run_colab_cmd_streaming(
             return
         try:
             for raw_line in proc.stdout:
-                clean = _ANSI_ESCAPE_RE.sub("", raw_line).rstrip("\r\n")
+                clean = strip_ansi(raw_line).rstrip("\r\n")
                 lines.append(clean)
                 if clean.strip():
                     log_info(f"[colab-remote] {clean}")
@@ -640,7 +657,7 @@ def _restart_colab_kernel(colab_bin: Path, session_name: str) -> Tuple[bool, str
         )
     except (OSError, subprocess.SubprocessError) as exc:
         return False, str(exc)
-    msg = _ANSI_ESCAPE_RE.sub("", (proc.stdout or proc.stderr or "").strip())
+    msg = strip_ansi((proc.stdout or proc.stderr or "").strip())
     if proc.returncode == 0:
         return True, msg or f"Restarted kernel on session {session_name}"
     return False, f"rc={proc.returncode}: {msg[:300]}"
@@ -656,13 +673,33 @@ def _is_transient_exec_error(exc: ColabRunnerError) -> bool:
 
 
 def _is_transient_provision_error(exc: ColabRunnerError) -> bool:
-    """Return True if a ``colab new`` failure is a transient 503/capacity error worth retrying."""
+    """Return True if a ``colab new`` failure is a transient 503/capacity error worth retrying.
+
+    Fails fast on auth errors, CLI errors, and exhausted compute units / quota limits.
+    Treats ``503 ... backend not found`` and GPU capacity errors as transient.
+    """
     if isinstance(exc, ColabWallTimeoutError):
         return False
     low = str(exc).lower()
     if any(tok in low for tok in _FATAL_PROVISION_ERR_TOKENS):
         return False
     return any(tok in low for tok in _CAPACITY_ERR_TOKENS)
+
+
+def _may_have_allocated_vm(exc: ColabRunnerError) -> bool:
+    """Return True if a ``colab new`` error may have happened AFTER Google assigned a VM."""
+    if isinstance(exc, ColabWallTimeoutError):
+        return True
+    low = str(exc).lower()
+    if any(tok in low for tok in _PRE_ASSIGNMENT_ERR_TOKENS):
+        return False
+    if any(tok in low for tok in _POST_ASSIGNMENT_HANDSHAKE_TOKENS):
+        return True
+    # Clear 503 capacity rejection before assignment does not allocate a VM.
+    if _is_transient_provision_error(exc):
+        return False
+    # Unknown non-zero exit: err on the side of stopping to avoid leaking a billable VM.
+    return True
 
 
 def _run_colab_cmd_with_retry(
@@ -754,7 +791,7 @@ def _session_exists(colab_bin: Path, session_name: str) -> bool:
         return False
     if proc.returncode != 0:
         return False
-    out = _ANSI_ESCAPE_RE.sub("", proc.stdout or "")
+    out = strip_ansi(proc.stdout or "")
     if "no active sessions" in out.lower():
         return False
     pattern = re.compile(rf"(?:^|\s){re.escape(session_name)}(?:\s|$)", re.MULTILINE)
@@ -789,14 +826,13 @@ def _stop_colab_session(
         except KeyboardInterrupt:
             interrupted = True
             last_msg = "interrupted during colab stop"
-            # Retry once more to complete teardown even if user hit Ctrl+C twice.
             if attempt < attempts:
                 continue
             break
         except (OSError, subprocess.SubprocessError) as exc:
             last_msg = str(exc)
         else:
-            msg = _ANSI_ESCAPE_RE.sub("", (proc.stdout or proc.stderr or "").strip())
+            msg = strip_ansi((proc.stdout or proc.stderr or "").strip())
             if proc.returncode == 0:
                 if interrupted:
                     raise KeyboardInterrupt("Interrupted during Colab teardown (session stopped).")
@@ -821,66 +857,31 @@ def _stop_colab_session(
     return False, last_msg
 
 
-def _load_resume_result(item_out_dir: Path, expected_stem: str) -> ConsolidateResult:
-    done_file = item_out_dir / _DONE_MARKER_NAME
-    if done_file.is_file():
-        try:
-            data = json.loads(done_file.read_text(encoding="utf-8"))
-            if isinstance(data, dict) and "output_dir" in data:
-                md_files = [Path(p) for p in data.get("markdown_files", [])]
-                merged = Path(data["merged_markdown"]) if data.get("merged_markdown") else None
-                images_dir = Path(data.get("images_dir", item_out_dir / "images"))
-                return ConsolidateResult(
-                    output_dir=Path(data["output_dir"]),
-                    markdown_files=md_files,
-                    merged_markdown=merged,
-                    images_dir=images_dir,
-                    parts_count=int(data.get("parts_count", max(1, len(md_files)))),
-                    images_total=int(data.get("images_total", 0)),
-                    images_unique=int(data.get("images_unique", 0)),
-                    images_deduplicated=int(data.get("images_deduplicated", 0)),
-                    missing_images=list(data.get("missing_images", [])),
-                )
-        except (OSError, ValueError, TypeError):
-            pass
-
-    md_files = sorted(item_out_dir.glob("*.md"))
-    preferred = item_out_dir / f"{expected_stem}.md"
-    merged = preferred if preferred.is_file() else (md_files[0] if md_files else None)
-    images_dir = item_out_dir / "images"
-    img_count = sum(1 for p in images_dir.iterdir() if p.is_file()) if images_dir.is_dir() else 0
-    return ConsolidateResult(
-        output_dir=item_out_dir,
-        markdown_files=md_files,
-        merged_markdown=merged,
-        images_dir=images_dir,
-        parts_count=max(1, len(md_files)),
-        images_total=img_count,
-        images_unique=img_count,
-        images_deduplicated=0,
+# Backward-compatible private aliases delegating to extract.resume
+def _load_resume_result(
+    item_out_dir: Path,
+    expected_stem: str,
+    *,
+    expected_signature: Optional[Mapping[str, Any]] = None,
+) -> Optional[ConsolidateResult]:
+    return load_resume_result(
+        item_out_dir,
+        expected_stem,
+        expected_signature=expected_signature,
     )
 
 
-def _write_resume_marker(item_out_dir: Path, con_res: ConsolidateResult) -> None:
-    payload = {
-        "output_dir": str(con_res.output_dir),
-        "markdown_files": [str(p) for p in con_res.markdown_files],
-        "merged_markdown": str(con_res.merged_markdown) if con_res.merged_markdown else None,
-        "images_dir": str(con_res.images_dir),
-        "parts_count": con_res.parts_count,
-        "images_total": con_res.images_total,
-        "images_unique": con_res.images_unique,
-        "images_deduplicated": con_res.images_deduplicated,
-        "missing_images": list(con_res.missing_images),
-    }
-    (item_out_dir / _DONE_MARKER_NAME).write_text(
-        json.dumps(payload, ensure_ascii=False, indent=2) + "\n",
-        encoding="utf-8",
-    )
+def _write_resume_marker(
+    item_out_dir: Path,
+    con_res: ConsolidateResult,
+    *,
+    signature: Optional[Mapping[str, Any]] = None,
+) -> Path:
+    return write_resume_marker(item_out_dir, con_res, signature=signature)
 
 
 def _build_bootstrap_script(mineru_version: str) -> str:
-    pkg_spec = f"mineru{mineru_version}" if mineru_version else "mineru"
+    pkg_spec = _format_mineru_pkg_spec(mineru_version)
     return f"""import importlib.metadata
 import importlib.util
 import os
@@ -893,6 +894,7 @@ import time
 from pathlib import Path
 
 os.environ["MINERU_UPDATE_CHECK_ENABLED"] = "false"
+os.environ["VLLM_USE_FLASHINFER_SAMPLER"] = "0"
 
 def _run_with_heartbeat(cmd, label, interval=30.0, check=True):
     stop_ev = threading.Event()
@@ -987,7 +989,7 @@ except importlib.metadata.PackageNotFoundError:
 if has_bin and has_pypdf and _version_satisfies(installed_ver, REQ_SPEC):
     print(f"[colab-runner] Reusing installed mineru {{installed_ver}} (matches {{REQ_SPEC or 'any'}}) and pypdf.", flush=True)
 else:
-    pkgs = [{json.dumps(pkg_spec)}, "pypdf"]
+    pkgs = [{json.dumps(pkg_spec)}, "pypdf>=4,<7"]
     print(f"[colab-runner] Installing {{pkgs}} (existing mineru={{installed_ver}})...", flush=True)
     uv_bin = shutil.which("uv")
     installed = False
@@ -1028,548 +1030,20 @@ def _build_parse_script(
     remote_zip: str,
     cleanup_paths: Sequence[str] = (),
     remote_split_dir: Optional[str] = None,
+    timeout_per_part: Optional[int] = None,
 ) -> str:
-    split_dir_str = remote_split_dir or f"/content/mineru_splits/{safe_stem}"
-    return f"""import os
-import re
-import shutil
-import signal
-import subprocess
-import sys
-import threading
-import time
-import zipfile
-from pathlib import Path
-from pypdf import PdfReader, PdfWriter
-
-os.environ["MINERU_UPDATE_CHECK_ENABLED"] = "false"
-
-_TIMEOUT_BASE = float(os.environ.get("MINERU_COLAB_TIMEOUT_BASE", "60"))
-_TIMEOUT_PER_PAGE = float(os.environ.get("MINERU_COLAB_TIMEOUT_PER_PAGE", "8"))
-_TIMEOUT_MAX = float(os.environ.get("MINERU_COLAB_TIMEOUT_MAX", "300"))
-_BASIC_TIMEOUT_BASE = float(os.environ.get("MINERU_COLAB_BASIC_TIMEOUT_BASE", "45"))
-_BASIC_TIMEOUT_PER_PAGE = float(os.environ.get("MINERU_COLAB_BASIC_TIMEOUT_PER_PAGE", "6"))
-_BASIC_TIMEOUT_MAX = float(os.environ.get("MINERU_COLAB_BASIC_TIMEOUT_MAX", "240"))
-_FALLBACK_BASIC_TIMEOUT = float(os.environ.get("MINERU_COLAB_FALLBACK_BASIC_TIMEOUT", "90"))
-_FALLBACK_FLASH_TIMEOUT = float(os.environ.get("MINERU_COLAB_FALLBACK_FLASH_TIMEOUT", "60"))
-_VLM_HANG_THRESHOLD = int(os.environ.get("MINERU_COLAB_VLM_HANG_THRESHOLD", "2"))
-_HEARTBEAT_INTERVAL = float(os.environ.get("MINERU_COLAB_HEARTBEAT_INTERVAL", "30"))
-_PART_DIR_RE = re.compile(r"^p(\\d{{4}})_(\\d{{4}})$")
-
-def _heartbeat_scope(label, interval=None):
-    eff_interval = _HEARTBEAT_INTERVAL if interval is None else interval
-    stop_ev = threading.Event()
-    t0 = time.monotonic()
-
-    def _beat():
-        while not stop_ev.wait(eff_interval):
-            elapsed = int(time.monotonic() - t0)
-            print(f"[colab-runner] heartbeat: {{label}} still running ({{elapsed}}s)...", flush=True)
-
-    thr = threading.Thread(target=_beat, daemon=True)
-    thr.start()
-    return stop_ev, thr
-
-def _attach_win_job(proc):
-    if os.name != "nt":
-        return None
-    try:
-        import ctypes
-        from ctypes import wintypes
-
-        k32 = ctypes.windll.kernel32
-        k32.CreateJobObjectW.argtypes = [wintypes.LPVOID, wintypes.LPCWSTR]
-        k32.CreateJobObjectW.restype = wintypes.HANDLE
-        k32.AssignProcessToJobObject.argtypes = [wintypes.HANDLE, wintypes.HANDLE]
-        k32.AssignProcessToJobObject.restype = wintypes.BOOL
-        k32.TerminateJobObject.argtypes = [wintypes.HANDLE, wintypes.UINT]
-        k32.TerminateJobObject.restype = wintypes.BOOL
-        k32.CloseHandle.argtypes = [wintypes.HANDLE]
-        k32.CloseHandle.restype = wintypes.BOOL
-
-        job = k32.CreateJobObjectW(None, None)
-        if not job:
-            return None
-        if not k32.AssignProcessToJobObject(job, wintypes.HANDLE(int(proc._handle))):
-            k32.CloseHandle(job)
-            return None
-        return (k32, job)
-    except Exception:
-        return None
-
-def _close_win_job(job_ctx):
-    if job_ctx is None:
-        return
-    k32, job = job_ctx
-    try:
-        k32.CloseHandle(job)
-    except Exception:
-        pass
-
-def _win_kill_descendants(root_pid):
-    try:
-        import ctypes
-        from ctypes import wintypes
-
-        TH32CS_SNAPPROCESS = 0x00000002
-        PROCESS_TERMINATE = 0x0001
-        INVALID_HANDLE_VALUE = wintypes.HANDLE(-1).value
-
-        class PROCESSENTRY32W(ctypes.Structure):
-            _fields_ = [
-                ("dwSize", wintypes.DWORD),
-                ("cntUsage", wintypes.DWORD),
-                ("th32ProcessID", wintypes.DWORD),
-                ("th32DefaultHeapID", ctypes.POINTER(wintypes.ULONG)),
-                ("th32ModuleID", wintypes.DWORD),
-                ("cntThreads", wintypes.DWORD),
-                ("th32ParentProcessID", wintypes.DWORD),
-                ("pcPriClassBase", wintypes.LONG),
-                ("dwFlags", wintypes.DWORD),
-                ("szExeFile", wintypes.WCHAR * 260),
-            ]
-
-        k32 = ctypes.windll.kernel32
-        k32.CreateToolhelp32Snapshot.argtypes = [wintypes.DWORD, wintypes.DWORD]
-        k32.CreateToolhelp32Snapshot.restype = wintypes.HANDLE
-        k32.Process32FirstW.argtypes = [wintypes.HANDLE, ctypes.POINTER(PROCESSENTRY32W)]
-        k32.Process32FirstW.restype = wintypes.BOOL
-        k32.Process32NextW.argtypes = [wintypes.HANDLE, ctypes.POINTER(PROCESSENTRY32W)]
-        k32.Process32NextW.restype = wintypes.BOOL
-        k32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
-        k32.OpenProcess.restype = wintypes.HANDLE
-        k32.TerminateProcess.argtypes = [wintypes.HANDLE, wintypes.UINT]
-        k32.TerminateProcess.restype = wintypes.BOOL
-        k32.CloseHandle.argtypes = [wintypes.HANDLE]
-        k32.CloseHandle.restype = wintypes.BOOL
-
-        snap = k32.CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0)
-        if not snap or snap == INVALID_HANDLE_VALUE:
-            return
-        children_by_parent = {{}}
-        try:
-            entry = PROCESSENTRY32W()
-            entry.dwSize = ctypes.sizeof(PROCESSENTRY32W)
-            ok = k32.Process32FirstW(snap, ctypes.byref(entry))
-            while ok:
-                children_by_parent.setdefault(entry.th32ParentProcessID, []).append(entry.th32ProcessID)
-                ok = k32.Process32NextW(snap, ctypes.byref(entry))
-        finally:
-            k32.CloseHandle(snap)
-
-        to_kill = []
-        queue = [root_pid]
-        seen = {{root_pid}}
-        while queue:
-            cur = queue.pop(0)
-            for child_pid in children_by_parent.get(cur, ()):
-                if child_pid not in seen:
-                    seen.add(child_pid)
-                    to_kill.append(child_pid)
-                    queue.append(child_pid)
-
-        # Terminate deepest descendants first, then parent
-        for pid in reversed(to_kill):
-            h = k32.OpenProcess(PROCESS_TERMINATE, False, pid)
-            if h:
-                try:
-                    k32.TerminateProcess(h, 1)
-                finally:
-                    k32.CloseHandle(h)
-    except Exception:
-        pass
-
-def _kill_process_group(proc, job_ctx=None):
-    if os.name != "nt":
-        try:
-            os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
-            return
-        except ProcessLookupError:
-            return
-        except OSError:
-            pass
-    else:
-        _win_kill_descendants(proc.pid)
-        if job_ctx is not None:
-            k32, job = job_ctx
-            try:
-                k32.TerminateJobObject(job, 1)
-            except Exception:
-                pass
-    try:
-        proc.kill()
-    except OSError:
-        pass
-
-def _run_with_heartbeat(cmd, label, interval=None, timeout=None, check=True):
-    stop_ev, thr = _heartbeat_scope(label, interval=interval)
-    popen_kwargs = {{"stdin": subprocess.DEVNULL}}
-    if os.name != "nt":
-        popen_kwargs["start_new_session"] = True
-    else:
-        create_pg = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
-        if create_pg:
-            popen_kwargs["creationflags"] = create_pg
-    proc = subprocess.Popen(cmd, **popen_kwargs)
-    job_ctx = _attach_win_job(proc)
-    try:
-        returncode = proc.wait(timeout=timeout)
-    except subprocess.TimeoutExpired:
-        _kill_process_group(proc, job_ctx)
-        try:
-            proc.wait(timeout=15)
-        except subprocess.TimeoutExpired:
-            pass
-        raise
-    except BaseException:
-        _kill_process_group(proc, job_ctx)
-        try:
-            proc.wait(timeout=10)
-        except subprocess.SubprocessError:
-            pass
-        raise
-    finally:
-        _close_win_job(job_ctx)
-        stop_ev.set()
-        thr.join(timeout=1.0)
-    if check and returncode != 0:
-        raise subprocess.CalledProcessError(returncode, cmd)
-    return subprocess.CompletedProcess(cmd, returncode)
-
-# Clean up previously downloaded remote artifacts to keep VM disk bounded across chapters.
-for _old_path in {json.dumps(list(cleanup_paths))}:
-    try:
-        p_old = Path(_old_path)
-        if p_old.is_file():
-            p_old.unlink(missing_ok=True)
-        elif p_old.is_dir():
-            shutil.rmtree(p_old, ignore_errors=True)
-    except OSError:
-        pass
-
-REMOTE_PDF = Path({json.dumps(remote_pdf)})
-SAFE_STEM = {json.dumps(safe_stem)}
-TIER = {json.dumps(tier)}
-LANGUAGE = {json.dumps(language)}
-PAGES_PER_SPLIT = max(1, {int(pages_per_split)})
-OUT_DIR = Path({json.dumps(remote_out_dir)})
-ZIP_PATH = Path({json.dumps(remote_zip)})
-SPLIT_DIR = Path({json.dumps(split_dir_str)})
-
-# If a prior attempt already finished creating a valid ZIP before websocket drop, reuse it!
-if ZIP_PATH.is_file() and ZIP_PATH.stat().st_size > 0:
-    try:
-        with zipfile.ZipFile(ZIP_PATH, "r") as _zf_chk:
-            if any(name.lower().endswith(".md") for name in _zf_chk.namelist()):
-                size_mb = ZIP_PATH.stat().st_size / 1e6
-                print(f"[colab-runner] Reusing completed archive {{ZIP_PATH}} ({{size_mb:.2f}} MB)", flush=True)
-                sys.exit(0)
-    except zipfile.BadZipFile:
-        ZIP_PATH.unlink(missing_ok=True)
-
-if not REMOTE_PDF.is_file():
-    raise FileNotFoundError(f"Uploaded PDF missing on Colab VM: {{REMOTE_PDF}}")
-
-# Preserve existing completed parts in OUT_DIR for per-part resume across websocket drops.
-OUT_DIR.mkdir(parents=True, exist_ok=True)
-SPLIT_DIR.mkdir(parents=True, exist_ok=True)
-
-def _find_cli():
-    for name in ("mineru-kit", "mineru"):
-        found = shutil.which(name)
-        if found:
-            return name, found
-        sib = Path(sys.executable).resolve().parent / name
-        if sib.is_file():
-            return name, str(sib)
-    raise RuntimeError("mineru-kit / mineru CLI not found on Colab VM")
-
-cli_kind, cli_bin = _find_cli()
-active_tier = TIER
-vlm_hang_count = 0
-
-reader = PdfReader(str(REMOTE_PDF))
-total_pages = len(reader.pages)
-print(
-    f"[colab-runner] Parsing {{REMOTE_PDF.name}} ({{total_pages}} pages) via {{cli_kind}} tier={{TIER}} split={{PAGES_PER_SPLIT}}",
-    flush=True,
-)
-
-def _calc_part_timeout(n, tier_name):
-    if cli_kind == "mineru-kit" and tier_name == "basic":
-        return min(_BASIC_TIMEOUT_MAX, _BASIC_TIMEOUT_BASE + n * _BASIC_TIMEOUT_PER_PAGE)
-    return min(_TIMEOUT_MAX, _TIMEOUT_BASE + n * _TIMEOUT_PER_PAGE)
-
-def _is_part_done(part_dir):
-    return (part_dir / ".part_done").is_file() and any(part_dir.rglob("*.md"))
-
-def _completed_subranges(start, end):
-    found = []
-    if not OUT_DIR.is_dir():
-        return found
-    for child in sorted(OUT_DIR.iterdir()):
-        if not child.is_dir():
-            continue
-        m = _PART_DIR_RE.match(child.name)
-        if not m:
-            continue
-        s = int(m.group(1)) - 1
-        e = int(m.group(2))
-        if start <= s < e <= end and _is_part_done(child):
-            found.append((s, e))
-    found.sort()
-    return found
-
-def _materialize_range_pdf(start, end):
-    if start == 0 and end == total_pages:
-        return REMOTE_PDF
-    SPLIT_DIR.mkdir(parents=True, exist_ok=True)
-    part_pdf = SPLIT_DIR / f"{{SAFE_STEM}}_p{{start + 1:04d}}_{{end:04d}}.pdf"
-    writer = PdfWriter()
-    for p in range(start, end):
-        writer.add_page(reader.pages[p])
-    with open(part_pdf, "wb") as fh:
-        writer.write(fh)
-    return part_pdf
-
-def _run_parse_attempt(part_pdf, part_dir, tier_to_use, label, part_timeout):
-    if part_dir.exists():
-        shutil.rmtree(part_dir, ignore_errors=True)
-    part_dir.mkdir(parents=True, exist_ok=True)
-    if cli_kind == "mineru-kit":
-        part_zip = OUT_DIR / f"{{part_dir.name}}.zip"
-        part_zip.unlink(missing_ok=True)
-        cmd = [cli_bin, "parse", str(part_pdf), "-o", str(part_zip), "--tier", tier_to_use, "--format", "zip"]
-        print("[colab-runner] Exec:", " ".join(cmd), flush=True)
-        try:
-            proc = _run_with_heartbeat(cmd, label, timeout=part_timeout, check=False)
-            if proc.returncode != 0:
-                part_zip.unlink(missing_ok=True)
-                return False, f"exit code {{proc.returncode}}", False
-            if not part_zip.is_file() or part_zip.stat().st_size == 0:
-                part_zip.unlink(missing_ok=True)
-                return False, "missing output zip", False
-            try:
-                with zipfile.ZipFile(part_zip, "r") as zf:
-                    zf.extractall(part_dir)
-            except zipfile.BadZipFile as exc:
-                return False, f"corrupt output zip: {{exc}}", False
-            finally:
-                part_zip.unlink(missing_ok=True)
-            if not any(part_dir.rglob("*.md")):
-                return False, "no markdown produced", False
-            return True, "ok", False
-        except subprocess.TimeoutExpired:
-            part_zip.unlink(missing_ok=True)
-            return False, f"timed out after {{part_timeout:g}}s", True
-    else:
-        cmd = [cli_bin, "-p", str(part_pdf), "-o", str(part_dir), "-l", LANGUAGE]
-        print("[colab-runner] Exec:", " ".join(cmd), flush=True)
-        try:
-            proc = _run_with_heartbeat(cmd, label, timeout=part_timeout, check=False)
-            if proc.returncode != 0:
-                return False, f"exit code {{proc.returncode}}", False
-            if not any(part_dir.rglob("*.md")):
-                return False, "no markdown produced", False
-            return True, "ok", False
-        except subprocess.TimeoutExpired:
-            return False, f"timed out after {{part_timeout:g}}s", True
-
-def _parse_range(start, end):
-    global active_tier, vlm_hang_count
-    n = end - start
-    if n <= 0:
-        return
-    part_dir = OUT_DIR / f"p{{start + 1:04d}}_{{end:04d}}"
-    if _is_part_done(part_dir):
-        print(f"[colab-runner] Skipping completed pages {{start + 1}}-{{end}} (resume)", flush=True)
-        return
-
-    done_subs = _completed_subranges(start, end)
-    if done_subs:
-        cursor = start
-        gaps = []
-        for s, e in done_subs:
-            if s > cursor:
-                gaps.append((cursor, s))
-            cursor = max(cursor, e)
-        if cursor < end:
-            gaps.append((cursor, end))
-        if not gaps:
-            print(
-                f"[colab-runner] Skipping completed pages {{start + 1}}-{{end}} (covered by {{len(done_subs)}} sub-parts)",
-                flush=True,
-            )
-            return
-        print(
-            f"[colab-runner] Resuming pages {{start + 1}}-{{end}}: {{len(done_subs)}} sub-part(s) done, {{len(gaps)}} gap(s) remaining",
-            flush=True,
-        )
-        for gs, ge in gaps:
-            _parse_range(gs, ge)
-        return
-
-    tier_used = active_tier
-    part_timeout = _calc_part_timeout(n, tier_used)
-    part_pdf = _materialize_range_pdf(start, end)
-    t_start = time.monotonic()
-    print(
-        f"[colab-runner] Parsing pages {{start + 1}}-{{end}} ({{n}}p, tier={{tier_used}}, timeout={{part_timeout:g}}s)...",
-        flush=True,
+    return build_remote_parse_script(
+        remote_pdf=remote_pdf,
+        safe_stem=safe_stem,
+        tier=tier,
+        language=language,
+        pages_per_split=pages_per_split,
+        remote_out_dir=remote_out_dir,
+        remote_zip=remote_zip,
+        cleanup_paths=cleanup_paths,
+        remote_split_dir=remote_split_dir,
+        timeout_per_part=timeout_per_part,
     )
-    ok, reason, timed_out = _run_parse_attempt(
-        part_pdf,
-        part_dir,
-        tier_used,
-        f"{{cli_kind}} pages {{start + 1}}-{{end}}",
-        part_timeout,
-    )
-    if ok:
-        (part_dir / ".part_done").write_text("ok\\n", encoding="utf-8")
-        elapsed = int(time.monotonic() - t_start)
-        print(f"[colab-runner] Finished pages {{start + 1}}-{{end}} in {{elapsed}}s (tier={{tier_used}})", flush=True)
-        if part_pdf != REMOTE_PDF:
-            part_pdf.unlink(missing_ok=True)
-        return
-
-    shutil.rmtree(part_dir, ignore_errors=True)
-    if n > 1:
-        if part_pdf != REMOTE_PDF:
-            part_pdf.unlink(missing_ok=True)
-        mid = start + n // 2
-        print(
-            f"[WARN] [colab-runner] Pages {{start + 1}}-{{end}} timed out/failed ({{reason}}) -> "
-            f"bisecting into {{start + 1}}-{{mid}} and {{mid + 1}}-{{end}}",
-            flush=True,
-        )
-        _parse_range(start, mid)
-        _parse_range(mid, end)
-        return
-
-    # Track isolated VLM timeouts and demote remaining chapter ranges to --tier basic once threshold hit
-    if timed_out and cli_kind == "mineru-kit" and tier_used in ("standard", "advanced"):
-        vlm_hang_count += 1
-        if (
-            vlm_hang_count >= _VLM_HANG_THRESHOLD
-            and TIER in ("standard", "advanced")
-            and active_tier != "basic"
-        ):
-            active_tier = "basic"
-            print(
-                f"[WARN] [colab-runner] Repeated VLM timeouts ({{_VLM_HANG_THRESHOLD}}+) in {{REMOTE_PDF.name}} -> "
-                f"switching remaining ranges to --tier basic",
-                flush=True,
-            )
-
-    # Single pathological page fallback chain: --tier basic (90s) -> --tier flash (60s) -> pypdf
-    if cli_kind == "mineru-kit" and tier_used not in ("basic", "flash"):
-        print(
-            f"[WARN] [colab-runner] Page {{start + 1}} timed out/failed ({{reason}}) -> "
-            f"retrying with --tier basic (timeout={{_FALLBACK_BASIC_TIMEOUT:g}}s)",
-            flush=True,
-        )
-        t_basic = time.monotonic()
-        ok_basic, reason_basic, _ = _run_parse_attempt(
-            part_pdf,
-            part_dir,
-            "basic",
-            f"{{cli_kind}} page {{start + 1}} (--tier basic)",
-            _FALLBACK_BASIC_TIMEOUT,
-        )
-        if ok_basic:
-            (part_dir / ".part_done").write_text("ok-basic\\n", encoding="utf-8")
-            elapsed = int(time.monotonic() - t_basic)
-            print(f"[colab-runner] Finished pages {{start + 1}}-{{end}} in {{elapsed}}s (tier=basic)", flush=True)
-            if part_pdf != REMOTE_PDF:
-                part_pdf.unlink(missing_ok=True)
-            return
-        shutil.rmtree(part_dir, ignore_errors=True)
-        reason = f"{{reason}}; --tier basic: {{reason_basic}}"
-
-    if cli_kind == "mineru-kit" and tier_used != "flash":
-        print(
-            f"[WARN] [colab-runner] Page {{start + 1}} timed out/failed ({{reason}}) -> "
-            f"retrying with --tier flash (timeout={{_FALLBACK_FLASH_TIMEOUT:g}}s)",
-            flush=True,
-        )
-        t_flash = time.monotonic()
-        ok_flash, reason_flash, _ = _run_parse_attempt(
-            part_pdf,
-            part_dir,
-            "flash",
-            f"{{cli_kind}} page {{start + 1}} (--tier flash)",
-            _FALLBACK_FLASH_TIMEOUT,
-        )
-        if ok_flash:
-            (part_dir / ".part_done").write_text("ok-flash\\n", encoding="utf-8")
-            elapsed = int(time.monotonic() - t_flash)
-            print(f"[colab-runner] Finished pages {{start + 1}}-{{end}} in {{elapsed}}s (tier=flash)", flush=True)
-            if part_pdf != REMOTE_PDF:
-                part_pdf.unlink(missing_ok=True)
-            return
-        shutil.rmtree(part_dir, ignore_errors=True)
-        reason = f"{{reason}}; --tier flash: {{reason_flash}}"
-
-    # Final fallback: extract page text cleanly via pypdf
-    if part_pdf != REMOTE_PDF:
-        part_pdf.unlink(missing_ok=True)
-    part_dir.mkdir(parents=True, exist_ok=True)
-    extracted_text = reader.pages[start].extract_text() or ""
-    body = extracted_text.strip()
-    fallback_md = (
-        f"<!-- MINERU_FALLBACK_PAGE {{start + 1}}: MinerU timed out on this page; extracted via pypdf -->\\n\\n"
-        + (body + "\\n" if body else "")
-    )
-    (part_dir / f"page_{{start + 1:04d}}.md").write_text(fallback_md, encoding="utf-8")
-    (part_dir / ".part_done").write_text("fallback-pypdf\\n", encoding="utf-8")
-    print(f"[WARN] [colab-runner] Fallback pypdf used for page {{start + 1}} ({{reason}})", flush=True)
-
-for _start in range(0, total_pages, PAGES_PER_SPLIT):
-    _end = min(_start + PAGES_PER_SPLIT, total_pages)
-    _parse_range(_start, _end)
-
-# Remove any incomplete/unmarked stray subdirectories before zipping
-for _child in list(OUT_DIR.iterdir()):
-    if _child.is_dir() and not _is_part_done(_child):
-        shutil.rmtree(_child, ignore_errors=True)
-
-md_files = list(OUT_DIR.rglob("*.md"))
-if not md_files:
-    raise RuntimeError(f"MinerU produced no Markdown output under {{OUT_DIR}}")
-
-ZIP_PATH.parent.mkdir(parents=True, exist_ok=True)
-tmp_zip = ZIP_PATH.with_suffix(".zip.tmp")
-if tmp_zip.exists():
-    tmp_zip.unlink()
-if ZIP_PATH.exists():
-    ZIP_PATH.unlink()
-
-file_count = 0
-stop_ev, thr = _heartbeat_scope(f"zipping {{ZIP_PATH.name}}")
-try:
-    with zipfile.ZipFile(tmp_zip, "w", compression=zipfile.ZIP_DEFLATED) as zf:
-        for child in sorted(OUT_DIR.rglob("*")):
-            if (
-                child.is_file()
-                and child.name not in (".done", ".part_done")
-                and child.suffix.lower() != ".zip"
-            ):
-                zf.write(child, arcname=child.relative_to(OUT_DIR).as_posix())
-                file_count += 1
-    os.replace(tmp_zip, ZIP_PATH)
-finally:
-    stop_ev.set()
-    thr.join(timeout=1.0)
-
-shutil.rmtree(OUT_DIR, ignore_errors=True)
-shutil.rmtree(SPLIT_DIR, ignore_errors=True)
-
-size_mb = ZIP_PATH.stat().st_size / 1e6
-print(
-    f"[colab-runner] Exported {{ZIP_PATH}} ({{size_mb:.2f}} MB, {{file_count}} files, {{len(md_files)}} md)",
-    flush=True,
-)
-"""
 
 
 def run_mineru_on_colab(
@@ -1584,15 +1058,15 @@ def run_mineru_on_colab(
     Workflow:
     1. Pre-flight validates inputs, options, and local ``.done`` resume markers before
        provisioning any billable GPU VM.
-    2. Provisions a Colab GPU session (``colab new -s <session> --gpu <GPU>``) or reuses
-       an explicitly named active session.
-    3. Verifies GPU via ``nvidia-smi`` and installs ``mineru`` + ``pypdf`` once per session.
-    4. For each pending PDF: uploads via ``colab upload``, runs MinerU + zips output via
-       ``colab exec -f <script.py> --timeout 0``, downloads ZIP via ``colab download``,
-       ingests locally via ``ingest_colab_output()`` into ``out_dir/<stem>``, and writes
-       a ``.done`` resume marker.
-    5. ALWAYS runs ``colab stop -s <session>`` in a ``finally`` block when
-       ``not opts.keep_session`` so compute units never leak on errors or interrupts.
+    2. Pre-decrypts any encrypted pending PDFs locally before upload.
+    3. Provisions a Colab GPU session (``colab new -s <session> --gpu <GPU>``) or reuses
+       an explicitly named active session (never auto-downgrading to T4).
+    4. Verifies GPU via ``nvidia-smi`` and installs ``mineru[full]`` + ``pypdf`` once per session.
+    5. For each pending PDF: uploads via ``colab upload``, runs MinerU + zips output via
+       ``colab exec -f <script.py> --timeout <idle>``, downloads ZIP via ``colab download``,
+       ingests locally via ``ingest_colab_output()``, and writes an atomic ``.done`` marker.
+    6. ALWAYS runs ``colab stop -s <session>`` in a ``finally`` block when
+       ``not opts.keep_session`` so compute units never leak on errors, signals, or interrupts.
     """
     started = time.monotonic()
     options = opts or ColabRunOptions()
@@ -1642,39 +1116,24 @@ def run_mineru_on_colab(
     dest_root.mkdir(parents=True, exist_ok=True)
 
     total = len(normalized_pdfs)
-    items_by_index: Dict[int, Tuple[Path, ConsolidateResult]] = {}
-    pending_indices: List[int] = []
     warnings: List[str] = []
 
-    # Compute collision-free per-item output directories before allocating any billable GPU VM.
-    item_out_dirs: Dict[int, Path] = {}
-    used_out_stems: set[str] = set()
-    use_flat = bool(options.flat_output and total == 1)
-    for idx, pdf in enumerate(normalized_pdfs):
-        stem = nfc_str(pdf.stem)
-        if use_flat:
-            item_out_dirs[idx] = dest_root
-        else:
-            dir_stem = stem
-            suffix_n = 2
-            while dir_stem.lower() in used_out_stems:
-                dir_stem = f"{stem}_{suffix_n:02d}"
-                suffix_n += 1
-            used_out_stems.add(dir_stem.lower())
-            item_out_dirs[idx] = dest_root / dir_stem
-
-    # Check resume markers BEFORE allocating any billable GPU VM (honoring options.resume).
-    for idx, pdf in enumerate(normalized_pdfs):
-        stem = nfc_str(pdf.stem)
-        item_out_dir = item_out_dirs[idx]
-        if options.resume and (item_out_dir / _DONE_MARKER_NAME).is_file():
-            res = _load_resume_result(item_out_dir, stem)
-            items_by_index[idx] = (pdf, res)
-            log_info(f"[colab-runner] Skipping already completed item ({idx + 1}/{total}): {pdf.name}")
-            if progress_cb:
-                progress_cb(idx + 1, total, f"skipped (resume): {pdf.name}")
-        else:
-            pending_indices.append(idx)
+    item_out_dirs = compute_item_output_dirs(
+        normalized_pdfs,
+        dest_root,
+        flat_output=options.flat_output,
+    )
+    items_by_index, pending_indices, signatures_by_index = preflight_resume_items(
+        normalized_pdfs,
+        item_out_dirs,
+        resume=options.resume,
+        tier=tier_norm,
+        pages_per_split=options.pages_per_split,
+        language=options.language,
+        merge=options.merge,
+        log_prefix="[colab-runner]",
+        progress_cb=progress_cb,
+    )
 
     explicit_session = (options.session_name or "").strip() or None
     session_name = explicit_session or f"mineru-{uuid.uuid4().hex[:8]}"
@@ -1696,20 +1155,29 @@ def run_mineru_on_colab(
     session_stopped = False
     stop_completed = False
     capacity_rejected = False
+    signal_received: Optional[int] = None
+    orphaned_sessions: List[str] = []
     work_tmp = Path(tempfile.mkdtemp(prefix="mineru_colab_run_"))
 
     def _teardown_session(max_attempts: int = 3) -> None:
         nonlocal session_stopped, stop_completed
+        # Clean up any prior session names that failed mid-handshake before retry.
+        while orphaned_sessions:
+            orphan = orphaned_sessions.pop(0)
+            if orphan != session_name:
+                _stop_colab_session(colab_bin, orphan, max_attempts=1)
+
         if stop_completed:
             return
         if not (session_allocated and should_stop):
             return
-        stop_completed = True
         stop_ok, stop_msg = _stop_colab_session(
             colab_bin, session_name, max_attempts=max_attempts
         )
         session_stopped = stop_ok
         if stop_ok:
+            # Mark stop_completed ONLY after _stop_colab_session() actually succeeded!
+            stop_completed = True
             log_info(f"[colab-runner] Stopped Colab session '{session_name}'.")
         else:
             warn_msg = f"Failed to stop Colab session '{session_name}': {stop_msg}"
@@ -1727,7 +1195,10 @@ def run_mineru_on_colab(
     prev_sig_handlers: Dict[int, Any] = {}
     if threading.current_thread() is threading.main_thread():
         def _signal_teardown(signum: int, _frame: Any) -> None:
-            _teardown_session(max_attempts=2)
+            # Never call subprocess.run() or Rich logging inside a signal handler (deadlock hazard).
+            # Raise SystemExit so the finally: block performs teardown cleanly in normal context.
+            nonlocal signal_received
+            signal_received = signum
             raise SystemExit(128 + signum)
 
         for sig_name in ("SIGTERM", "SIGBREAK"):
@@ -1741,6 +1212,15 @@ def run_mineru_on_colab(
                 pass
 
     try:
+        # Pre-decrypt any encrypted pending PDFs locally BEFORE provisioning a billable VM!
+        pending_raw_pdfs = [normalized_pdfs[i] for i in pending_indices]
+        decrypted_pending = ensure_decrypted_pdfs(
+            pending_raw_pdfs,
+            work_tmp / "decrypted",
+            password=options.password,
+        )
+        upload_pdf_by_index: Dict[int, Path] = dict(zip(pending_indices, decrypted_pending))
+
         provisioned_gpu = gpu_norm
         reusing_session = bool(explicit_session and _session_exists(colab_bin, session_name))
         if reusing_session:
@@ -1770,7 +1250,7 @@ def run_mineru_on_colab(
                     first_try = False
 
                     # Mark allocated BEFORE invoking `colab new` so wall-clock timeouts or
-                    # Ctrl+C interrupts during provisioning always run `colab stop`.
+                    # interrupts during provisioning always run `colab stop`.
                     session_allocated = True
                     log_info(
                         f"[colab-runner] Provisioning Colab GPU session '{session_name}' "
@@ -1787,10 +1267,17 @@ def run_mineru_on_colab(
                         # session_allocated=True for guaranteed teardown in finally.
                         raise
                     except ColabRunnerError as exc:
-                        # `colab new` exited non-zero cleanly (no VM assigned).
-                        session_allocated = False
+                        maybe_vm = _may_have_allocated_vm(exc)
                         if not _is_transient_provision_error(exc):
+                            # Keep session_allocated=True if failure could be mid-handshake so finally stops it.
+                            session_allocated = maybe_vm
                             raise
+                        if maybe_vm:
+                            # Attempt to stop potential mid-handshake VM before minting a new session name.
+                            _stop_colab_session(colab_bin, session_name, max_attempts=1)
+                            if session_name not in orphaned_sessions:
+                                orphaned_sessions.append(session_name)
+                        session_allocated = False
                         last_capacity_exc = exc
                         if gpu_idx + 1 < len(candidate_gpus):
                             next_gpu = candidate_gpus[gpu_idx + 1]
@@ -1830,7 +1317,7 @@ def run_mineru_on_colab(
                 time.sleep(sleep_secs)
                 slept_total += sleep_secs
 
-        # Step 2: Check nvidia-smi & install mineru + pypdf once per session
+        # Step 2: Check nvidia-smi & install mineru[full] + pypdf once per session
         bootstrap_script = work_tmp / "bootstrap_mineru.py"
         bootstrap_script.write_text(
             _build_bootstrap_script(options.mineru_version),
@@ -1859,6 +1346,7 @@ def run_mineru_on_colab(
         prev_remote_cleanup: List[str] = []
         for pos, idx in enumerate(pending_indices, start=1):
             pdf = normalized_pdfs[idx]
+            upload_pdf = upload_pdf_by_index[idx]
             stem = nfc_str(pdf.stem)
             safe_stem = _sanitize_remote_stem(stem, idx + 1)
             suffix_n = 2
@@ -1872,20 +1360,21 @@ def run_mineru_on_colab(
             remote_zip = f"/content/mineru_out/{safe_stem}.zip"
             local_zip = work_tmp / f"{safe_stem}.zip"
 
-            # Scale wall_timeout generously to allow internal per-part timeouts & adaptive bisecting.
+            # Scale wall_timeout generously to allow worst-case 25p bisect with bad pages (~1500s+).
             est_parts = 1
             try:
-                est_pages = len(open_pdf(pdf).pages)
+                est_pages = len(open_pdf(upload_pdf).pages)
                 est_parts = max(1, math.ceil(est_pages / max(1, int(options.pages_per_split))))
             except Exception:
                 est_parts = 1
-            pdf_wall_timeout = max(900, int(options.timeout_per_part) * est_parts + 600)
+            per_part_budget = max(int(options.timeout_per_part), 900)
+            pdf_wall_timeout = max(1800, per_part_budget * est_parts + 900)
 
             log_info(
                 f"[colab-runner] ({pos}/{len(pending_indices)}) Uploading {pdf.name} -> {remote_pdf}"
             )
             _run_colab_cmd_with_retry(
-                [str(colab_bin), "upload", "-s", session_name, str(pdf), remote_pdf],
+                [str(colab_bin), "upload", "-s", session_name, str(upload_pdf), remote_pdf],
                 timeout=600,
                 step_label=f"colab upload ({pdf.name})",
                 max_retries=2,
@@ -1902,6 +1391,7 @@ def run_mineru_on_colab(
                     remote_out_dir=remote_out_dir,
                     remote_zip=remote_zip,
                     cleanup_paths=prev_remote_cleanup,
+                    timeout_per_part=options.timeout_per_part,
                 ),
                 encoding="utf-8",
             )
@@ -1941,7 +1431,7 @@ def run_mineru_on_colab(
                     dedup_images=options.dedup_images,
                 ),
             )
-            _write_resume_marker(item_out_dir, con_res)
+            write_resume_marker(item_out_dir, con_res, signature=signatures_by_index.get(idx))
             local_zip.unlink(missing_ok=True)
             items_by_index[idx] = (pdf, con_res)
 
@@ -1954,10 +1444,14 @@ def run_mineru_on_colab(
                 signal.signal(sig_num, prev_h)
             except (OSError, ValueError):
                 pass
-        atexit.unregister(_atexit_teardown)
         shutil.rmtree(work_tmp, ignore_errors=True)
-        # If Colab explicitly rejected capacity (503) before assignment, use a single fast stop check.
-        _teardown_session(max_attempts=1 if capacity_rejected else 3)
+        try:
+            # Perform teardown BEFORE unregistering atexit so a failed/interrupted teardown
+            # still gets a final chance on interpreter exit.
+            _teardown_session(max_attempts=1 if capacity_rejected else 3)
+        finally:
+            if stop_completed or not (session_allocated and should_stop):
+                atexit.unregister(_atexit_teardown)
 
     return ColabRemoteResult(
         session_name=session_name,
@@ -2016,41 +1510,12 @@ class ColabExtractionBackend(ExtractionBackend):
             )
 
         if options.extra.get("remote"):
-            reader = open_pdf(in_path, password=options.password)
-            total_pages = len(reader.pages)
-            prep_tmp: Optional[Path] = None
-            upload_pdfs: List[Path] = [in_path]
-            selected_pages = total_pages
+            prepared = prepare_pdf_for_extraction(
+                in_path,
+                options,
+                temp_prefix="mineru_colab_prep_",
+            )
             try:
-                if options.pages:
-                    prep_tmp = Path(tempfile.mkdtemp(prefix="mineru_colab_prep_"))
-                    sliced_pdf, selected_pages = slice_pdf(
-                        in_path,
-                        options.pages,
-                        prep_tmp / in_path.name,
-                        password=options.password,
-                    )
-                    upload_pdfs = [sliced_pdf]
-                elif options.by_chapters:
-                    prep_tmp = Path(tempfile.mkdtemp(prefix="mineru_colab_prep_"))
-                    upload_pdfs, selected_pages = split_pdf(
-                        in_path,
-                        pages_per_split=options.pages_per_split,
-                        out_dir=prep_tmp,
-                        by_chapters=True,
-                        password=options.password,
-                    )
-                elif reader.is_encrypted:
-                    # Decrypt locally before uploading so remote PdfReader never hits FileNotDecryptedError.
-                    prep_tmp = Path(tempfile.mkdtemp(prefix="mineru_colab_prep_"))
-                    decrypted_pdf = prep_tmp / in_path.name
-                    writer = PdfWriter()
-                    for page in reader.pages:
-                        writer.add_page(page)
-                    with open(decrypted_pdf, "wb") as fh:
-                        writer.write(fh)
-                    upload_pdfs = [decrypted_pdf]
-
                 colab_opts = ColabRunOptions(
                     gpu=str(options.extra.get("gpu", "L4")),
                     fallback_gpu=options.extra.get("fallback_gpu"),
@@ -2061,7 +1526,7 @@ class ColabExtractionBackend(ExtractionBackend):
                     session_name=options.extra.get("session_name"),
                     keep_session=bool(options.extra.get("keep_session", False)),
                     resume=options.resume,
-                    flat_output=(len(upload_pdfs) == 1),
+                    flat_output=(len(prepared.upload_pdfs) == 1),
                     mineru_version=str(options.extra.get("mineru_version", ">=4.4")),
                     pages_per_split=options.pages_per_split,
                     merge=options.merge,
@@ -2069,55 +1534,22 @@ class ColabExtractionBackend(ExtractionBackend):
                     dedup_images=options.dedup_images,
                     timeout_per_part=options.timeout,
                     install_timeout=int(options.extra.get("install_timeout", 900)),
+                    password=options.password,
                 )
-                remote_res = run_mineru_on_colab(upload_pdfs, dest_dir, opts=colab_opts)
+                remote_res = run_mineru_on_colab(prepared.upload_pdfs, dest_dir, opts=colab_opts)
             finally:
-                if prep_tmp is not None:
-                    shutil.rmtree(prep_tmp, ignore_errors=True)
+                prepared.cleanup()
+
             if not remote_res.items:
                 raise ColabRunnerError(f"Colab remote run returned no outputs for {in_path.name}")
-            if len(remote_res.items) == 1:
-                _, con_res = remote_res.items[0]
-                return ExtractResult(
-                    backend=self.name,
-                    input_path=in_path,
-                    output_dir=con_res.output_dir,
-                    markdown_files=con_res.markdown_files,
-                    merged_markdown=con_res.merged_markdown,
-                    images_dir=con_res.images_dir,
-                    total_pages=selected_pages,
-                    parts=[
-                        PartResult(index=i, name=p.name, md_path=p, status="done")
-                        for i, p in enumerate(con_res.markdown_files, start=1)
-                    ],
-                    images_total=con_res.images_total,
-                    images_deduplicated=con_res.images_deduplicated,
-                    warnings=list(remote_res.warnings),
-                    metadata={
-                        "remote": True,
-                        "session_name": remote_res.session_name,
-                        "gpu": remote_res.gpu,
-                        "tier": remote_res.tier,
-                        "session_stopped": remote_res.session_stopped,
-                        "elapsed_seconds": remote_res.elapsed_seconds,
-                    },
-                )
-            all_mds = [p for _, cr in remote_res.items for p in cr.markdown_files]
-            return ExtractResult(
-                backend=self.name,
-                input_path=in_path,
-                output_dir=dest_dir,
-                markdown_files=all_mds,
-                merged_markdown=all_mds[0] if all_mds else None,
-                images_dir=dest_dir / "images",
-                total_pages=selected_pages,
-                parts=[
-                    PartResult(index=i, name=p.name, md_path=p, status="done")
-                    for i, p in enumerate(all_mds, start=1)
-                ],
-                images_total=sum(cr.images_total for _, cr in remote_res.items),
-                images_deduplicated=sum(cr.images_deduplicated for _, cr in remote_res.items),
-                warnings=list(remote_res.warnings),
+
+            return build_extract_result(
+                self.name,
+                in_path,
+                dest_dir,
+                remote_res.items,
+                total_pages=prepared.selected_pages,
+                warnings=remote_res.warnings,
                 metadata={
                     "remote": True,
                     "session_name": remote_res.session_name,
@@ -2188,7 +1620,6 @@ __all__ = [
     "check_colab_auth",
     "generate_colab_notebook",
     "ingest_colab_output",
-    "run_colab_cli_hook",
     "run_mineru_on_colab",
     "ColabExtractionBackend",
 ]
